@@ -483,6 +483,31 @@ export function parseYaml(input: string, sourceName = '<yaml>'): YamlValue {
 
 const PLAIN_SAFE = /^[A-Za-z_0-9][A-Za-z0-9_./-]*$/;
 /**
+ * Strings that a YAML 1.2 (or lenient 1.1) loader would resolve to a *number*, so emitting them
+ * bare would silently change their type on round-trip. Contract/brick versions such as `1.0`,
+ * `1.5`, `01`, `1e5`, `0x1f`, `.inf` and `.nan` are version strings here, never numbers.
+ */
+const NUMBER_LIKE = new RegExp(
+  '^(?:' +
+    [
+      // float / int with optional exponent: 1.0, -1.5, 1e5, 1.0e-3, 01, +7, .5
+      '[-+]?(?:[0-9][0-9_]*(?:\\.[0-9_]*)?|\\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?',
+      // sexagesimal (YAML 1.1): 1:30:00
+      '[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\\.[0-9_]*)?',
+      // hex / binary / octal literals. Octal requires the `0o` prefix (or a leading `0` followed
+      // only by octal digits, e.g. `007`) so that semver tails like `0.3.1` are NOT matched.
+      '[-+]?0[xX][0-9a-fA-F_]+',
+      '[-+]?0[bB][01_]+',
+      '[-+]?0[oO][0-7_]+',
+      '[-+]?0[0-7][0-7_]*',
+      // infinity / not-a-number
+      '[-+]?\\.(?:inf|Inf|INF)',
+      '[.]?(?:nan|NaN|NAN)',
+    ].join('|') +
+    ')$',
+);
+
+/**
  * A string must be quoted when it is not plainly safe *or* when an unquoted form would be read
  * back as a different implicit type (number / boolean / null / empty collection).
  */
@@ -491,7 +516,10 @@ function needsQuote(value: string): boolean {
   if (value !== value.trim()) return true;
   if (!PLAIN_SAFE.test(value)) return true;
   if (value === '[]' || value === '{}') return true;
-  return resolvePlainScalar(value) !== value;
+  // Belt and braces: our own parser's implicit resolution must never reinterpret the string…
+  if (resolvePlainScalar(value) !== value) return true;
+  // …and neither must an external YAML 1.2 loader (which would read `1.0` as the number 1).
+  return NUMBER_LIKE.test(value);
 }
 
 function emitString(value: string): string {

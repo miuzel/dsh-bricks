@@ -45,7 +45,8 @@ import {
 } from './events.ts';
 import { diffBlueprints, type BlueprintDiff } from './diff.ts';
 import { validateBlueprint } from './dag.ts';
-import type { Blueprint, BrickStatus, Edge } from './model.ts';
+import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
+import type { Blueprint, BrickStatus, ContractStatus, Edge } from './model.ts';
 import { parseYaml, stringifyYaml, YamlParseError, type YamlValue } from './yaml.ts';
 
 // ---------------------------------------------------------------------------
@@ -592,6 +593,145 @@ export interface BlueprintEventSpec {
   readonly payload?: Readonly<Record<string, unknown>> | undefined;
 }
 
+/**
+ * Optional side-channel telling the write funnel *why* a status is changing, for the cases the
+ * blueprint alone cannot express:
+ * - entering `blocked` needs a non-empty reason (DESIGN.md §3.1 `登记阻塞原因`);
+ * - leaving `blocked` needs the recorded `blocked_from` origin to prove the recovery is legal.
+ * Both are derived from the event log when omitted; supplying them overrides the log.
+ */
+export interface BrickTransitionHints {
+  /** reason per brick id, used by `brickTransitionReasons` on the write options. */
+  readonly reasons?: Readonly<Record<string, string>> | undefined;
+  /** explicit origin per brick id, overriding the replay-derived `blocked_from`. */
+  readonly blockedFrom?: Readonly<Record<string, string>> | undefined;
+}
+
+/** A status change the write path detected and will record as an event. */
+export interface DetectedBrickTransition {
+  readonly brickId: string;
+  readonly from: BrickStatus;
+  readonly to: BrickStatus;
+  /** Origin recorded for the resulting `blocked` state (`null` unless `to === 'blocked'`). */
+  readonly blockedFrom: BrickStatus | null;
+  readonly reason: string | null;
+  /** Status to resume to when recovering from `blocked`. */
+  readonly resumedTo: BrickStatus | null;
+}
+
+export interface DetectedContractTransition {
+  readonly contractId: string;
+  readonly from: ContractStatus;
+  readonly to: ContractStatus;
+}
+
+function indexById<T extends { readonly id: string }>(items: readonly T[]): Map<string, T> {
+  return new Map(items.map((i) => [i.id, i] as const));
+}
+
+function asBrickStatusValue(value: unknown): BrickStatus | null {
+  return typeof value === 'string' ? (value as BrickStatus) : null;
+}
+
+/**
+ * Force every Brick / Contract status change between `current` and `candidate` through the closed
+ * state machines (DESIGN.md §3.1 / §3.2).
+ *
+ * Pure and **side-effect free**: it only reads the two snapshots (plus, when available, the event
+ * log) and throws `BricksError('INVALID_TRANSITION')` on the first illegal move. Callers invoke it
+ * *before* appending events or swapping files, so a rejection leaves the repo byte-identical.
+ *
+ * - `blocked -> X` is validated against the recorded `blocked_from`;
+ * - `X -> blocked` requires a non-empty reason (hint, `payload.reason`, or the log);
+ * - every other move is validated against the closed transition table;
+ * - bricks or contracts that are added / removed outright are not transitions.
+ */
+export function assertBlueprintStatusTransitions(
+  current: Blueprint,
+  candidate: Blueprint,
+  options: {
+    readonly events?: readonly BricksEvent[] | undefined;
+    readonly hints?: BrickTransitionHints | undefined;
+    readonly payloadReason?: string | undefined;
+  } = {},
+): { readonly bricks: readonly DetectedBrickTransition[]; readonly contracts: readonly DetectedContractTransition[] } {
+  const events = options.events ?? [];
+  const projection = events.length > 0 ? projectEvents(events) : null;
+  const hints = options.hints;
+
+  const brickBefore = indexById(current.bricks);
+  const contractBefore = indexById(current.contracts);
+  const bricks: DetectedBrickTransition[] = [];
+  const contracts: DetectedContractTransition[] = [];
+
+  for (const next of candidate.bricks) {
+    const prev = brickBefore.get(next.id);
+    if (!prev || prev.status === next.status) continue;
+
+    const blockedFromHint =
+      hints?.blockedFrom?.[next.id] !== undefined ? asBrickStatusValue(hints.blockedFrom[next.id]) : null;
+    const blockedFrom = blockedFromHint ?? projection?.bricks[next.id]?.blockedFrom ?? null;
+    const reason = hints?.reasons?.[next.id] ?? options.payloadReason;
+
+    const result = assertBrickTransition({
+      from: prev.status,
+      to: next.status,
+      ...(reason !== undefined ? { reason } : {}),
+      ...(blockedFrom !== null ? { blockedFrom } : {}),
+    });
+    bricks.push({
+      brickId: next.id,
+      from: prev.status,
+      to: next.status,
+      blockedFrom: result.blockedFrom,
+      reason: result.reason,
+      resumedTo: result.resumedFrom === 'blocked' ? next.status : null,
+    });
+  }
+
+  for (const next of candidate.contracts) {
+    const prev = contractBefore.get(next.id);
+    if (!prev || prev.status === next.status) continue;
+    assertContractTransition({ from: prev.status, to: next.status });
+    contracts.push({ contractId: next.id, from: prev.status, to: next.status });
+  }
+
+  return { bricks, contracts };
+}
+
+/** Events that must accompany a candidate write so the projection reproduces its statuses. */
+function statusTransitionEvents(detected: {
+  readonly bricks: readonly DetectedBrickTransition[];
+  readonly contracts: readonly DetectedContractTransition[];
+}): BlueprintEventSpec[] {
+  const specs: BlueprintEventSpec[] = [];
+  for (const t of detected.bricks) {
+    if (t.to === 'blocked') {
+      // `brick.blocked` carries blocked_from + reason; replayed state depends on both.
+      specs.push({
+        type: 'brick.blocked',
+        payload: { brick_id: t.brickId, blocked_from: t.from, reason: t.reason },
+      });
+    } else if (t.from === 'blocked') {
+      specs.push({
+        type: 'brick.unblocked',
+        payload: { brick_id: t.brickId, resumed_to: t.resumedTo, resumed_from: t.blockedFrom ?? t.from },
+      });
+    }
+    specs.push({
+      type: 'brick.transition',
+      payload: { brick_id: t.brickId, from: t.from, to: t.to },
+    });
+  }
+  for (const t of detected.contracts) {
+    specs.push({
+      type: 'contract.defined',
+      payload: { contract_id: t.contractId, status: t.to, previous_status: t.from },
+    });
+  }
+  return specs;
+}
+
 export interface WriteBlueprintOptions {
   readonly rootDir: string;
   readonly baseRevision: number;
@@ -606,6 +746,14 @@ export interface WriteBlueprintOptions {
    * revision number; earlier ones get `seq` values strictly below it so `revision === last seq`.
    */
   readonly extraEvents?: readonly BlueprintEventSpec[] | undefined;
+  /**
+   * Why bricks enter `blocked`: a `brick_id -> reason` map. Entities whose reason is absent fall
+   * back to `payload.reason`, then to the reason recorded in the event log. Entering `blocked`
+   * without a non-empty reason is rejected with `INVALID_TRANSITION`.
+   */
+  readonly brickTransitionReasons?: Readonly<Record<string, string>> | undefined;
+  /** Explicit `blocked_from` origin per brick, overriding the replay-derived one on recovery. */
+  readonly brickBlockedFrom?: Readonly<Record<string, string>> | undefined;
   readonly expectedRevision?: number | undefined;
   readonly now?: Date | undefined;
 }
@@ -619,7 +767,11 @@ export interface WriteBlueprintResult {
 }
 
 /**
- * The single funnel for every blueprint mutation: CAS -> validate -> event-first -> atomic swap.
+ * The single funnel for every blueprint mutation: CAS -> validate topology -> validate status
+ * transitions -> event-first -> atomic swap.
+ *
+ * Both validation gates run before a single byte is written, so an illegal status move
+ * (`published -> active`) or a stale revision leaves `blueprint.yaml` and `events.jsonl` untouched.
  *
  * Events are appended *before* the file swap. If the process dies between the two, the log is
  * ahead by one revision; the next writer reconciles `revision = max(file revision, last seq)`
@@ -657,12 +809,30 @@ export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintRe
   );
 
   const existingEvents = readEvents({ file: eventsFile });
+
+  // Gate #2: every status change must be legal. Throws before anything is written.
+  const payloadReason =
+    typeof options.payload?.['reason'] === 'string' ? (options.payload['reason'] as string) : undefined;
+  const detected = assertBlueprintStatusTransitions(current, candidate, {
+    events: existingEvents,
+    ...(options.brickTransitionReasons !== undefined || options.brickBlockedFrom !== undefined
+      ? {
+          hints: {
+            ...(options.brickTransitionReasons !== undefined ? { reasons: options.brickTransitionReasons } : {}),
+            ...(options.brickBlockedFrom !== undefined ? { blockedFrom: options.brickBlockedFrom } : {}),
+          },
+        }
+      : {}),
+    ...(payloadReason !== undefined ? { payloadReason } : {}),
+  });
+
   // `revision` counts blueprint mutations only; `seq` counts every event (proposals, guards,
   // mock verifications all share the log). They are independent counters.
   const nextRevision = current.revision + 1;
   const firstSeq = lastEventSeq(existingEvents) + 1;
   const specs: BlueprintEventSpec[] = [
     { type: options.type, payload: options.payload },
+    ...statusTransitionEvents(detected),
     ...(options.extraEvents ?? []),
   ];
   const written: Blueprint = { ...candidate, revision: nextRevision };
@@ -814,6 +984,13 @@ export interface BlueprintChangeRequest {
   readonly proposalNote?: string;
   /** Force proposal creation regardless of edit_mode. */
   readonly forceProposal?: boolean;
+  /**
+   * Per-brick reason for entering `blocked`. Falls back to `payload.reason`, then to the reason
+   * already recorded in the event log; a brick blocked without any reason is rejected.
+   */
+  readonly brickTransitionReasons?: Readonly<Record<string, string>>;
+  /** Explicit `blocked_from` origin per brick when recovering from `blocked`. */
+  readonly brickBlockedFrom?: Readonly<Record<string, string>>;
   readonly now?: Date;
 }
 
@@ -850,6 +1027,25 @@ export function submitBlueprintChange(request: BlueprintChangeRequest): Blueprin
     { ...request.next, revision: current.revision + 1 },
     { op: 'submitBlueprintChange' },
   );
+
+  // Gate before any routing: an illegal status move must not become a Proposal either — that would
+  // queue a change that could never be applied, and it must not write a proposal.created event.
+  const existingEvents = readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) });
+  const payloadReason =
+    typeof request.payload?.['reason'] === 'string' ? request.payload['reason'] : undefined;
+  assertBlueprintStatusTransitions(current, candidate, {
+    events: existingEvents,
+    ...(request.brickTransitionReasons !== undefined || request.brickBlockedFrom !== undefined
+      ? {
+          hints: {
+            ...(request.brickTransitionReasons !== undefined ? { reasons: request.brickTransitionReasons } : {}),
+            ...(request.brickBlockedFrom !== undefined ? { blockedFrom: request.brickBlockedFrom } : {}),
+          },
+        }
+      : {}),
+    ...(payloadReason !== undefined ? { payloadReason } : {}),
+  });
+
   const diff = diffBlueprints(current, candidate);
   const config = readConfig(rootDir);
 
@@ -861,6 +1057,10 @@ export function submitBlueprintChange(request: BlueprintChangeRequest): Blueprin
       actor: request.actor,
       type: request.type,
       payload: { ...(request.payload ?? {}), noop: true },
+      ...(request.brickTransitionReasons !== undefined
+        ? { brickTransitionReasons: request.brickTransitionReasons }
+        : {}),
+      ...(request.brickBlockedFrom !== undefined ? { brickBlockedFrom: request.brickBlockedFrom } : {}),
       ...(request.now !== undefined ? { now: request.now } : {}),
     });
     return { kind: 'applied', result, destructive: false };
@@ -891,6 +1091,10 @@ export function submitBlueprintChange(request: BlueprintChangeRequest): Blueprin
     actor: request.actor,
     type: request.type,
     payload: { ...(request.payload ?? {}), changes: diff.changes },
+    ...(request.brickTransitionReasons !== undefined
+      ? { brickTransitionReasons: request.brickTransitionReasons }
+      : {}),
+    ...(request.brickBlockedFrom !== undefined ? { brickBlockedFrom: request.brickBlockedFrom } : {}),
     ...(request.now !== undefined ? { now: request.now } : {}),
   });
   return { kind: 'applied', result, destructive: diff.destructive };
@@ -909,6 +1113,10 @@ export interface CreateProposalOptions {
   readonly actor: Actor;
   readonly title: string;
   readonly note?: string;
+  /** See {@link BlueprintChangeRequest.brickTransitionReasons}. */
+  readonly brickTransitionReasons?: Readonly<Record<string, string>>;
+  /** See {@link BlueprintChangeRequest.brickBlockedFrom}. */
+  readonly brickBlockedFrom?: Readonly<Record<string, string>>;
   readonly now?: Date;
 }
 
@@ -926,6 +1134,19 @@ export function createProposal(options: CreateProposalOptions): Proposal {
   }
 
   const candidate = assertValidBlueprint(options.next, { op: 'createProposal' });
+  // A Proposal that carries an illegal status move could never be approved; refuse it up front so
+  // no unusable proposal file (and no proposal.created event) is ever produced.
+  assertBlueprintStatusTransitions(current, candidate, {
+    events: readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) }),
+    ...(options.brickTransitionReasons !== undefined || options.brickBlockedFrom !== undefined
+      ? {
+          hints: {
+            ...(options.brickTransitionReasons !== undefined ? { reasons: options.brickTransitionReasons } : {}),
+            ...(options.brickBlockedFrom !== undefined ? { blockedFrom: options.brickBlockedFrom } : {}),
+          },
+        }
+      : {}),
+  });
   const preview = previewProposal(current, candidate);
   const config = readConfig(rootDir);
 
@@ -1005,6 +1226,10 @@ export interface EditProposalOptions {
   readonly note?: string;
   /** Replacement candidate blueprint (user fine-tunes the proposal on the canvas). */
   readonly blueprint?: Blueprint;
+  /** See {@link BlueprintChangeRequest.brickTransitionReasons}. */
+  readonly brickTransitionReasons?: Readonly<Record<string, string>>;
+  /** See {@link BlueprintChangeRequest.brickBlockedFrom}. */
+  readonly brickBlockedFrom?: Readonly<Record<string, string>>;
   readonly now?: Date;
 }
 
@@ -1022,6 +1247,18 @@ export function editProposal(options: EditProposalOptions): Proposal {
 
   const current = readBlueprintYaml(rootDir);
   const next = options.blueprint !== undefined ? assertValidBlueprint(options.blueprint, { op: 'editProposal' }) : existing.blueprint;
+  // Editing must not smuggle in an illegal status move that approval would later have to reject.
+  assertBlueprintStatusTransitions(current, next, {
+    events: readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) }),
+    ...(options.brickTransitionReasons !== undefined || options.brickBlockedFrom !== undefined
+      ? {
+          hints: {
+            ...(options.brickTransitionReasons !== undefined ? { reasons: options.brickTransitionReasons } : {}),
+            ...(options.brickBlockedFrom !== undefined ? { blockedFrom: options.brickBlockedFrom } : {}),
+          },
+        }
+      : {}),
+  });
   const preview = previewProposal(current, next);
   const nowIso = (options.now ?? new Date()).toISOString();
 
@@ -1082,6 +1319,13 @@ export interface ApproveProposalResult {
 /**
  * Approve a pending proposal: user-only, re-checks CAS + full validation, atomically applies the
  * candidate (bumping revision), writes `proposal.approved`, and finally marks the file approved.
+ *
+ * Approving a **breaking contract change** must actually land its consequences (DESIGN.md §3.2):
+ * every consumer brick still in `active | ready | integrated` is moved to `drifted`, a
+ * `brick.drifted` event is committed for each, and mock-bearing sibling providers are invalidated
+ * — all inside the *same* single `writeBlueprint` as `proposal.approved`, so the contract never
+ * appears changed while its consumers are still building against it. Zero siblings / siblings
+ * without a mock simply contribute nothing.
  */
 export function approveProposal(options: DecideProposalOptions): ApproveProposalResult {
   assertUserActor(options.actor, 'approveProposal');
@@ -1094,18 +1338,58 @@ export function approveProposal(options: DecideProposalOptions): ApproveProposal
     });
   }
 
+  // Recompute against the *current* on-disk blueprint: the preview stored at creation time can be
+  // stale, and approval must reflect what is actually about to land.
+  const current = readBlueprintYaml(rootDir);
+  const preview = previewProposal(current, proposal.blueprint);
+
+  const currentBrickById = indexById(current.bricks);
+  const candidateBrickById = indexById(proposal.blueprint.bricks);
+  const driftedIds: string[] = [];
+  for (const brickId of preview.driftedBrickIds) {
+    const before = currentBrickById.get(brickId);
+    const after = candidateBrickById.get(brickId);
+    if (!before || !after) continue;
+    // Only bricks the proposal itself did not already move, and only while still driftable.
+    if (after.status !== before.status) continue;
+    if (!DRIFTABLE_BRICK_STATUSES.includes(after.status)) continue;
+    assertBrickTransition({ from: before.status, to: 'drifted' });
+    driftedIds.push(brickId);
+  }
+
+  const nextBlueprint: Blueprint =
+    driftedIds.length === 0
+      ? proposal.blueprint
+      : {
+          ...proposal.blueprint,
+          bricks: proposal.blueprint.bricks.map((b) =>
+            driftedIds.includes(b.id) ? { ...b, status: 'drifted' as BrickStatus } : b,
+          ),
+        };
+
+  const breakingContractIds = [...preview.diff.breakingContractIds].sort();
+  const invalidatedSiblings = preview.invalidatedSiblingMocks.map((m) => m.siblingId);
+
+  const extraEvents: BlueprintEventSpec[] = driftedIds.sort().map((brickId) => ({
+    type: 'brick.drifted' as const,
+    payload: { brick_id: brickId, contract_ids: breakingContractIds, cause: 'proposal-approved' },
+  }));
+
   const baseRevision = options.baseRevision ?? proposal.base_revision;
   const written = writeBlueprint({
     rootDir,
     baseRevision,
-    next: proposal.blueprint,
+    next: nextBlueprint,
     actor: options.actor,
     type: 'proposal.approved',
     payload: {
       proposal_id: proposal.id,
       title: proposal.title,
-      drifted_bricks: proposal.preview.driftedBrickIds,
+      drifted_bricks: driftedIds.sort(),
+      breaking_contracts: breakingContractIds,
+      invalidated_sibling_mocks: invalidatedSiblings,
     },
+    ...(extraEvents.length > 0 ? { extraEvents } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
 

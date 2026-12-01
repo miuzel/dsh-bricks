@@ -25,19 +25,22 @@ import {
 // ---------------------------------------------------------------------------
 
 /**
- * Legal Brick transitions. `blocked` is the only status reachable from several origins, so
- * recovery (`blocked -> X`) is *not* enumerated here: it is validated against the recorded
+ * Legal Brick transitions — an exact transcription of the DESIGN.md §3.1 closed edge set.
+ *
+ * Do not add edges that §3.1 does not draw: `published` is terminal (`brick_publish` is the last
+ * lifecycle step), and only `scaffolded` / `active` / `verifying` may enter `blocked`.
+ * Recovery (`blocked -> X`) is *not* enumerated here: it is validated against the recorded
  * `blocked_from` origin instead (see {@link assertBrickTransition}).
  */
 export const BRICK_TRANSITIONS: Readonly<Record<BrickStatus, readonly BrickStatus[]>> = {
-  proposed: ['scaffolded', 'archived', 'blocked'],
+  proposed: ['scaffolded', 'archived'],
   scaffolded: ['active', 'blocked'],
   active: ['verifying', 'drifted', 'blocked'],
   verifying: ['ready', 'active', 'blocked'],
-  ready: ['integrated', 'published', 'drifted', 'archived', 'blocked'],
-  integrated: ['published', 'drifted', 'blocked'],
-  published: ['drifted'],
-  drifted: ['active', 'blocked'],
+  ready: ['integrated', 'published', 'drifted', 'archived'],
+  integrated: ['published', 'drifted'],
+  published: [],
+  drifted: ['active'],
   // Terminal-by-default for archival; an archived brick is re-provisioned, not silently revived.
   archived: [],
   // Recovery targets are resolved dynamically against blocked_from.

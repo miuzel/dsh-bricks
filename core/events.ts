@@ -403,16 +403,36 @@ export interface RevisionSummary {
 }
 
 /**
+ * The blueprint revision an event belongs to.
+ *
+ * `revision` and `seq` are **decoupled** counters: `seq` counts every appended event (proposals,
+ * guard denials, mock verifications ...), while `revision` only counts blueprint mutations. Every
+ * event carries the revision it was written at in `payload.revision`; side events therefore repeat
+ * the *current* revision and must never be attributed to a new one. Only for a record that omits
+ * the field do we fall back to `seq` (the legacy 1:1 convention for primary events).
+ */
+export function eventRevision(event: BricksEvent): number {
+  const declared = event.payload['revision'];
+  return typeof declared === 'number' && Number.isSafeInteger(declared) ? declared : event.seq;
+}
+
+/**
  * Build the `base_revision -> current_revision` change digest attached to `REVISION_CONFLICT`.
- * Revision N corresponds to the event with `seq === N` (`revision` and event `seq` advance together;
- * `structure.init` is seq 1 / revision 1).
+ *
+ * Selects the events whose *revision* falls in `(baseRevision, currentRevision]`. Filtering on
+ * `seq` instead would (a) silently drop real revision bumps once side events push `seq` ahead of
+ * `revision`, and (b) mix stale side events of an older revision into the digest — both make the
+ * conflict report lie about what actually changed.
  */
 export function summarizeRevisionRange(
   events: readonly BricksEvent[],
   baseRevision: number,
   currentRevision: number,
 ): RevisionSummary {
-  const relevant = events.filter((e) => e.seq > baseRevision && e.seq <= currentRevision);
+  const relevant = events.filter((e) => {
+    const revision = eventRevision(e);
+    return revision > baseRevision && revision <= currentRevision;
+  });
   const byType: Record<string, number> = {};
   for (const e of relevant) byType[e.type] = (byType[e.type] ?? 0) + 1;
 
@@ -501,6 +521,31 @@ export function projectEvents(events: readonly BricksEvent[]): ProjectionState {
   let structureId: string | null = null;
   let lastSeq = 0;
   let lastRevision = 0;
+
+  /**
+   * Invalidate the recorded verification of the given sibling mocks.
+   *
+   * Driven by an explicit `invalidated_sibling_mocks` list when present (that is what
+   * `proposal.approved` / `contract.breaking_bumped` / `blueprint.external_sync` carry), plus the
+   * contract `provider` as a fallback for `contract.breaking_bumped` records written by older
+   * callers. A sibling that never reported a mock has no state here — nothing to invalidate, and
+   * certainly no error (mock is optional by design).
+   */
+  const invalidateMocks = (siblingIds: readonly string[], seq: number): void => {
+    for (const siblingId of siblingIds) {
+      const mock = mockVerification.get(siblingId);
+      if (!mock) continue;
+      mockVerification.set(siblingId, {
+        siblingId,
+        valid: false,
+        lastSeq: seq,
+        contractIds: mock.contractIds,
+      });
+    }
+  };
+
+  const asStringArray = (value: unknown): string[] =>
+    Array.isArray(value) ? (value as unknown[]).filter((v): v is string => typeof v === 'string') : [];
 
   const brickEntry = (id: string) => {
     const existing = bricks.get(id);
@@ -612,18 +657,9 @@ export function projectEvents(events: readonly BricksEvent[]): ProjectionState {
             entry.status = 'breaking';
             entry.specHash = null;
             // Breaking an upstream contract invalidates any already-verified sibling mock.
+            const explicit = asStringArray(p['invalidated_sibling_mocks']);
             const provider = asString(p['provider']);
-            if (provider) {
-              const mock = mockVerification.get(provider);
-              if (mock) {
-                mockVerification.set(provider, {
-                  siblingId: provider,
-                  valid: false,
-                  lastSeq: event.seq,
-                  contractIds: mock.contractIds,
-                });
-              }
-            }
+            invalidateMocks(explicit.length > 0 ? explicit : provider ? [provider] : [], event.seq);
           } else {
             const status = asContractStatus(p['status']);
             if (status) entry.status = status;
@@ -693,6 +729,16 @@ export function projectEvents(events: readonly BricksEvent[]): ProjectionState {
             decidedBy: event.actor.kind,
           });
         }
+        // An approved proposal that carried breaking contract changes records the sibling mocks
+        // it invalidated; fold that in so the projection agrees with the applied blueprint.
+        if (event.type === 'proposal.approved') {
+          invalidateMocks(asStringArray(p['invalidated_sibling_mocks']), event.seq);
+        }
+        break;
+      }
+      case 'blueprint.external_sync': {
+        // External spec drift breaks frozen contracts too: their sibling mocks go stale.
+        invalidateMocks(asStringArray(p['invalidated_sibling_mocks']), event.seq);
         break;
       }
       default:

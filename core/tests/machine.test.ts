@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  BLOCKABLE_BRICK_STATUSES,
   BRICK_TRANSITIONS,
   CONTRACT_TRANSITIONS,
   DRIFTABLE_BRICK_STATUSES,
@@ -67,15 +68,87 @@ describe('core/machine: Brick lifecycle closed set', () => {
     }
   });
 
-  it('encodes the DESIGN §3.1 edges explicitly', () => {
-    assert.deepEqual(BRICK_TRANSITIONS.proposed, ['scaffolded', 'archived', 'blocked']);
-    assert.deepEqual(BRICK_TRANSITIONS.scaffolded, ['active', 'blocked']);
-    assert.deepEqual(BRICK_TRANSITIONS.active, ['verifying', 'drifted', 'blocked']);
-    assert.deepEqual(BRICK_TRANSITIONS.verifying, ['ready', 'active', 'blocked']);
-    assert.deepEqual(BRICK_TRANSITIONS.integrated, ['published', 'drifted', 'blocked']);
-    assert.deepEqual(BRICK_TRANSITIONS.drifted, ['active', 'blocked']);
-    for (const target of ['integrated', 'published', 'drifted', 'archived']) {
-      assert.ok(BRICK_TRANSITIONS.ready.includes(target as BrickStatus), `ready -> ${target}`);
+  it('encodes the DESIGN §3.1 edges exactly — the whole closed table, edge for edge', () => {
+    // Transcribed verbatim from DESIGN.md §3.1; any drift from the design document fails here.
+    const designEdges: Record<BrickStatus, readonly BrickStatus[]> = {
+      proposed: ['scaffolded', 'archived'],
+      scaffolded: ['active', 'blocked'],
+      active: ['verifying', 'drifted', 'blocked'],
+      verifying: ['ready', 'active', 'blocked'],
+      ready: ['integrated', 'published', 'drifted', 'archived'],
+      integrated: ['published', 'drifted'],
+      published: [],
+      drifted: ['active'],
+      archived: [],
+      blocked: [],
+    };
+    for (const status of BRICK_STATUSES) {
+      assert.deepEqual([...BRICK_TRANSITIONS[status]].sort(), [...designEdges[status]].sort(), `edges out of "${status}"`);
+    }
+    assert.deepEqual(Object.keys(BRICK_TRANSITIONS).sort(), Object.keys(designEdges).sort());
+  });
+
+  it('B1: rejects edges DESIGN §3.1 does not draw (published->drifted, ->blocked from non-blockable states)', () => {
+    // Review rev-att-001-01 measured these as wrongly accepted before the fix.
+    const rejected: [BrickStatus, BrickStatus][] = [
+      ['published', 'drifted'],
+      ['published', 'active'],
+      ['proposed', 'blocked'],
+      ['ready', 'blocked'],
+      ['integrated', 'blocked'],
+      ['drifted', 'blocked'],
+    ];
+    for (const [from, to] of rejected) {
+      // A non-empty reason is supplied so the rejection can only come from the closed table,
+      // never from the "blocked requires a reason" precondition.
+      const err = expectBricksError(
+        () => assertBrickTransition({ from, to, reason: 'attempted' }),
+        'INVALID_TRANSITION',
+      );
+      assert.equal(err.details['from'], from);
+      assert.equal(err.details['to'], to);
+      assert.equal(canTransitionBrick({ from, to, reason: 'attempted' }), false);
+    }
+    // Only scaffolded / active / verifying are blockable, and abbreviated design edges are gone.
+    assert.deepEqual([...BLOCKABLE_BRICK_STATUSES].sort(), ['active', 'scaffolded', 'verifying']);
+  });
+
+  it('accepts exactly the §3.1 positive edges and nothing more', () => {
+    const positive: [BrickStatus, BrickStatus][] = [
+      ['proposed', 'scaffolded'],
+      ['proposed', 'archived'],
+      ['scaffolded', 'active'],
+      ['scaffolded', 'blocked'],
+      ['active', 'verifying'],
+      ['active', 'drifted'],
+      ['active', 'blocked'],
+      ['verifying', 'ready'],
+      ['verifying', 'active'],
+      ['verifying', 'blocked'],
+      ['ready', 'integrated'],
+      ['ready', 'published'],
+      ['ready', 'drifted'],
+      ['ready', 'archived'],
+      ['integrated', 'published'],
+      ['integrated', 'drifted'],
+      ['drifted', 'active'],
+    ];
+    for (const [from, to] of positive) {
+      assert.ok(canTransitionBrick({ from, to, reason: 'r' }), `${from} -> ${to} must be legal`);
+    }
+    // Exhaustive: every (from, to) pair outside §3.1 (and outside blocked-recovery) is rejected.
+    const allowed = new Set(positive.map(([f, t]) => `${f}->${t}`));
+    for (const from of BRICK_STATUSES) {
+      if (from === 'blocked') continue;
+      for (const to of BRICK_STATUSES) {
+        if (from === to) continue;
+        const expected = allowed.has(`${from}->${to}`);
+        assert.equal(
+          canTransitionBrick({ from, to, reason: 'r' }),
+          expected,
+          `${from} -> ${to} should be ${expected ? 'legal' : 'illegal'}`,
+        );
+      }
     }
   });
 

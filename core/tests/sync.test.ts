@@ -71,6 +71,27 @@ function eventsOf(root: string) {
   return readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
 }
 
+/** Overwrite a contract's fields in a blueprint copy (spec_hash removal included). */
+function withContracts(
+  bp: Blueprint,
+  patch: Record<string, Record<string, unknown>>,
+): Blueprint {
+  return {
+    ...bp,
+    contracts: bp.contracts.map((c) => {
+      const p = patch[c.id];
+      if (!p) return c;
+      // `exactOptionalPropertyTypes`: an explicit `undefined` patch value means "drop the field".
+      const merged: Record<string, unknown> = { ...c };
+      for (const [key, value] of Object.entries(p)) {
+        if (value === undefined) delete merged[key];
+        else merged[key] = value;
+      }
+      return merged as unknown as Blueprint['contracts'][number];
+    }),
+  };
+}
+
 function gitAvailable(): boolean {
   try {
     execFileSync('git', ['--version'], { stdio: 'ignore' });
@@ -154,16 +175,15 @@ describe('core/sync: spec hashing', () => {
 describe('core/sync: freezeContract', () => {
   it('freezes a draft contract: computes spec_hash, transitions, writes contract.frozen', () => {
     const root = makeTempRoot();
-    const blueprint = makeBlueprint({ scenario: 'no-siblings' });
-    writeFileSync(join(root, 'placeholder'), '');
-    mkdirSync(join(root, 'contracts'), { recursive: true });
-    writeFileSync(join(root, 'contracts/audit__log.md'), '# audit\n');
-    const draft: Blueprint = {
-      ...blueprint,
-      contracts: blueprint.contracts.map((c) =>
-        c.id === 'audit/log' ? { ...c, status: 'draft' as const, spec_hash: undefined } as never : c,
-      ),
-    };
+    // Start from a draft contract (built as draft, not mutated into draft: frozen -> draft is
+    // itself an illegal transition and would now be rejected by the write path).
+    const draft = withContracts(makeBlueprint({ scenario: 'no-siblings' }), {
+      'audit/log': { status: 'draft', spec_hash: undefined },
+    });
+    for (const [rel, content] of Object.entries(specFilesFor(draft))) {
+      mkdirSync(join(root, rel, '..'), { recursive: true });
+      writeFileSync(join(root, rel), content);
+    }
     initStructure({ rootDir: root, blueprint: draft, actor: system });
     const before = readBlueprintYaml(root);
 
@@ -175,43 +195,58 @@ describe('core/sync: freezeContract', () => {
 
     const onDisk = readBlueprintYaml(root);
     assert.equal(onDisk.contracts.find((c) => c.id === 'audit/log')!.spec_hash, result.specHash);
-    assert.equal(eventsOf(root).at(-1)!.type, 'contract.frozen');
+    // `contract.frozen` is the primary (first) event; status bookkeeping follows it in the batch.
+    const batch = eventsOf(root).filter((e) => e.payload['revision'] === result.revision);
+    assert.equal(batch[0]!.type, 'contract.frozen');
+    assert.equal(batch[0]!.payload['batch_primary'], undefined);
+    assert.equal(batch.filter((e) => e.payload['batch_primary'] === 'contract.frozen')[0]?.type, 'contract.defined');
+    assert.equal(projectEvents(eventsOf(root)).contracts['audit/log']!.status, 'frozen');
   });
 
   it('refuses to freeze a missing spec file and writes nothing', () => {
-    const { root, blueprint } = setup('no-siblings');
-    const current = readBlueprintYaml(root);
-    const draft: Blueprint = {
-      ...current,
-      contracts: current.contracts.map((c) =>
-        c.id === 'audit/log' ? { ...c, status: 'draft' as const } : c,
-      ),
-    };
-    writeBlueprint({ rootDir: root, baseRevision: current.revision, next: draft, actor: system, type: 'contract.defined' });
-    const r2 = readBlueprintYaml(root).revision;
-    mkdirSync(join(root, 'contracts'), { recursive: true });
-    // Remove the spec that the draft contract points at.
-    const specPath = join(root, blueprint.contracts[0]!.spec_path);
-    if (existsSync(specPath)) writeFileSync(specPath, readFileSync(specPath));
+    const root = makeTempRoot();
+    // Build the draft states up front (freezing mutates status; drafting a frozen contract is illegal).
+    const base = makeBlueprint({ scenario: 'no-siblings' });
+    const draft = withContracts(base, { 'audit/log': { status: 'draft', spec_hash: undefined } });
+    for (const [rel, content] of Object.entries(specFilesFor(draft))) {
+      mkdirSync(join(root, rel, '..'), { recursive: true });
+      writeFileSync(join(root, rel), content);
+    }
+    initStructure({ rootDir: root, blueprint: draft, actor: system });
 
-    const ok = freezeContract({ rootDir: root, contractId: 'audit/log', baseRevision: r2, actor: master });
+    // Sanity: freezing a present spec file works from the draft state.
+    const ok = freezeContract({
+      rootDir: root,
+      contractId: 'audit/log',
+      baseRevision: readBlueprintYaml(root).revision,
+      actor: master,
+    });
     assert.equal(ok.contract.status, 'frozen');
 
-    // Now point at a genuinely missing file.
-    const cur = readBlueprintYaml(root);
-    const broken: Blueprint = {
-      ...cur,
-      contracts: cur.contracts.map((c) =>
-        c.id === 'audit/log' ? { ...c, status: 'draft' as const, spec_path: 'contracts/does-not-exist.md' } : c,
-      ),
-    };
-    writeBlueprint({ rootDir: root, baseRevision: cur.revision, next: broken, actor: system, type: 'contract.defined' });
-    const snapshot = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
+    // Now point the (still draft) contract at a genuinely missing file: `breaking -> draft` is not
+    // allowed either, so start the second scenario from a fresh structure instead.
+    const root2 = makeTempRoot();
+    const brokenDraft = withContracts(base, {
+      'audit/log': { status: 'draft', spec_hash: undefined, spec_path: 'contracts/does-not-exist.md' },
+    });
+    for (const [rel, content] of Object.entries(specFilesFor(brokenDraft))) {
+      if (rel === 'contracts/does-not-exist.md') continue;
+      mkdirSync(join(root2, rel, '..'), { recursive: true });
+      writeFileSync(join(root2, rel), content);
+    }
+    initStructure({ rootDir: root2, blueprint: brokenDraft, actor: system });
+    const snapshot = readFileSync(join(root2, 'blueprint.yaml'), 'utf8');
     expectBricksError(
-      () => freezeContract({ rootDir: root, contractId: 'audit/log', baseRevision: readBlueprintYaml(root).revision, actor: master }),
+      () =>
+        freezeContract({
+          rootDir: root2,
+          contractId: 'audit/log',
+          baseRevision: readBlueprintYaml(root2).revision,
+          actor: master,
+        }),
       'VALIDATION_FAILED',
     );
-    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), snapshot);
+    assert.equal(readFileSync(join(root2, 'blueprint.yaml'), 'utf8'), snapshot);
   });
 
   it('rejects an illegal transition (frozen -> frozen) and a stale CAS', () => {
@@ -256,11 +291,16 @@ describe('core/sync: drift propagation', () => {
     const drifted = events.filter((e) => e.type === 'brick.drifted');
     assert.equal(drifted.length, 1);
     assert.equal(drifted[0]!.payload['brick_id'], 'billing');
-    // Batch order: primary blueprint.external_sync first, then the brick.drifted events,
-    // all sharing one revision and one CAS check.
-    const batch = events.slice(-2);
-    assert.deepEqual(batch.map((e) => e.type), ['blueprint.external_sync', 'brick.drifted']);
-    assert.equal(new Set(batch.map((e) => e.payload['revision'])).size, 1);
+    // The commit is ONE batch: the primary `blueprint.external_sync` plus the `brick.drifted`
+    // event (and any status bookkeeping) all share a single revision and one CAS check.
+    const batch = events.filter((e) => e.payload['revision'] === after.revision);
+    const primary = batch.filter((e) => e.payload['batch_primary'] === undefined);
+    assert.deepEqual(primary.map((e) => e.type), ['blueprint.external_sync']);
+    assert.ok(batch.some((e) => e.type === 'brick.drifted'), 'brick.drifted in the same batch');
+    // Every brick.drifted of the batch names the bulk event it belongs to.
+    for (const e of batch.filter((ev) => ev.type === 'brick.drifted')) {
+      assert.equal(e.payload['batch_primary'], 'blueprint.external_sync');
+    }
   });
 
   it('does not drift consumers outside active/ready/integrated', () => {
@@ -573,6 +613,106 @@ describe('core/sync: external git diagnostics', { skip: !gitAvailable() && 'git 
   });
 });
 
+describe('core/sync: B3 bumpContractBreaking is ONE atomic CAS write', () => {
+  it('bumps breaking AND drifts consumers in a single revision, single batch, single event log append', () => {
+    const { root } = setup('with-mock');
+    const before = readBlueprintYaml(root);
+    const eventsBefore = eventsOf(root).length;
+
+    const result = bumpContractBreaking({
+      rootDir: root,
+      contractId: 'auth/token',
+      baseRevision: before.revision,
+      actor: master,
+    });
+
+    // Exactly ONE revision bump — not two.
+    assert.equal(result.revision, before.revision + 1);
+    const after = readBlueprintYaml(root);
+    assert.equal(after.revision, before.revision + 1);
+    assert.equal(after.contracts.find((c) => c.id === 'auth/token')!.status, 'breaking');
+    assert.equal(after.bricks.find((b) => b.id === 'billing')!.status, 'drifted');
+
+    // Contract and consumers land in the same revision <=> no half-applied state was ever on disk.
+    const batch = eventsOf(root).slice(eventsBefore);
+    assert.equal(new Set(batch.map((e) => e.payload['revision'])).size, 1);
+    assert.equal(batch[0]!.type, 'contract.breaking_bumped');
+    assert.equal(batch[0]!.payload['batch_primary'], undefined);
+    const drifted = batch.filter((e) => e.type === 'brick.drifted');
+    assert.deepEqual(drifted.map((e) => e.payload['brick_id']), ['billing']);
+    // Projection agrees with the file.
+    const state = projectEvents(eventsOf(root));
+    assert.equal(state.bricks['billing']!.status, 'drifted');
+    assert.equal(state.contracts['auth/token']!.status, 'breaking');
+  });
+
+  it('single CAS: a stale base_revision leaves contract AND consumers untouched (no half state)', () => {
+    const { root } = setup('with-mock');
+    const before = readBlueprintYaml(root);
+    const blueprintBefore = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
+    const eventsBefore = readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8');
+
+    expectBricksError(
+      () =>
+        bumpContractBreaking({
+          rootDir: root,
+          contractId: 'auth/token',
+          baseRevision: before.revision + 7,
+          actor: master,
+        }),
+      'REVISION_CONFLICT',
+    );
+
+    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), blueprintBefore);
+    assert.equal(readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8'), eventsBefore);
+    // The measured defect was "contract breaking, consumers not drifted". Neither happened.
+    const cur = readBlueprintYaml(root);
+    assert.equal(cur.contracts.find((c) => c.id === 'auth/token')!.status, 'frozen');
+    assert.equal(cur.bricks.find((b) => b.id === 'billing')!.status, 'active');
+  });
+
+  it('sibling-provided contract: mock invalidation rides along in the same batch', () => {
+    const { root } = setup('with-mock');
+    // Verify the mock first so there is a valid state to invalidate.
+    recordMockVerified({ rootDir: root, siblingId: 'payment-gw', actor: system, contractIds: ['payment/checkout'] });
+    assert.equal(projectEvents(eventsOf(root)).mockVerification['payment-gw']!.valid, true);
+
+    const before = readBlueprintYaml(root);
+    const result = bumpContractBreaking({
+      rootDir: root,
+      contractId: 'payment/checkout',
+      baseRevision: before.revision,
+      actor: master,
+    });
+    assert.equal(result.revision, before.revision + 1);
+    assert.deepEqual(result.invalidatedMocks, [{ siblingId: 'payment-gw', mockPath: 'mocks/payment-gw' }]);
+    assert.deepEqual(result.driftedBrickIds, ['billing']);
+
+    const state = projectEvents(eventsOf(root));
+    assert.equal(state.mockVerification['payment-gw']!.valid, false);
+    const batch = eventsOf(root).filter((e) => e.payload['revision'] === result.revision);
+    assert.ok(batch.some((e) => e.type === 'sibling.mock_verified' && e.payload['valid'] === false));
+    assert.ok(batch.some((e) => e.type === 'brick.drifted' && e.payload['brick_id'] === 'billing'));
+  });
+
+  it('mockless sibling / zero siblings: graceful skip, still one revision', () => {
+    for (const scenario of ['mockless', 'no-siblings'] as const) {
+      const { root } = setup(scenario);
+      const before = readBlueprintYaml(root);
+      const contractId = scenario === 'mockless' ? 'payment/checkout' : 'auth/token';
+      const result = bumpContractBreaking({
+        rootDir: root,
+        contractId,
+        baseRevision: before.revision,
+        actor: master,
+      });
+      assert.equal(result.revision, before.revision + 1, scenario);
+      assert.deepEqual(result.invalidatedMocks, [], scenario);
+      assert.equal(readBlueprintYaml(root).contracts.find((c) => c.id === contractId)!.status, 'breaking');
+    }
+  });
+});
+
 describe('core/sync: mock verification recording', () => {
   it('records sibling.mock_verified for a mock-bearing sibling', () => {
     const { root } = setup('with-mock');
@@ -588,9 +728,17 @@ describe('core/sync: mock verification recording', () => {
     assert.equal(result.recorded, false);
   });
 
-  it('unknown sibling raises MOCK_NOT_FOUND', () => {
+  it('unknown sibling raises INVALID_INPUT (distinct from a known sibling without a mock)', () => {
     const { root } = setup('no-siblings');
-    expectBricksError(() => recordMockVerified({ rootDir: root, siblingId: 'ghost', actor: system }), 'MOCK_NOT_FOUND');
+    const err = expectBricksError(
+      () => recordMockVerified({ rootDir: root, siblingId: 'ghost', actor: system }),
+      'INVALID_INPUT',
+    );
+    assert.equal(err.details['siblingId'], 'ghost');
+    // Known-but-mockless stays a graceful no-op, never an error.
+    const mocklessRoot = setup('mockless').root;
+    const mockless = recordMockVerified({ rootDir: mocklessRoot, siblingId: 'payment-gw', actor: system });
+    assert.equal(mockless.recorded, false);
   });
 
   it('re-verifying after invalidation restores a valid mock', () => {

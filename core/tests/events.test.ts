@@ -165,6 +165,73 @@ describe('core/events: append and read', () => {
     );
     assert.equal(readFileSync(file, 'utf8'), '');
   });
+
+  it('B6: selects by payload revision, so side events on a stale revision are not mixed in', () => {
+    // revision and seq are decoupled: side events repeat the *current* revision while seq advances.
+    const stream: BricksEvent[] = [
+      ev(1, 'structure.init', { structure_id: 'acme', revision: 1 }),
+      ev(2, 'blueprint.brick_upserted', { brick_id: 'auth', revision: 2 }),
+      // side events at revision 2 (they bump seq, not revision)
+      ev(3, 'proposal.created', { proposal_id: 'prop-0001', revision: 2 }),
+      ev(4, 'sibling.mock_verified', { sibling_id: 'payment-gw', revision: 2 }),
+      ev(5, 'guard.write_denied', { path: 'bricks/auth/x.ts', revision: 2 }),
+      ev(6, 'blueprint.brick_upserted', { brick_id: 'billing', revision: 3 }),
+      ev(7, 'contract.frozen', { contract_id: 'auth/token', revision: 3 }),
+    ];
+    // base 2 -> current 3 must yield exactly the two revision-3 events...
+    const summary = summarizeRevisionRange(stream, 2, 3);
+    assert.equal(summary.totalChanges, 2);
+    assert.deepEqual(summary.byType, { 'blueprint.brick_upserted': 1, 'contract.frozen': 1 });
+    assert.deepEqual(summary.events.map((e) => e.seq), [6, 7]);
+    // ...and must NOT pull in the revision-2 side events (seq 3..5 would have matched a seq filter).
+    assert.ok(!summary.events.some((e) => e.type === 'proposal.created' || e.type === 'guard.write_denied'));
+
+    // base 3 -> current 3: nothing changed even though seq advanced past revision.
+    const empty = summarizeRevisionRange(stream, 3, 3);
+    assert.equal(empty.totalChanges, 0);
+    assert.deepEqual(empty.events, []);
+  });
+
+  it('B6: a seq-free legacy record still falls back to seq (1:1 convention)', () => {
+    const legacy: BricksEvent[] = [
+      ev(1, 'structure.init', { structure_id: 'acme' }),
+      ev(2, 'blueprint.brick_upserted', { brick_id: 'auth' }),
+      ev(3, 'contract.frozen', { contract_id: 'auth/token' }),
+    ];
+    const summary = summarizeRevisionRange(legacy, 1, 3);
+    assert.equal(summary.totalChanges, 2);
+    assert.deepEqual(summary.events.map((e) => e.seq), [2, 3]);
+  });
+
+  it('B6: projectEvents invalidates the mock listed in proposal.approved / external_sync', () => {
+    const stream: BricksEvent[] = [
+      ev(1, 'sibling.mock_verified', { sibling_id: 'payment-gw', contract_ids: ['payment/checkout'] }),
+      ev(2, 'proposal.approved', { proposal_id: 'prop-0001', invalidated_sibling_mocks: ['payment-gw'] }),
+    ];
+    assert.equal(projectEvents(stream).mockVerification['payment-gw']!.valid, false);
+
+    // explicit list wins over a stale `provider` guess on a breaking bump
+    const bump: BricksEvent[] = [
+      ev(1, 'sibling.mock_verified', { sibling_id: 'a' }),
+      ev(2, 'sibling.mock_verified', { sibling_id: 'b' }),
+      ev(3, 'contract.breaking_bumped', { contract_id: 'x', provider: 'a', invalidated_sibling_mocks: ['b'] }),
+    ];
+    const state = projectEvents(bump);
+    assert.equal(state.mockVerification['b']!.valid, false);
+    assert.equal(state.mockVerification['a']!.valid, true, 'provider is only a fallback');
+
+    const ext: BricksEvent[] = [
+      ev(1, 'sibling.mock_verified', { sibling_id: 'a' }),
+      ev(2, 'blueprint.external_sync', { invalidated_sibling_mocks: ['a'] }),
+    ];
+    assert.equal(projectEvents(ext).mockVerification['a']!.valid, false);
+
+    // Unknown / absent sibling ids are a no-op, never an error.
+    const none: BricksEvent[] = [
+      ev(1, 'proposal.approved', { proposal_id: 'prop-0002', invalidated_sibling_mocks: ['ghost'] }),
+    ];
+    assert.deepEqual(projectEvents(none).mockVerification, {});
+  });
 });
 
 describe('core/events: revision summary', () => {

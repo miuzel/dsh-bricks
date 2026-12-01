@@ -24,6 +24,7 @@ import {
   writeBlueprint,
 } from '../storage.ts';
 import { parseYaml, stringifyYaml } from '../yaml.ts';
+import { recordMockVerified } from '../sync.ts';
 import { readEvents, projectEvents } from '../events.ts';
 import { BricksError } from '../errors.ts';
 import type { Blueprint } from '../model.ts';
@@ -118,6 +119,35 @@ describe('core/yaml: closed-subset codec', () => {
       assert.equal(back[key], (value as Record<string, unknown>)[key], `key ${key}`);
       assert.equal(typeof back[key], 'string', `key ${key} must stay a string`);
     }
+  });
+
+  it('quotes number-like strings so external YAML loaders keep them as strings', () => {
+    // Versions like `1.0` / `1.5` are the motivating case: a YAML 1.2 loader reads them as floats.
+    const numberLike = ['1.0', '1.5', '01', '1e5', '0x10', '0o7', '.inf', '.nan', '-1.0', '+7', '0b1010', '007'];
+    const value = Object.fromEntries(numberLike.map((v, i) => [`v${i}`, v]));
+    const text = stringifyYaml(value);
+    for (const [key] of Object.entries(value)) {
+      const line = text.split('\n').find((l) => l.startsWith(`${key}:`))!;
+      assert.ok(line, `key ${key} present`);
+      assert.match(line, /: ".*"$/, `${key} must be emitted double-quoted, got: ${line}`);
+    }
+    // …and the round-trip through our own parser still yields strings, not numbers.
+    const back = parseYaml(text) as Record<string, unknown>;
+    for (const [key, original] of Object.entries(value)) {
+      assert.equal(back[key], original);
+      assert.equal(typeof back[key], 'string');
+    }
+  });
+
+  it('does NOT quote genuine semver / path strings (no false positives)', () => {
+    // `^1.2.0` is deliberately absent: a leading `^` is not plain-safe YAML and must be quoted.
+    const plain = ['1.0.0', '0.3.1', '1.0.0-rc.1', 'v1.0', 'axiom-1', 'contracts/a__b.md', 'auth/token', 'ready'];
+    const value = Object.fromEntries(plain.map((v, i) => [`p${i}`, v]));
+    const text = stringifyYaml(value);
+    for (const s of ['1.0.0', '0.3.1', 'contracts/a__b.md', 'auth/token', 'axiom-1']) {
+      assert.ok(!text.includes(`"${s}"`), `${s} should not be quoted:\n${text}`);
+    }
+    assert.deepEqual(parseYaml(text), value);
   });
 
   it('preserves numbers, booleans and null', () => {
@@ -291,7 +321,16 @@ describe('core/storage: CAS optimistic locking', () => {
     const result = writeBlueprint({ rootDir: root, baseRevision: 1, next, actor: master, type: 'blueprint.brick_upserted' });
     assert.equal(result.revision, 2);
     assert.equal(readBlueprintYaml(root).revision, 2);
-    assert.equal(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).at(-1)!.type, 'blueprint.brick_upserted');
+    // The caller's event is the primary one (first in the batch); status bookkeeping for the
+    // `scaffolded -> active` move follows it and is tagged with `batch_primary`.
+    const batch = readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).filter(
+      (e) => e.payload['revision'] === 2,
+    );
+    assert.equal(batch[0]!.type, 'blueprint.brick_upserted');
+    const bookkeeping = batch.filter((e) => e.payload['batch_primary'] !== undefined);
+    assert.deepEqual(bookkeeping.map((e) => e.type), ['brick.transition']);
+    assert.equal(bookkeeping[0]!.payload['brick_id'], 'gateway');
+    assert.equal(bookkeeping[0]!.payload['to'], 'active');
   });
 
   it('rejects a stale base_revision with REVISION_CONFLICT and a change digest, zero side effects', () => {
@@ -715,6 +754,493 @@ describe('core/storage: Proposal lifecycle', () => {
     const state = projectEvents(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }));
     assert.equal(state.proposals[id]!.status, 'approved');
     assert.equal(state.proposals[id]!.decidedBy, 'user');
+  });
+});
+
+describe('core/storage: B2 write-path state-machine enforcement', () => {
+  /** Set every brick's status in a blueprint copy. */
+  function withBrickStatus(bp: Blueprint, patch: Record<string, Blueprint['bricks'][number]['status']>): Blueprint {
+    return { ...bp, bricks: bp.bricks.map((b) => (patch[b.id] ? { ...b, status: patch[b.id]! } : b)) };
+  }
+
+  function eventsFile(root: string): string {
+    return join(root, '.dsh-brick/events.jsonl');
+  }
+
+  /**
+   * Drive `gateway` (scaffolded in the fixture) to `published` through the *legal* §3.1 chain, one
+   * boring write per hop. Each hop proves the allowed edges really are allowed end to end.
+   */
+  function driveGatewayToPublished(root: string): Blueprint {
+    const chain: Blueprint['bricks'][number]['status'][] = ['active', 'verifying', 'ready', 'published'];
+    for (const status of chain) {
+      const cur = readBlueprintYaml(root);
+      writeBlueprint({
+        rootDir: root,
+        baseRevision: cur.revision,
+        next: withBrickStatus(cur, { gateway: status }),
+        actor: master,
+        type: 'blueprint.brick_upserted',
+      });
+    }
+    const done = readBlueprintYaml(root);
+    assert.equal(done.bricks.find((b) => b.id === 'gateway')!.status, 'published');
+    return done;
+  }
+
+  it('rejects published -> active via writeBlueprint with INVALID_TRANSITION and zero side effects', () => {
+    // Reproduce the reviewer's measured hole: `gateway` is published, a write tries to revive it.
+    const { root } = init('no-siblings');
+    const published = driveGatewayToPublished(root);
+
+    const before = snapshotTree(root);
+    const err = expectBricksError(
+      () =>
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: published.revision,
+          next: withBrickStatus(published, { gateway: 'active' }),
+          actor: master,
+          type: 'blueprint.brick_upserted',
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.equal(err.details['from'], 'published');
+    assert.equal(err.details['to'], 'active');
+    // The whole tree — blueprint.yaml AND events.jsonl — is byte-identical.
+    assert.deepEqual(snapshotTree(root), before);
+    assert.equal(readBlueprintYaml(root).revision, published.revision);
+  });
+
+  it('rejects published -> active via submitBlueprintChange (even when it would route to a Proposal)', () => {
+    const { root } = init('no-siblings');
+    const published = driveGatewayToPublished(root);
+
+    const before = snapshotTree(root);
+    for (const forceProposal of [false, true]) {
+      expectBricksError(
+        () =>
+          submitBlueprintChange({
+            rootDir: root,
+            baseRevision: published.revision,
+            next: withBrickStatus(published, { gateway: 'active' }),
+            actor: master,
+            type: 'blueprint.brick_upserted',
+            ...(forceProposal ? { forceProposal: true } : {}),
+          }),
+        'INVALID_TRANSITION',
+      );
+    }
+    assert.deepEqual(snapshotTree(root), before);
+    assert.equal(listProposals(root).length, 0, 'no unusable proposal was queued');
+  });
+
+  it('rejects the other illegal moves from the brief with zero side effects', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const before = snapshotTree(root);
+    // `gateway` is scaffolded in the fixture: proposed->ready and ready->blocked are illegal.
+    const cases: Array<Record<string, Blueprint['bricks'][number]['status']>> = [
+      { gateway: 'integrated' }, // scaffolded -> integrated
+      { gateway: 'verifying' }, // scaffolded -> verifying
+      { gateway: 'drifted' }, // scaffolded -> drifted
+      { audit: 'blocked' }, // ready -> blocked (not a DESIGN §3.1 edge)
+    ];
+    for (const patch of cases) {
+      expectBricksError(
+        () =>
+          writeBlueprint({
+            rootDir: root,
+            baseRevision: bp.revision,
+            next: withBrickStatus(bp, patch),
+            actor: master,
+            payload: { reason: 'attempted' },
+            type: 'blueprint.brick_upserted',
+          }),
+        'INVALID_TRANSITION',
+      );
+    }
+    assert.deepEqual(snapshotTree(root), before);
+  });
+
+  it('rejects illegal CONTRACT transitions on the write path (draft->breaking, breaking->draft)', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const withContract = (id: string, status: 'draft' | 'frozen' | 'breaking' | 'deprecated', from: Blueprint): Blueprint => ({
+      ...from,
+      contracts: from.contracts.map((c) => (c.id === id ? { ...c, status } : c)),
+    });
+
+    // frozen -> draft is illegal (a contract is never un-frozen back to draft).
+    const before = snapshotTree(root);
+    expectBricksError(
+      () =>
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: withContract('audit/log', 'draft', bp),
+          actor: master,
+          type: 'contract.defined',
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.deepEqual(snapshotTree(root), before);
+
+    // Build a fresh structure whose contracts start as `draft`, then attack it:
+    // draft -> breaking is illegal.
+    const draftRoot = makeTempRoot();
+    const base = makeBlueprint({ scenario: 'no-siblings' });
+    const allDraft: Blueprint = {
+      ...base,
+      contracts: base.contracts.map((c) => {
+        const copy: Record<string, unknown> = { ...c, status: 'draft' };
+        delete copy['spec_hash'];
+        return copy as unknown as Blueprint['contracts'][number];
+      }),
+    };
+    for (const [rel, content] of Object.entries(specFilesFor(allDraft))) {
+      mkdirSync(join(draftRoot, rel, '..'), { recursive: true });
+      writeFileSync(join(draftRoot, rel), content);
+    }
+    initStructure({ rootDir: draftRoot, blueprint: allDraft, actor: { kind: 'system' } });
+    const cur = readBlueprintYaml(draftRoot);
+    const snapshot = snapshotTree(draftRoot);
+    expectBricksError(
+      () =>
+        writeBlueprint({
+          rootDir: draftRoot,
+          baseRevision: cur.revision,
+          next: withContract('audit/log', 'breaking', cur),
+          actor: master,
+          type: 'contract.breaking_bumped',
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.deepEqual(snapshotTree(draftRoot), snapshot);
+
+    // and deprecated -> frozen is illegal too. Deprecating a contract that edges still reference
+    // is refused by the topology gate, so park `gateway`'s own (unused) contract: add one first.
+    const dep = readBlueprintYaml(draftRoot) ;
+    const withSpare: Blueprint = {
+      ...dep,
+      contracts: [
+        ...dep.contracts,
+        {
+          id: 'gateway/spare',
+          provider: 'gateway',
+          version: '1.0.0',
+          kind: 'http',
+          spec_path: 'contracts/gateway__spare.md',
+          status: 'draft',
+        },
+      ],
+    };
+    writeBlueprint({
+      rootDir: draftRoot,
+      baseRevision: dep.revision,
+      next: withSpare,
+      actor: master,
+      type: 'contract.defined',
+    });
+    const spare = readBlueprintYaml(draftRoot);
+    writeBlueprint({
+      rootDir: draftRoot,
+      baseRevision: spare.revision,
+      next: withContract('gateway/spare', 'deprecated', spare),
+      actor: master,
+      type: 'contract.defined',
+    });
+    const deprecated = readBlueprintYaml(draftRoot);
+    const snap2 = snapshotTree(draftRoot);
+    // deprecated -> breaking is illegal (only `deprecated -> frozen` may revive it).
+    expectBricksError(
+      () =>
+        writeBlueprint({
+          rootDir: draftRoot,
+          baseRevision: deprecated.revision,
+          next: withContract('gateway/spare', 'breaking', deprecated),
+          actor: master,
+          type: 'contract.breaking_bumped',
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.deepEqual(snapshotTree(draftRoot), snap2);
+    // …while the sanctioned revival `deprecated -> frozen` IS accepted.
+    writeBlueprint({
+      rootDir: draftRoot,
+      baseRevision: deprecated.revision,
+      next: withContract('gateway/spare', 'frozen', deprecated),
+      actor: master,
+      type: 'contract.frozen',
+    });
+    assert.equal(
+      readBlueprintYaml(draftRoot).contracts.find((c) => c.id === 'gateway/spare')!.status,
+      'frozen',
+    );
+  });
+
+  it('records brick.blocked / brick.unblocked so the projection can replay the status', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    // ready -> blocked is illegal, but ready -> drifted -> active is not what we need here:
+    // use `active` for a legal block instead (billing is active).
+    const written = writeBlueprint({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: withBrickStatus(bp, { billing: 'blocked' }),
+      actor: master,
+      type: 'blueprint.brick_upserted',
+      payload: { reason: 'upstream outage' },
+      brickTransitionReasons: { billing: 'upstream outage' },
+    });
+    const state = projectEvents(readEvents({ file: eventsFile(root) }));
+    assert.equal(state.bricks['billing']!.status, 'blocked');
+    assert.equal(state.bricks['billing']!.blockedFrom, 'active');
+    const blocked = readEvents({ file: eventsFile(root) }).filter((e) => e.type === 'brick.blocked');
+    assert.equal(blocked.length, 1);
+    assert.equal(blocked[0]!.payload['reason'], 'upstream outage');
+    assert.equal(blocked[0]!.payload['blocked_from'], 'active');
+    assert.equal(written.blueprint.bricks.find((b) => b.id === 'billing')!.status, 'blocked');
+
+    // Recovering must return to the recorded origin (active) and emit brick.unblocked.
+    const blockedBp = readBlueprintYaml(root);
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: blockedBp.revision,
+      next: withBrickStatus(blockedBp, { billing: 'active' }),
+      actor: master,
+      type: 'blueprint.brick_upserted',
+    });
+    const after = projectEvents(readEvents({ file: eventsFile(root) }));
+    assert.equal(after.bricks['billing']!.status, 'active');
+    assert.equal(after.bricks['billing']!.blockedFrom, null);
+    const unblocked = readEvents({ file: eventsFile(root) }).filter((e) => e.type === 'brick.unblocked');
+    assert.equal(unblocked.length, 1);
+    assert.equal(unblocked[0]!.payload['resumed_to'], 'active');
+
+    // And recovering to anything other than the recorded origin is refused, zero side effects.
+    const thirdAttempt = readBlueprintYaml(root);
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: thirdAttempt.revision,
+      next: withBrickStatus(thirdAttempt, { billing: 'blocked' }),
+      actor: master,
+      payload: { reason: 'again' },
+      type: 'blueprint.brick_upserted',
+    });
+    const reblocked = readBlueprintYaml(root);
+    const snapshot = snapshotTree(root);
+    expectBricksError(
+      () =>
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: reblocked.revision,
+          next: withBrickStatus(reblocked, { billing: 'ready' }),
+          actor: master,
+          type: 'blueprint.brick_upserted',
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.deepEqual(snapshotTree(root), snapshot);
+  });
+
+  it('rejects blocking without a non-empty reason', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const before = snapshotTree(root);
+    for (const opts of [{}, { payload: {} }, { payload: { reason: '   ' } }]) {
+      expectBricksError(
+        () =>
+          writeBlueprint({
+            rootDir: root,
+            baseRevision: bp.revision,
+            next: withBrickStatus(bp, { billing: 'blocked' }),
+            actor: master,
+            type: 'blueprint.brick_upserted',
+            ...(opts.payload !== undefined ? { payload: opts.payload } : {}),
+          }),
+        'INVALID_TRANSITION',
+      );
+    }
+    assert.deepEqual(snapshotTree(root), before);
+  });
+
+  it('createProposal / editProposal refuse an illegal status move instead of queueing it', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const before = snapshotTree(root);
+    expectBricksError(
+      () =>
+        createProposal({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: withBrickStatus(bp, { gateway: 'integrated' }),
+          actor: master,
+          title: 'sneaky',
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.deepEqual(snapshotTree(root), before);
+    assert.equal(listProposals(root).length, 0);
+
+    // A legal proposal is fine, then editing it into an illegal state is refused.
+    const ok = createProposal({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: { ...bp, structure: { ...bp.structure, title: 'Renamed' } },
+      actor: master,
+      title: 'rename',
+    });
+    const afterCreate = snapshotTree(root);
+    expectBricksError(
+      () =>
+        editProposal({
+          rootDir: root,
+          id: ok.id,
+          actor: user,
+          blueprint: withBrickStatus(bp, { gateway: 'published' }),
+        }),
+      'INVALID_TRANSITION',
+    );
+    assert.deepEqual(snapshotTree(root), afterCreate);
+  });
+});
+
+describe('core/storage: B4 approveProposal lands drift + mock invalidation', () => {
+  /** Breaking bump of `auth/token` (internal, consumed by `billing`) that keeps topology valid. */
+  function breakingAuthContract(bp: Blueprint): Blueprint {
+    return {
+      ...bp,
+      contracts: bp.contracts.map((c) =>
+        c.id === 'auth/token' ? { ...c, version: '2.0.0', status: 'breaking' as const } : c,
+      ),
+      edges: bp.edges.map((e) => (e.id === 'e-billing-auth' ? { ...e, version_range: '^2.0.0' } : e)),
+    };
+  }
+
+  /** Breaking bump of the sibling-provided `payment/checkout` (consumed by `billing`). */
+  function breakingSiblingContract(bp: Blueprint): Blueprint {
+    return {
+      ...bp,
+      contracts: bp.contracts.map((c) =>
+        c.id === 'payment/checkout' ? { ...c, version: '3.0.0', status: 'breaking' as const } : c,
+      ),
+      edges: bp.edges.map((e) => (e.id === 'e-billing-payment' ? { ...e, version_range: '^3.0.0' } : e)),
+    };
+  }
+
+  function eventsFile(root: string): string {
+    return join(root, '.dsh-brick/events.jsonl');
+  }
+
+  it('approving a breaking contract change really moves consumers to drifted (file + projection)', () => {
+    const { root } = init('with-mock');
+    const outcome = submitBlueprintChange({
+      rootDir: root,
+      baseRevision: 1,
+      next: breakingAuthContract(readBlueprintYaml(root)),
+      actor: master,
+      type: 'contract.breaking_bumped',
+    });
+    assert.equal(outcome.kind, 'proposal');
+    if (outcome.kind !== 'proposal') return;
+    assert.deepEqual(outcome.proposal.preview.driftedBrickIds, ['billing']);
+    // Before approval nothing changed.
+    assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'billing')!.status, 'active');
+
+    const approved = approveProposal({ rootDir: root, id: outcome.proposal.id, actor: user });
+
+    // The defect: consumers stayed `active`. Now the on-disk blueprint really says drifted.
+    const onDisk = readBlueprintYaml(root);
+    assert.equal(onDisk.bricks.find((b) => b.id === 'billing')!.status, 'drifted');
+    assert.equal(onDisk.contracts.find((c) => c.id === 'auth/token')!.status, 'breaking');
+    assert.equal(approved.applied.bricks.find((b) => b.id === 'billing')!.status, 'drifted');
+
+    // …and the event log agrees: proposal.approved + a brick.drifted for billing, one revision.
+    const batch = readEvents({ file: eventsFile(root) }).filter((e) => e.payload['revision'] === approved.revision);
+    assert.equal(batch[0]!.type, 'proposal.approved');
+    assert.equal(batch[0]!.payload['batch_primary'], undefined);
+    const drifted = batch.filter((e) => e.type === 'brick.drifted');
+    assert.deepEqual(drifted.map((e) => e.payload['brick_id']), ['billing']);
+    assert.equal(new Set(batch.map((e) => e.payload['revision'])).size, 1);
+
+    const state = projectEvents(readEvents({ file: eventsFile(root) }));
+    assert.equal(state.bricks['billing']!.status, 'drifted');
+    assert.equal(state.proposals[outcome.proposal.id]!.status, 'approved');
+  });
+
+  it('approving a sibling-provided breaking contract invalidates its mock in the same batch', () => {
+    const { root } = init('with-mock');
+    const bp = readBlueprintYaml(root);
+    // Verify the mock so there is a valid state to invalidate.
+    recordMockVerified({ rootDir: root, siblingId: 'payment-gw', actor: { kind: 'system' }, contractIds: ['payment/checkout'] });
+    assert.equal(projectEvents(readEvents({ file: eventsFile(root) })).mockVerification['payment-gw']!.valid, true);
+
+    const outcome = submitBlueprintChange({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: breakingSiblingContract(bp),
+      actor: master,
+      type: 'contract.breaking_bumped',
+    });
+    assert.equal(outcome.kind, 'proposal');
+    if (outcome.kind !== 'proposal') return;
+    assert.deepEqual(outcome.proposal.preview.invalidatedSiblingMocks.map((m) => m.siblingId), ['payment-gw']);
+
+    const approved = approveProposal({ rootDir: root, id: outcome.proposal.id, actor: user });
+    assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'billing')!.status, 'drifted');
+
+    const batch = readEvents({ file: eventsFile(root) }).filter((e) => e.payload['revision'] === approved.revision);
+    const primary = batch[0]!;
+    assert.equal(primary.type, 'proposal.approved');
+    assert.deepEqual(primary.payload['invalidated_sibling_mocks'], ['payment-gw']);
+    assert.deepEqual(primary.payload['drifted_bricks'], ['billing']);
+    assert.deepEqual(primary.payload['breaking_contracts'], ['payment/checkout']);
+
+    const state = projectEvents(readEvents({ file: eventsFile(root) }));
+    assert.equal(state.mockVerification['payment-gw']!.valid, false);
+    assert.equal(state.bricks['billing']!.status, 'drifted');
+  });
+
+  it('mockless / zero-sibling structures approve cleanly (no mock work, no error)', () => {
+    for (const scenario of ['mockless'] as const) {
+      const { root } = init(scenario);
+      const bp = readBlueprintYaml(root);
+      const outcome = submitBlueprintChange({
+        rootDir: root,
+        baseRevision: bp.revision,
+        next: breakingSiblingContract(bp),
+        actor: master,
+        type: 'contract.breaking_bumped',
+      });
+      assert.equal(outcome.kind, 'proposal');
+      if (outcome.kind !== 'proposal') return;
+      const approved = approveProposal({ rootDir: root, id: outcome.proposal.id, actor: user });
+      assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'billing')!.status, 'drifted');
+      const primary = readEvents({ file: eventsFile(root) }).find((e) => e.payload['revision'] === approved.revision)!;
+      assert.deepEqual(primary.payload['invalidated_sibling_mocks'], []);
+    }
+  });
+
+  it('is idempotent about already-drifted consumers (no duplicate brick.drifted, no illegal move)', () => {
+    const { root } = init('with-mock');
+    // Nothing to drift: bump a contract nobody consuming is driftable. `audit/log` is consumed by
+    // `auth` (ready) — drift it first, then approve a breaking change on the same contract.
+    const bp = readBlueprintYaml(root);
+    const next: Blueprint = {
+      ...bp,
+      contracts: bp.contracts.map((c) =>
+        c.id === 'audit/log' ? { ...c, version: '2.0.0', status: 'breaking' as const } : c,
+      ),
+      edges: bp.edges.map((e) => (e.id === 'e-auth-audit' ? { ...e, version_range: '^2.0.0' } : e)),
+      bricks: bp.bricks.map((b) => (b.id === 'auth' ? { ...b, status: 'drifted' as const } : b)),
+    };
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next, actor: master, title: 'drift then break' }).id;
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    const batch = readEvents({ file: eventsFile(root) }).filter((e) => e.payload['revision'] === approved.revision);
+    // `auth` was already drifted by the proposal itself => no extra drift event is emitted.
+    assert.deepEqual(batch.filter((e) => e.type === 'brick.drifted'), []);
+    assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'auth')!.status, 'drifted');
   });
 });
 

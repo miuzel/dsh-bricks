@@ -9,10 +9,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { BricksError } from './errors.ts';
-import { assertContractTransition } from './machine.ts';
+import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
 import type { Blueprint, Brick, BrickStatus, Contract } from './model.ts';
 import {
   appendEvent,
@@ -53,14 +53,22 @@ export function computeSpecHash(absolutePath: string): string {
   return `${SPEC_HASH_PREFIX}${createHash('sha256').update(normalized, 'utf8').digest('hex')}`;
 }
 
-/** Locate a contract spec file without escaping `rootDir` (realpath-checked). */
+/**
+ * Locate a contract spec file without escaping `rootDir` (realpath-checked).
+ *
+ * Containment is decided with `path.relative` rather than a string prefix: `startsWith(root)` would
+ * accept a *sibling directory* whose name merely continues the root's name (`/repo` vs
+ * `/repo-evil/x`, or `/repo2/...`), letting a symlink point the spec outside the project.
+ */
 export function resolveSpecPath(rootDir: string, specPath: string): string | null {
   const candidate = pathIn(rootDir, specPath);
   if (!existsSync(candidate)) return null;
   try {
     const rootReal = realpathSync(resolve(rootDir));
     const real = realpathSync(candidate);
-    if (real !== rootReal && !real.startsWith(`${rootReal}/`)) return null;
+    // `relative` yields '' for the root itself and a `..`-prefixed or absolute path when outside.
+    const rel = relative(rootReal, real);
+    if (rel !== '' && (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))) return null;
     if (!statSync(real).isFile()) return null;
     return real;
   } catch {
@@ -278,6 +286,12 @@ export interface BumpContractBreakingInput {
 /**
  * Bump a frozen contract to `breaking` and propagate drift to its consumers.
  * The caller (storage `submitBlueprintChange`) decides whether this requires a Proposal.
+ *
+ * Everything lands in **one** CAS-guarded `writeBlueprint`: the contract becomes `breaking`, every
+ * consuming brick in {@link DRIFTABLE_BRICK_STATUSES} becomes `drifted`, and mock-bearing sibling
+ * providers get their verification invalidated — as one batch of events and one revision bump.
+ * Doing it as two writes (bump, then propagate) would leave a window where the contract is already
+ * `breaking` while its consumers are still `active`, i.e. bricks building against a dead contract.
  */
 export function bumpContractBreaking(input: BumpContractBreakingInput): DriftPropagationResult & {
   readonly revision: number;
@@ -290,29 +304,69 @@ export function bumpContractBreaking(input: BumpContractBreakingInput): DriftPro
   }
   assertContractTransition({ from: contract.status, to: 'breaking' });
 
+  // --- compute the whole post-state in memory, before touching anything ---------------
+  const drifted = new Set<string>();
+  for (const edge of blueprint.edges) {
+    if (edge.contract_id !== contract.id) continue;
+    const consumer = blueprint.bricks.find((b) => b.id === edge.from);
+    if (!consumer) continue;
+    if (!DRIFTABLE_BRICK_STATUSES.includes(consumer.status)) continue;
+    drifted.add(consumer.id);
+  }
+
+  const provider = blueprint.siblings.find((s) => s.id === contract.provider);
+  const invalidatedMocks: { siblingId: string; mockPath: string }[] =
+    provider?.mock !== undefined ? [{ siblingId: provider.id, mockPath: provider.mock.path }] : [];
+
   const contracts: Contract[] = blueprint.contracts.map((c) =>
     c.id === contract.id ? { ...c, status: 'breaking' as const } : c,
   );
+  const bricks: Brick[] = blueprint.bricks.map((b) =>
+    drifted.has(b.id) ? { ...b, status: 'drifted' as BrickStatus } : b,
+  );
+
+  const extraEvents: BlueprintEventSpec[] = [];
+  for (const brickId of [...drifted].sort()) {
+    // Validate each edge against the closed state machine before committing the batch.
+    const brick = blueprint.bricks.find((b) => b.id === brickId)!;
+    assertBrickTransition({ from: brick.status, to: 'drifted' });
+    extraEvents.push({
+      type: 'brick.drifted',
+      payload: { brick_id: brickId, contract_ids: [contract.id], cause: 'breaking' },
+    });
+  }
+  for (const mock of invalidatedMocks) {
+    extraEvents.push({
+      type: 'sibling.mock_verified',
+      payload: {
+        sibling_id: mock.siblingId,
+        mock_path: mock.mockPath,
+        valid: false,
+        contract_ids: [contract.id],
+        reason: 'upstream-contract-changed',
+      },
+    });
+  }
+
   const written = writeBlueprint({
     rootDir,
     baseRevision: input.baseRevision,
-    next: { ...blueprint, contracts },
+    next: { ...blueprint, contracts, bricks },
     actor: input.actor,
     type: 'contract.breaking_bumped',
-    payload: { contract_id: contract.id, provider: contract.provider, previous_status: contract.status },
+    payload: {
+      contract_id: contract.id,
+      provider: contract.provider,
+      previous_status: contract.status,
+      version: contract.version,
+      drifted_bricks: [...drifted].sort(),
+      invalidated_sibling_mocks: invalidatedMocks.map((m) => m.siblingId),
+    },
+    ...(extraEvents.length > 0 ? { extraEvents } : {}),
     ...(input.now !== undefined ? { now: input.now } : {}),
   });
 
-  const propagation = propagateContractDrift({
-    rootDir,
-    baseRevision: written.revision,
-    contractIds: [contract.id],
-    actor: input.actor,
-    cause: 'breaking',
-    ...(input.now !== undefined ? { now: input.now } : {}),
-  });
-
-  return { ...propagation, revision: propagation.revision };
+  return { driftedBrickIds: [...drifted].sort(), invalidatedMocks, revision: written.revision };
 }
 
 // ---------------------------------------------------------------------------
@@ -673,7 +727,12 @@ export function recordMockVerified(input: {
   const blueprint = readBlueprintYaml(rootDir);
   const sibling = blueprint.siblings.find((s) => s.id === input.siblingId);
   if (!sibling) {
-    throw new BricksError('MOCK_NOT_FOUND', `Unknown sibling "${input.siblingId}".`, { siblingId: input.siblingId });
+    // Unknown sibling is a caller mistake (INVALID_INPUT), distinct from "known but has no mock",
+    // which is a legitimate, first-class configuration and must stay a silent no-op.
+    throw new BricksError('INVALID_INPUT', `Unknown sibling "${input.siblingId}"; cannot record a mock verification.`, {
+      siblingId: input.siblingId,
+      knownSiblings: blueprint.siblings.map((s) => s.id),
+    });
   }
   if (!sibling.mock) {
     // Mock-less sibling: nothing to verify. Explicitly not an error.

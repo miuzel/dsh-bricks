@@ -66,22 +66,12 @@ export interface BlueprintDiff {
   readonly modifiedContractIds: readonly string[];
   /** Contracts that were `frozen` before and are touched destructively. */
   readonly breakingContractIds: readonly string[];
-  /** Every brick that disappears or whose declared status regresses. */
+  /**
+   * Bricks that disappear, or whose `status` changed, in either direction. Recorded for the
+   * UI / drift bookkeeping; it is *not* by itself a destructiveness signal (see the brick rules).
+   */
   readonly affectedBrickIds: readonly string[];
 }
-
-const BRICK_STATUS_RANK: Readonly<Record<string, number>> = {
-  proposed: 0,
-  scaffolded: 1,
-  blocked: 1,
-  active: 2,
-  drifted: 2,
-  verifying: 3,
-  ready: 4,
-  integrated: 5,
-  published: 6,
-  archived: 7,
-};
 
 function changedFields<T extends object>(a: T, b: T): string[] {
   const out: string[] = [];
@@ -98,30 +88,62 @@ function idMap<T extends { id: string }>(items: readonly T[]): Map<string, T> {
   return new Map(items.map((i) => [i.id, i] as const));
 }
 
-function parseMajor(version: string): number | null {
-  const m = /^(\d+)\./.exec(version);
-  return m ? Number.parseInt(m[1]!, 10) : null;
-}
+/**
+ * Edge fields that form the dependency topology: rewiring any of them changes what depends on
+ * what and which contract version is honoured.
+ */
+const EDGE_TOPOLOGY_FIELDS = ['from', 'to', 'contract_id', 'version_range'] as const;
 
+/**
+ * Brick fields that define the *architecture* (which layer may depend on what), as opposed to
+ * operational metadata. Only these warrant a human Proposal (DESIGN.md §4.2 Human Gate #1).
+ */
+const BRICK_ARCHITECTURAL_FIELDS = ['layer', 'kind', 'id'] as const;
+
+/**
+ * Fields of a contract that change what consumers actually observe. Any such change on a
+ * `frozen` contract is destructive per DESIGN.md §3.2 (frozen means hash + version are locked).
+ */
+const CONTRACT_SEMANTIC_FIELDS = [
+  'spec_path',
+  'spec_hash',
+  'provider',
+  'version',
+  'kind',
+  'verify_cmd',
+  'verify_cwd',
+] as const;
+
+/**
+ * Is `before -> after` a destructive (proposal-worthy) contract edit? (DESIGN.md §3.2)
+ *
+ * Once a contract is `frozen` and was published to consumers, *any* semantic change — including
+ * `frozen -> breaking` with an unchanged `version`, and the reverse `breaking -> frozen` — needs
+ * human approval, because it invalidates what downstream bricks were built and verified against.
+ */
 function isContractBreakingChange(before: Contract, after: Contract): { destructive: boolean; reason?: string } {
-  if (before.status !== 'frozen') return { destructive: false };
-  if (after.status !== 'frozen' && after.status !== 'breaking') {
+  const lockedBefore = before.status === 'frozen' || before.status === 'breaking';
+  if (!lockedBefore) return { destructive: false };
+  const unlockedAfter = after.status === 'draft';
+  if (unlockedAfter) {
     return { destructive: true, reason: `status ${before.status} -> ${after.status}` };
   }
-  if (after.spec_path !== before.spec_path) {
-    return { destructive: true, reason: `spec_path ${before.spec_path} -> ${after.spec_path}` };
+  // `deprecated` is the DESIGN-sanctioned retirement path; it is reported as its own change kind.
+  if (after.status === 'deprecated') {
+    return { destructive: false };
   }
-  if (after.provider !== before.provider) {
-    return { destructive: true, reason: `provider ${before.provider} -> ${after.provider}` };
+  // Entering `breaking` is *the* destructive contract move, even when no other field changed
+  // (the classic case: same version, same spec_path, only the status flips).
+  if (after.status === 'breaking' && before.status !== 'breaking') {
+    return { destructive: true, reason: `status ${before.status} -> breaking (contract version ${after.version})` };
   }
-  const beforeMajor = parseMajor(before.version);
-  const afterMajor = parseMajor(after.version);
-  if (beforeMajor !== null && afterMajor !== null && afterMajor > beforeMajor) {
-    return { destructive: true, reason: `major version ${before.version} -> ${after.version}` };
-  }
-  // Any content-affecting field change on a frozen contract requires re-freezing => proposal.
-  if (after.version !== before.version) {
-    return { destructive: true, reason: `frozen version ${before.version} -> ${after.version}` };
+  const changed = CONTRACT_SEMANTIC_FIELDS.filter((field) => before[field] !== after[field]);
+  if (changed.length > 0) {
+    const detail = changed
+      .map((f) => `${f} ${JSON.stringify(before[f] ?? null)} -> ${JSON.stringify(after[f] ?? null)}`)
+      .join(', ');
+    const statusNote = before.status !== after.status ? `status ${before.status} -> ${after.status}, ` : '';
+    return { destructive: true, reason: `${statusNote}${detail}` };
   }
   return { destructive: false };
 }
@@ -175,16 +197,19 @@ export function diffBlueprints(before: Blueprint, after: Blueprint): BlueprintDi
     const fields = changedFields<Brick>(prev, b);
     if (fields.length === 0) continue;
     modified.brick.push(id);
-    const prevRank = BRICK_STATUS_RANK[prev.status] ?? 0;
-    const nextRank = BRICK_STATUS_RANK[b.status] ?? 0;
-    const statusRegression = fields.includes('status') && nextRank < prevRank;
     if (fields.includes('status')) affectedBricks.add(id);
+    // A status change is *not* destructive here: legality is enforced by the state machine, and
+    // legitimate operational / rework moves (`verifying -> active`, `ready -> drifted`,
+    // `active -> blocked`) must not be escalated to a human Proposal. Only architecture-shaped
+    // edits (moving a brick between layers, flipping its kind) require approval.
+    const architectural = BRICK_ARCHITECTURAL_FIELDS.filter((f) => fields.includes(f));
+    const destructive = architectural.length > 0;
     changes.push({
       kind: 'brick_modified',
       entityId: id,
       fields,
-      destructive: statusRegression,
-      ...(statusRegression ? { reason: `status ${prev.status} -> ${b.status}` } : {}),
+      destructive,
+      ...(destructive ? { reason: `architectural boundary changed (${architectural.join(', ')})` } : {}),
     });
   }
   for (const [id, b] of beforeBricks) {
@@ -240,11 +265,16 @@ export function diffBlueprints(before: Blueprint, after: Blueprint): BlueprintDi
     const fields = changedFields<Edge>(beforeEdges.get(id)!, e);
     if (fields.length === 0) continue;
     modified.edge.push(id);
+    // Rewiring an existing edge (endpoints, bound contract or version range) changes the
+    // dependency topology, so it is architecture-level: requires a Proposal.
+    const topology = EDGE_TOPOLOGY_FIELDS.filter((f) => fields.includes(f));
+    const destructive = topology.length > 0;
     changes.push({
       kind: 'edge_modified',
       entityId: id,
       fields,
-      destructive: false,
+      destructive,
+      ...(destructive ? { reason: `edge topology changed (${topology.join(', ')})` } : {}),
     });
   }
   for (const [id] of beforeEdges) {
