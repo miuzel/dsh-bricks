@@ -1,0 +1,1237 @@
+/**
+ * Two-layer directory layout, atomic IO, CAS optimistic locking, `edit_mode` routing and the
+ * Proposal lifecycle (DESIGN.md §2.1, §2.2.4, §4.1 gates #4/#6, §5.3).
+ *
+ * Hard invariants enforced here:
+ * 1. **CAS**: every blueprint write requires `base_revision === on-disk revision`; mismatch is a
+ *    zero-side-effect `REVISION_CONFLICT` carrying a `base -> current` change digest.
+ * 2. **Validate before write**: candidates go through `validateBlueprint()`; any diagnostic is a
+ *    zero-side-effect `VALIDATION_FAILED`.
+ * 3. **Event-first**: the event is appended to `events.jsonl` *before* `blueprint.yaml` is swapped.
+ *    A crash in between leaves the log one revision ahead, which the next writer repairs by
+ *    reconciling `revision` to `max(file revision, last event seq)`. `revision === seq` always.
+ * 4. **Atomic file replace**: same-directory temp file + `rename` (POSIX atomic within a filesystem).
+ * 5. **Siblings are optional**: `mocks/` is created on demand only. Zero siblings, or siblings
+ *    without `mock`, are ordinary first-class cases and never cause an error.
+ */
+
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+
+import { BricksError } from './errors.ts';
+import {
+  appendEvent,
+  createEvent,
+  lastEventSeq,
+  projectEvents,
+  readEvents,
+  summarizeRevisionRange,
+  type Actor,
+  type BricksEvent,
+  type ProjectionState,
+  type RevisionSummary,
+} from './events.ts';
+import { diffBlueprints, type BlueprintDiff } from './diff.ts';
+import { validateBlueprint } from './dag.ts';
+import type { Blueprint, BrickStatus, Edge } from './model.ts';
+import { parseYaml, stringifyYaml, YamlParseError, type YamlValue } from './yaml.ts';
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+export const BRICKS_DIR = '.dsh-brick';
+
+export const BRICKS_PATHS = {
+  blueprint: 'blueprint.yaml',
+  lock: 'bricks.lock.json',
+  gitignore: '.gitignore',
+  readme: 'README.md',
+  contracts: 'contracts',
+  mocks: 'mocks',
+  integration: 'integration',
+  tests: 'tests',
+  scripts: 'scripts',
+  bricks: 'bricks',
+  control: BRICKS_DIR,
+  events: join(BRICKS_DIR, 'events.jsonl'),
+  config: join(BRICKS_DIR, 'config.yaml'),
+  layout: join(BRICKS_DIR, 'layout.json'),
+  nextSeq: join(BRICKS_DIR, 'next-seq.json'),
+  versions: join(BRICKS_DIR, 'versions'),
+  directives: join(BRICKS_DIR, 'directives'),
+  proposals: join(BRICKS_DIR, 'proposals'),
+  reports: join(BRICKS_DIR, 'reports'),
+  runtime: join(BRICKS_DIR, 'runtime'),
+  bindings: join(BRICKS_DIR, 'runtime', 'bindings.json'),
+} as const;
+
+/** Entries the root `.gitignore` must ignore (DESIGN.md §2.1). */
+export const DEFAULT_GITIGNORE_LINES: readonly string[] = [
+  '# Managed by dsh-bricks — local sub-workspaces and runtime state are not part of the master repo.',
+  'bricks/',
+  '.dsh-brick/runtime/',
+  '.dsh-brick/reports/',
+];
+
+export function pathIn(rootDir: string, relativePath: string): string {
+  return join(rootDir, relativePath);
+}
+
+// ---------------------------------------------------------------------------
+// Atomic IO helpers
+// ---------------------------------------------------------------------------
+
+const TMP_PREFIX = '.tmp-';
+
+function isNodeErrorWithCode(err: unknown, code: string): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === code;
+}
+
+/**
+ * Atomically replace `targetPath` with `content` (same-directory temp file + rename).
+ * Preserves the existing file mode when it can be read, and never leaves a partial file behind.
+ */
+export function atomicWriteFileSync(targetPath: string, content: string, mode?: number): void {
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `${TMP_PREFIX}${process.pid}-${randomBytes(6).toString('hex')}`);
+  let effectiveMode = mode;
+  if (effectiveMode === undefined && existsSync(targetPath)) {
+    try {
+      effectiveMode = statSync(targetPath).mode & 0o777;
+    } catch {
+      effectiveMode = undefined;
+    }
+  }
+  try {
+    writeFileSync(tmp, content, { encoding: 'utf8', flag: 'wx', mode: effectiveMode ?? 0o644 });
+    if (effectiveMode !== undefined) {
+      try {
+        chmodSync(tmp, effectiveMode);
+      } catch {
+        // chmod is best-effort (e.g. on filesystems without POSIX modes).
+      }
+    }
+    renameSync(tmp, targetPath);
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failure; the original file is untouched.
+    }
+    throw err;
+  }
+}
+
+/** Remove stale `.tmp-*` siblings left by a crashed writer. */
+export function cleanupStaleTempFiles(dir: string): string[] {
+  const removed: string[] = [];
+  if (!existsSync(dir)) return removed;
+  for (const entry of readdirSync(dir)) {
+    if (!entry.startsWith(TMP_PREFIX)) continue;
+    const full = join(dir, entry);
+    try {
+      unlinkSync(full);
+      removed.push(full);
+    } catch {
+      // Concurrent writer may have renamed/removed it already.
+    }
+  }
+  return removed;
+}
+
+// ---------------------------------------------------------------------------
+// Config (DESIGN.md §2.2.4)
+// ---------------------------------------------------------------------------
+
+export const EDIT_MODES = ['direct', 'proposal-on-breaking', 'proposal-always'] as const;
+export type EditMode = (typeof EDIT_MODES)[number];
+
+export interface WriteGuardConfig {
+  readonly enabled: boolean;
+  readonly allow_paths: readonly string[];
+}
+
+export interface SupervisorConfig {
+  readonly default_agent_preset: string | null;
+  readonly auto_init_dsh_graph: boolean;
+}
+
+export interface RegistryConfig {
+  readonly local_dir: string;
+}
+
+export interface IntegrationConfigBlock {
+  readonly allow_workspace_link_on_release: boolean;
+}
+
+export interface BricksConfig {
+  readonly schema_version: 1;
+  readonly edit_mode: EditMode;
+  readonly write_guard: WriteGuardConfig;
+  readonly supervisor: SupervisorConfig;
+  readonly registry: RegistryConfig;
+  readonly integration: IntegrationConfigBlock;
+}
+
+export function defaultConfig(editMode: EditMode = 'proposal-on-breaking'): BricksConfig {
+  return {
+    schema_version: 1,
+    edit_mode: editMode,
+    write_guard: { enabled: true, allow_paths: [] },
+    supervisor: { default_agent_preset: null, auto_init_dsh_graph: false },
+    registry: { local_dir: '~/.dsh-bricks/registry' },
+    integration: { allow_workspace_link_on_release: false },
+  };
+}
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new BricksError('INVALID_INPUT', `${label} must be a mapping.`, { label });
+  }
+  return value as Record<string, unknown>;
+}
+
+function readStringArray(value: unknown, label: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new BricksError('INVALID_INPUT', `${label} must be a list of strings.`, { label });
+  }
+  return value.map((v, i) => {
+    if (typeof v !== 'string') {
+      throw new BricksError('INVALID_INPUT', `${label}[${i}] must be a string.`, { label, index: i });
+    }
+    return v;
+  });
+}
+
+/** Parse+validate `.dsh-brick/config.yaml` content into a fully defaulted config object. */
+export function parseConfig(text: string, sourceName = 'config.yaml'): BricksConfig {
+  let doc: YamlValue;
+  try {
+    doc = parseYaml(text, sourceName);
+  } catch (err) {
+    if (err instanceof YamlParseError) {
+      throw new BricksError('INVALID_INPUT', err.message, { file: sourceName, line: err.line });
+    }
+    throw err;
+  }
+  const root = asRecord(doc, 'config');
+
+  const rawMode = root['edit_mode'];
+  const editMode: EditMode =
+    rawMode === undefined || rawMode === null
+      ? 'proposal-on-breaking'
+      : (EDIT_MODES as readonly string[]).includes(String(rawMode))
+        ? (String(rawMode) as EditMode)
+        : (() => {
+            throw new BricksError('INVALID_INPUT', `Unknown edit_mode "${String(rawMode)}".`, {
+              edit_mode: rawMode,
+              allowed: EDIT_MODES,
+            });
+          })();
+
+  const guardRaw = root['write_guard'];
+  const guard = guardRaw === undefined || guardRaw === null ? {} : asRecord(guardRaw, 'write_guard');
+  const enabledRaw = guard['enabled'];
+  if (enabledRaw !== undefined && enabledRaw !== null && typeof enabledRaw !== 'boolean') {
+    throw new BricksError('INVALID_INPUT', 'write_guard.enabled must be a boolean.', { enabled: enabledRaw });
+  }
+
+  const supervisorRaw = root['supervisor'];
+  const supervisor = supervisorRaw === undefined || supervisorRaw === null ? {} : asRecord(supervisorRaw, 'supervisor');
+  const presetRaw = supervisor['default_agent_preset'];
+  if (presetRaw !== undefined && presetRaw !== null && typeof presetRaw !== 'string') {
+    throw new BricksError('INVALID_INPUT', 'supervisor.default_agent_preset must be a string or null.');
+  }
+  const autoGraphRaw = supervisor['auto_init_dsh_graph'];
+  if (autoGraphRaw !== undefined && autoGraphRaw !== null && typeof autoGraphRaw !== 'boolean') {
+    throw new BricksError('INVALID_INPUT', 'supervisor.auto_init_dsh_graph must be a boolean.');
+  }
+
+  const registryRaw = root['registry'];
+  const registry = registryRaw === undefined || registryRaw === null ? {} : asRecord(registryRaw, 'registry');
+  const localDirRaw = registry['local_dir'];
+  if (localDirRaw !== undefined && localDirRaw !== null && typeof localDirRaw !== 'string') {
+    throw new BricksError('INVALID_INPUT', 'registry.local_dir must be a string.');
+  }
+
+  const integrationRaw = root['integration'];
+  const integration =
+    integrationRaw === undefined || integrationRaw === null ? {} : asRecord(integrationRaw, 'integration');
+  const linkRaw = integration['allow_workspace_link_on_release'];
+  if (linkRaw !== undefined && linkRaw !== null && typeof linkRaw !== 'boolean') {
+    throw new BricksError('INVALID_INPUT', 'integration.allow_workspace_link_on_release must be a boolean.');
+  }
+
+  return {
+    schema_version: 1,
+    edit_mode: editMode,
+    write_guard: {
+      enabled: enabledRaw === undefined || enabledRaw === null ? true : enabledRaw,
+      allow_paths: readStringArray(guard['allow_paths'], 'write_guard.allow_paths'),
+    },
+    supervisor: {
+      default_agent_preset: typeof presetRaw === 'string' ? presetRaw : null,
+      auto_init_dsh_graph: autoGraphRaw === true,
+    },
+    registry: { local_dir: typeof localDirRaw === 'string' ? localDirRaw : '~/.dsh-bricks/registry' },
+    integration: { allow_workspace_link_on_release: linkRaw === true },
+  };
+}
+
+export function serializeConfig(config: BricksConfig): string {
+  const header =
+    '# dsh-bricks project configuration (see DESIGN.md §2.2.4)\n' +
+    '# Edit through the plugin; `edit_mode` and `write_guard` are user-only gates (DESIGN.md §4.1 #6).\n';
+  return header + stringifyYaml(config);
+}
+
+export function readConfig(rootDir: string): BricksConfig {
+  const file = pathIn(rootDir, BRICKS_PATHS.config);
+  if (!existsSync(file)) {
+    throw new BricksError('INVALID_INPUT', `Missing project config "${BRICKS_PATHS.config}".`, { file });
+  }
+  return parseConfig(readFileSync(file, 'utf8'), BRICKS_PATHS.config);
+}
+
+// ---------------------------------------------------------------------------
+// Blueprint read / write
+// ---------------------------------------------------------------------------
+
+/**
+ * Read + fully validate `blueprint.yaml`.
+ * Throws `VALIDATION_FAILED` with the exact diagnostic list on any schema/topology violation.
+ */
+export function readBlueprintYaml(rootDir: string): Blueprint {
+  const file = pathIn(rootDir, BRICKS_PATHS.blueprint);
+  if (!existsSync(file)) {
+    throw new BricksError('INVALID_INPUT', `Missing "${BRICKS_PATHS.blueprint}" in ${rootDir}.`, { file });
+  }
+  return parseBlueprintYaml(readFileSync(file, 'utf8'));
+}
+
+export function parseBlueprintYaml(text: string, sourceName = BRICKS_PATHS.blueprint): Blueprint {
+  let doc: YamlValue;
+  try {
+    doc = parseYaml(text, sourceName);
+  } catch (err) {
+    if (err instanceof YamlParseError) {
+      throw new BricksError('VALIDATION_FAILED', `YAML syntax error: ${err.message}`, {
+        diagnostics: [{ code: 'INVALID_INPUT', severity: 'error', path: '$', message: err.message }],
+        file: sourceName,
+        line: err.line,
+      });
+    }
+    throw err;
+  }
+  const result = validateBlueprint(doc);
+  if (!result.valid || !result.blueprint) {
+    throw new BricksError(
+      'VALIDATION_FAILED',
+      `Blueprint failed validation with ${result.diagnostics.length} diagnostic(s); first: ${result.diagnostics[0]?.message ?? 'unknown'}`,
+      { diagnostics: result.diagnostics, file: sourceName },
+    );
+  }
+  return result.blueprint;
+}
+
+/** Re-validate an in-memory blueprint object (used for CAS candidates). */
+export function assertValidBlueprint(candidate: unknown, context: Record<string, unknown> = {}): Blueprint {
+  const result = validateBlueprint(candidate);
+  if (!result.valid || !result.blueprint) {
+    throw new BricksError(
+      'VALIDATION_FAILED',
+      `Blueprint failed validation with ${result.diagnostics.length} diagnostic(s); first: ${result.diagnostics[0]?.message ?? 'unknown'}`,
+      { diagnostics: result.diagnostics, ...context },
+    );
+  }
+  return result.blueprint;
+}
+
+const BLUEPRINT_KEY_ORDER = [
+  'schema_version',
+  'revision',
+  'structure',
+  'layers',
+  'bricks',
+  'siblings',
+  'contracts',
+  'edges',
+  'integration',
+] as const;
+
+/** Serialize a validated blueprint to canonical YAML with a stable top-level key order. */
+export function serializeBlueprint(blueprint: Blueprint): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of BLUEPRINT_KEY_ORDER) {
+    const value = (blueprint as unknown as Record<string, unknown>)[key];
+    if (value !== undefined) ordered[key] = value;
+  }
+  const header =
+    '# dsh-bricks blueprint — pure architecture source of truth (DESIGN.md §2.2.1)\n' +
+    '# `revision` counts blueprint mutations only; every write goes through CAS (base_revision).\n';
+  return header + stringifyYaml(ordered);
+}
+
+// ---------------------------------------------------------------------------
+// Layout initialization
+// ---------------------------------------------------------------------------
+
+export interface InitStructureOptions {
+  readonly rootDir: string;
+  readonly blueprint: Blueprint;
+  readonly config?: BricksConfig | undefined;
+  readonly actor?: Actor | undefined;
+  /**
+   * Create `mocks/` even when no sibling declares a mock. Defaults to `false`: `mocks/` is an
+   * on-demand layer (zero-sibling and mock-less structures are first-class).
+   */
+  readonly ensureMocksDir?: boolean | undefined;
+  /** Throw instead of no-op when the blueprint already exists. */
+  readonly failIfExists?: boolean | undefined;
+}
+
+export interface InitStructureResult {
+  readonly createdDirs: readonly string[];
+  readonly createdFiles: readonly string[];
+  readonly mocksDirCreated: boolean;
+  readonly revision: number;
+}
+
+const REQUIRED_TOP_DIRS: readonly string[] = [
+  BRICKS_PATHS.contracts,
+  BRICKS_PATHS.integration,
+  BRICKS_PATHS.tests,
+  BRICKS_PATHS.scripts,
+];
+
+const CONTROL_DIRS: readonly string[] = [
+  BRICKS_PATHS.control,
+  BRICKS_PATHS.proposals,
+  BRICKS_PATHS.runtime,
+  BRICKS_PATHS.versions,
+  BRICKS_PATHS.directives,
+  BRICKS_PATHS.reports,
+];
+
+function ensureGitignore(rootDir: string, created: string[]): void {
+  const file = pathIn(rootDir, BRICKS_PATHS.gitignore);
+  const required = DEFAULT_GITIGNORE_LINES.filter((l) => !l.startsWith('#'));
+  let existing = '';
+  if (existsSync(file)) existing = readFileSync(file, 'utf8');
+  const present = new Set(
+    existing
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#')),
+  );
+  const missing = required.filter((l) => !present.has(l));
+  if (missing.length === 0) return;
+  const prefix = existing.length === 0 ? DEFAULT_GITIGNORE_LINES.join('\n') : missing.join('\n');
+  const content = existing.length === 0 ? `${prefix}\n` : `${existing.replace(/\n*$/, '\n')}${missing.join('\n')}\n`;
+  atomicWriteFileSync(file, content);
+  created.push(BRICKS_PATHS.gitignore);
+}
+
+/**
+ * Initialize the two-layer directory layout (DESIGN.md §2.1).
+ *
+ * Creates: `blueprint.yaml`, `contracts/`, `integration/`, `tests/`, `scripts/`, `.gitignore`
+ * (ignoring `bricks/`, `.dsh-brick/runtime/`, `.dsh-brick/reports/`), plus `.dsh-brick/config.yaml`,
+ * `layout.json`, `events.jsonl`, `runtime/bindings.json`, `proposals/` and the control-plane dirs.
+ *
+ * `mocks/` is created **only** when at least one sibling declares `mock` (or `ensureMocksDir`).
+ */
+export function initStructure(options: InitStructureOptions): InitStructureResult {
+  const rootDir = resolve(options.rootDir);
+  const blueprint = assertValidBlueprint(options.blueprint, { op: 'initStructure' });
+  const config = options.config ?? defaultConfig();
+  const blueprintFile = pathIn(rootDir, BRICKS_PATHS.blueprint);
+
+  if (existsSync(blueprintFile) && options.failIfExists === true) {
+    throw new BricksError('INVALID_INPUT', `"${BRICKS_PATHS.blueprint}" already exists; refusing to overwrite.`, {
+      file: blueprintFile,
+    });
+  }
+
+  const createdDirs: string[] = [];
+  const createdFiles: string[] = [];
+
+  mkdirSync(rootDir, { recursive: true });
+  for (const dir of [...REQUIRED_TOP_DIRS, ...CONTROL_DIRS]) {
+    const full = pathIn(rootDir, dir);
+    if (!existsSync(full)) {
+      mkdirSync(full, { recursive: true });
+      createdDirs.push(dir);
+    }
+  }
+
+  // mocks/ — on demand only.
+  const needsMocks = options.ensureMocksDir === true || blueprint.siblings.some((s) => s.mock !== undefined);
+  let mocksDirCreated = false;
+  if (needsMocks) {
+    const full = pathIn(rootDir, BRICKS_PATHS.mocks);
+    if (!existsSync(full)) {
+      mkdirSync(full, { recursive: true });
+      createdDirs.push(BRICKS_PATHS.mocks);
+      mocksDirCreated = true;
+    }
+  }
+
+  ensureGitignore(rootDir, createdFiles);
+
+  const configFile = pathIn(rootDir, BRICKS_PATHS.config);
+  if (!existsSync(configFile)) {
+    atomicWriteFileSync(configFile, serializeConfig(config));
+    createdFiles.push(BRICKS_PATHS.config);
+  }
+
+  const layoutFile = pathIn(rootDir, BRICKS_PATHS.layout);
+  if (!existsSync(layoutFile)) {
+    const layout = { viewport: { x: 0, y: 0, zoom: 1 }, layer_order: {}, sibling_order: [], collapsed_layers: [] };
+    atomicWriteFileSync(layoutFile, `${JSON.stringify(layout, null, 2)}\n`);
+    createdFiles.push(BRICKS_PATHS.layout);
+  }
+
+  const bindingsFile = pathIn(rootDir, BRICKS_PATHS.bindings);
+  if (!existsSync(bindingsFile)) {
+    atomicWriteFileSync(
+      bindingsFile,
+      `${JSON.stringify({ master_session_id: null, bricks: {} }, null, 2)}\n`,
+    );
+    createdFiles.push(BRICKS_PATHS.bindings);
+  }
+
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  if (!existsSync(eventsFile)) {
+    atomicWriteFileSync(eventsFile, '');
+    createdFiles.push(BRICKS_PATHS.events);
+  }
+
+  if (!existsSync(blueprintFile)) {
+    const actor = options.actor ?? { kind: 'system' };
+    const existingEvents = readEvents({ file: eventsFile });
+    // Initializing always starts the structure at revision 1; the log slot is simply next.
+    const seq = lastEventSeq(existingEvents) + 1;
+    const seeded: Blueprint = { ...blueprint, revision: 1 };
+
+    // Event-first: log record then file.
+    const event = createEvent({
+      seq,
+      actor,
+      type: 'structure.init',
+      payload: {
+        structure_id: blueprint.structure.id,
+        revision: 1,
+        layers: blueprint.layers.length,
+        bricks: blueprint.bricks.length,
+        siblings: blueprint.siblings.length,
+        contracts: blueprint.contracts.length,
+        edges: blueprint.edges.length,
+      },
+    });
+    appendEvent({ file: eventsFile, event });
+    atomicWriteFileSync(blueprintFile, serializeBlueprint(seeded));
+    createdFiles.push(BRICKS_PATHS.blueprint);
+    return { createdDirs, createdFiles, mocksDirCreated, revision: 1 };
+  }
+
+  const current = readBlueprintYaml(rootDir);
+  return { createdDirs, createdFiles, mocksDirCreated, revision: current.revision };
+}
+
+// ---------------------------------------------------------------------------
+// Next-seq (dir / prop / int allocator, DESIGN.md §2.1)
+// ---------------------------------------------------------------------------
+
+export interface NextSeqState {
+  readonly dir: number;
+  readonly prop: number;
+  readonly int: number;
+}
+
+export function readNextSeq(rootDir: string): NextSeqState {
+  const file = pathIn(rootDir, BRICKS_PATHS.nextSeq);
+  if (!existsSync(file)) return { dir: 1, prop: 1, int: 1 };
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<NextSeqState>;
+    return {
+      dir: typeof parsed.dir === 'number' ? parsed.dir : 1,
+      prop: typeof parsed.prop === 'number' ? parsed.prop : 1,
+      int: typeof parsed.int === 'number' ? parsed.int : 1,
+    };
+  } catch {
+    throw new BricksError('INVALID_INPUT', `Corrupt "${BRICKS_PATHS.nextSeq}".`, { file });
+  }
+}
+
+function formatSeq(prefix: string, n: number): string {
+  return `${prefix}-${String(n).padStart(4, '0')}`;
+}
+
+// ---------------------------------------------------------------------------
+// CAS + event-first blueprint commit
+// ---------------------------------------------------------------------------
+
+export interface BlueprintEventSpec {
+  readonly type: BricksEvent['type'];
+  readonly payload?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface WriteBlueprintOptions {
+  readonly rootDir: string;
+  readonly baseRevision: number;
+  readonly next: Blueprint;
+  readonly actor: Actor;
+  /** Primary event type (first event of the batch). */
+  readonly type: BricksEvent['type'];
+  readonly payload?: Readonly<Record<string, unknown>> | undefined;
+  /**
+   * Additional events committed atomically with the primary one (e.g. N `brick.drifted`
+   * followed by one `blueprint.external_sync`). The *last* event carries the committed
+   * revision number; earlier ones get `seq` values strictly below it so `revision === last seq`.
+   */
+  readonly extraEvents?: readonly BlueprintEventSpec[] | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly now?: Date | undefined;
+}
+
+export interface WriteBlueprintResult {
+  readonly blueprint: Blueprint;
+  readonly revision: number;
+  readonly event: BricksEvent;
+  /** All events appended, in order (primary first). */
+  readonly events: readonly BricksEvent[];
+}
+
+/**
+ * The single funnel for every blueprint mutation: CAS -> validate -> event-first -> atomic swap.
+ *
+ * Events are appended *before* the file swap. If the process dies between the two, the log is
+ * ahead by one revision; the next writer reconciles `revision = max(file revision, last seq)`
+ * so state stays consistent (see `writeBlueprint`'s seq computation).
+ */
+export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintResult {
+  const rootDir = resolve(options.rootDir);
+  const blueprintFile = pathIn(rootDir, BRICKS_PATHS.blueprint);
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+
+  const current = readBlueprintYaml(rootDir);
+  const expectedRevision = options.expectedRevision ?? current.revision;
+
+  if (
+    !Number.isSafeInteger(options.baseRevision) ||
+    options.baseRevision !== current.revision ||
+    expectedRevision !== current.revision
+  ) {
+    const events = readEvents({ file: eventsFile });
+    const summary: RevisionSummary = summarizeRevisionRange(events, options.baseRevision, current.revision);
+    throw new BricksError(
+      'REVISION_CONFLICT',
+      `REVISION_CONFLICT: base_revision ${options.baseRevision} does not match current revision ${current.revision}. Re-read the blueprint and re-apply your change.`,
+      {
+        expected: options.baseRevision,
+        actual: current.revision,
+        changes: summary,
+      },
+    );
+  }
+
+  const candidate = assertValidBlueprint(
+    { ...options.next, revision: options.baseRevision + 1 },
+    { op: 'writeBlueprint' },
+  );
+
+  const existingEvents = readEvents({ file: eventsFile });
+  // `revision` counts blueprint mutations only; `seq` counts every event (proposals, guards,
+  // mock verifications all share the log). They are independent counters.
+  const nextRevision = current.revision + 1;
+  const firstSeq = lastEventSeq(existingEvents) + 1;
+  const specs: BlueprintEventSpec[] = [
+    { type: options.type, payload: options.payload },
+    ...(options.extraEvents ?? []),
+  ];
+  const written: Blueprint = { ...candidate, revision: nextRevision };
+
+  const events: BricksEvent[] = specs.map((spec, i) => {
+    const isPrimary = i === 0;
+    return createEvent({
+      seq: firstSeq + i,
+      actor: options.actor,
+      type: spec.type,
+      payload: {
+        base_revision: options.baseRevision,
+        revision: nextRevision,
+        ...(isPrimary ? {} : { batch_primary: options.type }),
+        ...(spec.payload ?? {}),
+      },
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+  });
+
+  // Event-first (crash-safe: the next writer reconciles revision = max(file, last seq)).
+  for (const event of events) appendEvent({ file: eventsFile, event });
+  atomicWriteFileSync(blueprintFile, serializeBlueprint(written));
+
+  return { blueprint: written, revision: nextRevision, event: events[events.length - 1]!, events };
+}
+
+// ---------------------------------------------------------------------------
+// Proposals (DESIGN.md §5.3)
+// ---------------------------------------------------------------------------
+
+export const PROPOSAL_STATUSES = ['pending', 'approved', 'rejected'] as const;
+export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
+
+export interface ProposalPreview {
+  readonly diff: BlueprintDiff;
+  readonly driftedBrickIds: readonly string[];
+  readonly invalidatedSiblingMocks: readonly { readonly siblingId: string; readonly mockPath: string; readonly contractIds: readonly string[] }[];
+}
+
+export interface Proposal {
+  readonly schema_version: 1;
+  readonly id: string;
+  readonly status: ProposalStatus;
+  readonly edit_mode: EditMode;
+  readonly base_revision: number;
+  readonly created_at: string;
+  readonly created_by: Actor;
+  readonly updated_at: string;
+  readonly title: string;
+  readonly note?: string;
+  /** Complete candidate blueprint snapshot the proposal would apply. */
+  readonly blueprint: Blueprint;
+  readonly preview: ProposalPreview;
+  readonly decided_at?: string;
+  readonly decided_by?: Actor;
+  readonly decision_note?: string;
+  readonly applied_revision?: number;
+}
+
+function proposalFile(rootDir: string, id: string): string {
+  if (!/^prop-\d{4,}$/.test(id)) {
+    throw new BricksError('PROPOSAL_NOT_FOUND', `Invalid proposal id "${id}".`, { proposalId: id });
+  }
+  return pathIn(rootDir, join(BRICKS_PATHS.proposals, `${id}.json`));
+}
+
+function readProposalFile(file: string): Proposal {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new BricksError('INVALID_INPUT', `Corrupt proposal file "${file}".`, { file });
+  }
+  const p = asRecord(parsed, 'proposal') as unknown as Proposal;
+  if (typeof p.id !== 'string' || typeof p.status !== 'string' || typeof p.base_revision !== 'number') {
+    throw new BricksError('INVALID_INPUT', `Corrupt proposal file "${file}".`, { file });
+  }
+  return p;
+}
+
+function writeProposalFile(rootDir: string, proposal: Proposal): void {
+  const file = proposalFile(rootDir, proposal.id);
+  atomicWriteFileSync(file, `${JSON.stringify(proposal, null, 2)}\n`);
+}
+
+/** Pure preview: which bricks drift and which sibling mocks go stale if this diff applies. */
+export function previewProposal(current: Blueprint, next: Blueprint): ProposalPreview {
+  const diff = diffBlueprints(current, next);
+  const contractById = new Map(current.contracts.map((c) => [c.id, c] as const));
+  const siblingById = new Map(current.siblings.map((s) => [s.id, s] as const));
+  const drifted = new Set<string>();
+  const invalidated: { siblingId: string; mockPath: string; contractIds: string[] }[] = [];
+
+  const breakingContracts = new Set(diff.breakingContractIds);
+  // Contracts whose spec file/provider changed also break consumers.
+  for (const change of diff.changes) {
+    if (change.kind === 'contract_modified' && !breakingContracts.has(change.entityId)) {
+      const before = contractById.get(change.entityId);
+      if (before?.status === 'frozen') breakingContracts.add(change.entityId);
+    }
+  }
+  // Removed contracts break every remaining consumer... but remaining edges referencing them
+  // would fail validation, so only previously-existing consumers are reported.
+  for (const change of diff.changes) {
+    if (change.kind === 'contract_removed') breakingContracts.add(change.entityId);
+  }
+
+  const nextBrickById = new Map(next.bricks.map((b) => [b.id, b] as const));
+
+  for (const edge of current.edges) {
+    for (const contractId of breakingContracts) {
+      const belongs = edge.contract_id === contractId;
+      // A frozen sibling contract that changes version/breaking also affects edges whose
+      // contract id is retained but whose providing sibling changed.
+      if (!belongs) continue;
+      const consumer = nextBrickById.get(edge.from);
+      if (!consumer) continue;
+      if (consumer.status === 'active' || consumer.status === 'ready' || consumer.status === 'integrated') {
+        drifted.add(edge.from);
+      }
+    }
+  }
+
+  for (const contractId of breakingContracts) {
+    const contract = contractById.get(contractId);
+    if (!contract) continue;
+    const sibling = siblingById.get(contract.provider);
+    if (!sibling?.mock) continue; // No sibling or no mock => nothing to invalidate, never an error.
+    const nextSibling = siblingById.get(contract.provider); // unchanged; present for clarity
+    if (!nextSibling) continue;
+    const existing = invalidated.find((i) => i.siblingId === sibling.id);
+    if (existing) existing.contractIds.push(contractId);
+    else invalidated.push({ siblingId: sibling.id, mockPath: sibling.mock.path, contractIds: [contractId] });
+  }
+
+  return { diff, driftedBrickIds: [...drifted].sort(), invalidatedSiblingMocks: invalidated };
+}
+
+export interface BlueprintChangeRequest {
+  readonly rootDir: string;
+  /** Candidate blueprint, prepared by the caller (Host tool layer / tests). */
+  readonly next: Blueprint;
+  readonly baseRevision: number;
+  readonly actor: Actor;
+  readonly type: BricksEvent['type'];
+  readonly payload?: Readonly<Record<string, unknown>>;
+  readonly proposalTitle?: string;
+  readonly proposalNote?: string;
+  /** Force proposal creation regardless of edit_mode. */
+  readonly forceProposal?: boolean;
+  readonly now?: Date;
+}
+
+export type BlueprintChangeOutcome =
+  | { readonly kind: 'applied'; readonly result: WriteBlueprintResult; readonly destructive: boolean }
+  | { readonly kind: 'proposal'; readonly proposal: Proposal; readonly destructive: boolean };
+
+/**
+ * Entry point for every blueprint mutation: applies `edit_mode` routing.
+ *
+ * - compute diff current -> next;
+ * - `direct` => always write (CAS + validation still enforced);
+ * - `proposal-on-breaking` => write unless the diff is destructive; destructive => Proposal only;
+ * - `proposal-always` => every change becomes a Proposal (except no-op diffs).
+ */
+export function submitBlueprintChange(request: BlueprintChangeRequest): BlueprintChangeOutcome {
+  const rootDir = resolve(request.rootDir);
+  const current = readBlueprintYaml(rootDir);
+
+  if (request.baseRevision !== current.revision) {
+    const events = readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) });
+    throw new BricksError(
+      'REVISION_CONFLICT',
+      `REVISION_CONFLICT: base_revision ${request.baseRevision} does not match current revision ${current.revision}.`,
+      {
+        expected: request.baseRevision,
+        actual: current.revision,
+        changes: summarizeRevisionRange(events, request.baseRevision, current.revision),
+      },
+    );
+  }
+
+  const candidate = assertValidBlueprint(
+    { ...request.next, revision: current.revision + 1 },
+    { op: 'submitBlueprintChange' },
+  );
+  const diff = diffBlueprints(current, candidate);
+  const config = readConfig(rootDir);
+
+  if (diff.changes.length === 0) {
+    const result = writeBlueprint({
+      rootDir,
+      baseRevision: request.baseRevision,
+      next: current,
+      actor: request.actor,
+      type: request.type,
+      payload: { ...(request.payload ?? {}), noop: true },
+      ...(request.now !== undefined ? { now: request.now } : {}),
+    });
+    return { kind: 'applied', result, destructive: false };
+  }
+
+  const needProposal =
+    request.forceProposal === true ||
+    config.edit_mode === 'proposal-always' ||
+    (config.edit_mode === 'proposal-on-breaking' && diff.destructive);
+
+  if (needProposal) {
+    const proposal = createProposal({
+      rootDir,
+      next: candidate,
+      baseRevision: current.revision,
+      actor: request.actor,
+      title: request.proposalTitle ?? summarizeDiffTitle(diff),
+      ...(request.proposalNote !== undefined ? { note: request.proposalNote } : {}),
+      ...(request.now !== undefined ? { now: request.now } : {}),
+    });
+    return { kind: 'proposal', proposal, destructive: diff.destructive };
+  }
+
+  const result = writeBlueprint({
+    rootDir,
+    baseRevision: request.baseRevision,
+    next: candidate,
+    actor: request.actor,
+    type: request.type,
+    payload: { ...(request.payload ?? {}), changes: diff.changes },
+    ...(request.now !== undefined ? { now: request.now } : {}),
+  });
+  return { kind: 'applied', result, destructive: diff.destructive };
+}
+
+function summarizeDiffTitle(diff: BlueprintDiff): string {
+  const d = diff.destructiveChanges;
+  if (d.length === 0) return `Blueprint change (${diff.changes.length} change(s))`;
+  return `Destructive blueprint change: ${d.map((c) => c.reason ?? `${c.kind} ${c.entityId}`).join('; ')}`;
+}
+
+export interface CreateProposalOptions {
+  readonly rootDir: string;
+  readonly next: Blueprint;
+  readonly baseRevision: number;
+  readonly actor: Actor;
+  readonly title: string;
+  readonly note?: string;
+  readonly now?: Date;
+}
+
+/** Persist a new pending Proposal (no blueprint mutation). */
+export function createProposal(options: CreateProposalOptions): Proposal {
+  const rootDir = resolve(options.rootDir);
+  const current = readBlueprintYaml(rootDir);
+  if (options.baseRevision !== current.revision) {
+    const events = readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) });
+    throw new BricksError(
+      'REVISION_CONFLICT',
+      `REVISION_CONFLICT: base_revision ${options.baseRevision} does not match current revision ${current.revision}.`,
+      { expected: options.baseRevision, actual: current.revision, changes: summarizeRevisionRange(events, options.baseRevision, current.revision) },
+    );
+  }
+
+  const candidate = assertValidBlueprint(options.next, { op: 'createProposal' });
+  const preview = previewProposal(current, candidate);
+  const config = readConfig(rootDir);
+
+  mkdirSync(pathIn(rootDir, BRICKS_PATHS.proposals), { recursive: true });
+  const seqState = readNextSeq(rootDir);
+  const id = formatSeq('prop', seqState.prop);
+
+  const nowIso = (options.now ?? new Date()).toISOString();
+  const proposal: Proposal = {
+    schema_version: 1,
+    id,
+    status: 'pending',
+    edit_mode: config.edit_mode,
+    base_revision: options.baseRevision,
+    created_at: nowIso,
+    created_by: options.actor,
+    updated_at: nowIso,
+    title: options.title,
+    ...(options.note !== undefined ? { note: options.note } : {}),
+    blueprint: candidate,
+    preview,
+  };
+
+  writeProposalFile(rootDir, proposal);
+
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
+  appendEvent({
+    file: eventsFile,
+    event: createEvent({
+      seq,
+      actor: options.actor,
+      type: 'proposal.created',
+      payload: {
+        proposal_id: id,
+        base_revision: options.baseRevision,
+        revision: current.revision,
+        edit_mode: config.edit_mode,
+        destructive: preview.diff.destructive,
+        drifted_bricks: preview.driftedBrickIds,
+        invalidated_sibling_mocks: preview.invalidatedSiblingMocks.map((m) => m.siblingId),
+      },
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    }),
+  });
+
+  atomicWriteFileSync(
+    pathIn(rootDir, BRICKS_PATHS.nextSeq),
+    `${JSON.stringify({ ...seqState, prop: seqState.prop + 1 }, null, 2)}\n`,
+  );
+
+  return proposal;
+}
+
+export function listProposals(rootDir: string): Proposal[] {
+  const dir = pathIn(rootDir, BRICKS_PATHS.proposals);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => /^prop-\d{4,}\.json$/.test(f))
+    .sort()
+    .map((f) => readProposalFile(join(dir, f)));
+}
+
+export function getProposal(rootDir: string, id: string): Proposal {
+  const file = proposalFile(rootDir, id);
+  if (!existsSync(file)) {
+    throw new BricksError('PROPOSAL_NOT_FOUND', `Proposal "${id}" does not exist.`, { proposalId: id });
+  }
+  return readProposalFile(file);
+}
+
+export interface EditProposalOptions {
+  readonly rootDir: string;
+  readonly id: string;
+  readonly actor: Actor;
+  readonly title?: string;
+  readonly note?: string;
+  /** Replacement candidate blueprint (user fine-tunes the proposal on the canvas). */
+  readonly blueprint?: Blueprint;
+  readonly now?: Date;
+}
+
+/** Edit a *pending* proposal (user-only; DESIGN.md §5.3 canvas fine-tuning). */
+export function editProposal(options: EditProposalOptions): Proposal {
+  assertUserActor(options.actor, 'editProposal');
+  const rootDir = resolve(options.rootDir);
+  const existing = getProposal(rootDir, options.id);
+  if (existing.status !== 'pending') {
+    throw new BricksError('PROPOSAL_NOT_PENDING', `Proposal "${options.id}" is ${existing.status}; only pending proposals can be edited.`, {
+      proposalId: options.id,
+      status: existing.status,
+    });
+  }
+
+  const current = readBlueprintYaml(rootDir);
+  const next = options.blueprint !== undefined ? assertValidBlueprint(options.blueprint, { op: 'editProposal' }) : existing.blueprint;
+  const preview = previewProposal(current, next);
+  const nowIso = (options.now ?? new Date()).toISOString();
+
+  const updated: Proposal = {
+    ...existing,
+    title: options.title ?? existing.title,
+    ...(options.note !== undefined ? { note: options.note } : {}),
+    blueprint: next,
+    preview,
+    updated_at: nowIso,
+  };
+  writeProposalFile(rootDir, updated);
+
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
+  appendEvent({
+    file: eventsFile,
+    event: createEvent({
+      seq,
+      actor: options.actor,
+      type: 'proposal.edited',
+      payload: { proposal_id: updated.id, revision: current.revision, title: updated.title },
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    }),
+  });
+
+  return updated;
+}
+
+/** Reject non-`user` actors (DESIGN.md §4.1 gate #6: approval is a user-only gate). */
+export function assertUserActor(actor: Actor, op: string): void {
+  if (actor.kind !== 'user') {
+    throw new BricksError(
+      'UNAUTHORIZED_ACTOR',
+      `${op} requires a human user actor (actor.kind === "user"); agents cannot approve, reject or unlock on their own.`,
+      { op, actor },
+    );
+  }
+}
+
+export interface DecideProposalOptions {
+  readonly rootDir: string;
+  readonly id: string;
+  readonly actor: Actor;
+  /** CAS guard: the revision the approver observed. */
+  readonly baseRevision?: number;
+  readonly note?: string;
+  readonly now?: Date;
+}
+
+export interface ApproveProposalResult {
+  readonly proposal: Proposal;
+  readonly revision: number;
+  readonly event: BricksEvent;
+  readonly applied: Blueprint;
+}
+
+/**
+ * Approve a pending proposal: user-only, re-checks CAS + full validation, atomically applies the
+ * candidate (bumping revision), writes `proposal.approved`, and finally marks the file approved.
+ */
+export function approveProposal(options: DecideProposalOptions): ApproveProposalResult {
+  assertUserActor(options.actor, 'approveProposal');
+  const rootDir = resolve(options.rootDir);
+  const proposal = getProposal(rootDir, options.id);
+  if (proposal.status !== 'pending') {
+    throw new BricksError('PROPOSAL_NOT_PENDING', `Proposal "${options.id}" is ${proposal.status}.`, {
+      proposalId: options.id,
+      status: proposal.status,
+    });
+  }
+
+  const baseRevision = options.baseRevision ?? proposal.base_revision;
+  const written = writeBlueprint({
+    rootDir,
+    baseRevision,
+    next: proposal.blueprint,
+    actor: options.actor,
+    type: 'proposal.approved',
+    payload: {
+      proposal_id: proposal.id,
+      title: proposal.title,
+      drifted_bricks: proposal.preview.driftedBrickIds,
+    },
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
+
+  const nowIso = (options.now ?? new Date()).toISOString();
+  const decided: Proposal = {
+    ...proposal,
+    status: 'approved',
+    updated_at: nowIso,
+    decided_at: nowIso,
+    decided_by: options.actor,
+    ...(options.note !== undefined ? { decision_note: options.note } : {}),
+    applied_revision: written.revision,
+  };
+  writeProposalFile(rootDir, decided);
+
+  return { proposal: decided, revision: written.revision, event: written.event, applied: written.blueprint };
+}
+
+export function rejectProposal(options: DecideProposalOptions): Proposal {
+  assertUserActor(options.actor, 'rejectProposal');
+  const rootDir = resolve(options.rootDir);
+  const proposal = getProposal(rootDir, options.id);
+  if (proposal.status !== 'pending') {
+    throw new BricksError('PROPOSAL_NOT_PENDING', `Proposal "${options.id}" is ${proposal.status}.`, {
+      proposalId: options.id,
+      status: proposal.status,
+    });
+  }
+  const current = readBlueprintYaml(rootDir);
+  const nowIso = (options.now ?? new Date()).toISOString();
+  const decided: Proposal = {
+    ...proposal,
+    status: 'rejected',
+    updated_at: nowIso,
+    decided_at: nowIso,
+    decided_by: options.actor,
+    ...(options.note !== undefined ? { decision_note: options.note } : {}),
+  };
+  writeProposalFile(rootDir, decided);
+
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
+  appendEvent({
+    file: eventsFile,
+    event: createEvent({
+      seq,
+      actor: options.actor,
+      type: 'proposal.rejected',
+      payload: {
+        proposal_id: proposal.id,
+        revision: current.revision,
+        ...(options.note !== undefined ? { note: options.note } : {}),
+      },
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    }),
+  });
+  return decided;
+}
+
+// ---------------------------------------------------------------------------
+// Misc local state
+// ---------------------------------------------------------------------------
+
+export interface BindingRecord {
+  readonly workspace_id: string | null;
+  readonly supervisor_session_id: string | null;
+  readonly write_guard_unlocked_until: string | null;
+  readonly write_guard_unlocked_by: string | null;
+}
+
+export interface BindingsFile {
+  readonly master_session_id: string | null;
+  readonly bricks: Record<string, BindingRecord>;
+}
+
+export function readBindings(rootDir: string): BindingsFile {
+  const file = pathIn(rootDir, BRICKS_PATHS.bindings);
+  if (!existsSync(file)) return { master_session_id: null, bricks: {} };
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<BindingsFile>;
+    return {
+      master_session_id: typeof parsed.master_session_id === 'string' ? parsed.master_session_id : null,
+      bricks: typeof parsed.bricks === 'object' && parsed.bricks !== null ? parsed.bricks : {},
+    };
+  } catch {
+    throw new BricksError('INVALID_INPUT', `Corrupt "${BRICKS_PATHS.bindings}".`, { file });
+  }
+}
+
+export function writeBindings(rootDir: string, bindings: BindingsFile): void {
+  atomicWriteFileSync(pathIn(rootDir, BRICKS_PATHS.bindings), `${JSON.stringify(bindings, null, 2)}\n`);
+}
+
+/** Deterministic projection of the whole control plane, rebuilt from the event log. */
+export function loadProjection(rootDir: string): ProjectionState {
+  return projectEvents(readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) }));
+}
+
+/** Ensure `mocks/<siblingId>/` exists for siblings that declare a mock (on demand, idempotent). */
+export function ensureSiblingMockDirs(rootDir: string, blueprint: Blueprint): string[] {
+  const created: string[] = [];
+  for (const sibling of blueprint.siblings) {
+    if (!sibling.mock) continue;
+    const dir = pathIn(rootDir, sibling.mock.path);
+    if (existsSync(dir)) continue;
+    mkdirSync(dir, { recursive: true });
+    created.push(sibling.mock.path);
+  }
+  return created;
+}
+
+/** Relative POSIX-style path from rootDir, normalizing separators (used in events/tests). */
+export function toRepoPath(rootDir: string, absolutePath: string): string {
+  const rel = relative(resolve(rootDir), resolve(absolutePath));
+  return rel.split(sep).join('/');
+}
+
+/** Remove an empty directory helper (used by tests to exercise edge cases). */
+export function removeEmptyDir(dir: string): boolean {
+  try {
+    rmdirSync(dir);
+    return true;
+  } catch (err) {
+    if (isNodeErrorWithCode(err, 'ENOENT') || isNodeErrorWithCode(err, 'ENOTEMPTY')) return false;
+    throw err;
+  }
+}
+
+export type { BrickStatus, Edge };
