@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "revision": 14,
+  "structure": {
+    "id": "acme-platform",
+    "title": "Acme Platform",
+    "description": "多砖块组装的 Acme 平台示例蓝图（含 L0-L3 多层、跨层依赖与 Brick->Sibling 外部调用）",
+    "version": "0.2.0"
+  },
+  "layers": [
+    {
+      "id": "foundation",
+      "level": 0,
+      "title": "基础层",
+      "description": "零上游业务依赖的底层基础设施与通用能力"
+    },
+    {
+      "id": "core",
+      "level": 1,
+      "title": "核心领域层",
+      "description": "认证、账户等跨业务共享的核心领域砖块"
+    },
+    {
+      "id": "capability",
+      "level": 2,
+      "title": "业务能力层",
+      "description": "计费、订单等独立业务域砖块"
+    },
+    {
+      "id": "application",
+      "level": 3,
+      "title": "应用入口层",
+      "description": "对外 API 网关与产品装配入口"
+    }
+  ],
+  "bricks": [
+    {
+      "id": "audit-logger",
+      "title": "通用审计日志",
+      "layer": "foundation",
+      "kind": "external-published",
+      "source": {
+        "registry": "local-registry",
+        "ref": "audit-logger@1.4.0",
+        "integrity": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "version": "1.4.0",
+      "status": "published",
+      "delivery": {
+        "mode": "dist-extract",
+        "mount_to": "integration/vendor/audit-logger"
+      }
+    },
+    {
+      "id": "auth-core",
+      "title": "认证与令牌核心",
+      "description": "负责 JWT 签发、验签与会话撤销",
+      "layer": "core",
+      "kind": "local",
+      "path": "bricks/auth-core",
+      "repo": "git@github.com:org/auth-core.git",
+      "version": "0.3.1",
+      "status": "ready",
+      "delivery": {
+        "mode": "dist-extract",
+        "build_cmd": "pnpm build",
+        "extract_from": "dist/**",
+        "mount_to": "integration/vendor/auth-core"
+      }
+    },
+    {
+      "id": "billing-engine",
+      "title": "计费引擎",
+      "description": "负责用量计量、账单结算与发票生成",
+      "layer": "capability",
+      "kind": "local",
+      "path": "bricks/billing-engine",
+      "version": "0.2.0",
+      "status": "active",
+      "delivery": {
+        "mode": "dist-extract",
+        "build_cmd": "pnpm build",
+        "extract_from": "dist/**",
+        "mount_to": "integration/vendor/billing-engine"
+      }
+    },
+    {
+      "id": "api-gateway",
+      "title": "统一 API 网关",
+      "description": "对外路由编排与鉴权入口",
+      "layer": "application",
+      "kind": "local",
+      "path": "bricks/api-gateway",
+      "version": "1.0.0",
+      "status": "scaffolded",
+      "delivery": {
+        "mode": "dist-extract",
+        "build_cmd": "pnpm build",
+        "extract_from": "dist/**",
+        "mount_to": "integration/vendor/api-gateway"
+      }
+    }
+  ],
+  "siblings": [
+    {
+      "id": "payment-gateway",
+      "title": "第三方支付网关",
+      "description": "外部支付系统，提供收单、退款与异步回调能力",
+      "kind": "external-system",
+      "protocol": "http",
+      "endpoint_env": "PAYMENT_GATEWAY_URL",
+      "source": {
+        "repo": "git@github.com:org/payment-structure.git",
+        "contract_ref": "v2.1.0"
+      },
+      "mock": {
+        "strategy": "local-server",
+        "path": "mocks/payment-gateway",
+        "start_cmd": "pnpm mock:payment-gateway",
+        "healthcheck": "http://127.0.0.1:4101/health",
+        "verify_cmd": "pnpm test:mock:payment-gateway"
+      }
+    }
+  ],
+  "contracts": [
+    {
+      "id": "audit-logger/log-api",
+      "provider": "audit-logger",
+      "version": "1.4.0",
+      "kind": "ts-api",
+      "spec_path": "contracts/audit-logger__log-api.md",
+      "verify_cmd": "pnpm test:contract:audit-log",
+      "verify_cwd": "master",
+      "status": "frozen"
+    },
+    {
+      "id": "auth-core/token-api",
+      "provider": "auth-core",
+      "version": "1.2.0",
+      "kind": "ts-api",
+      "spec_path": "contracts/auth-core__token-api.md",
+      "verify_cmd": "pnpm test:contract:auth-token",
+      "verify_cwd": "master",
+      "status": "frozen"
+    },
+    {
+      "id": "billing-engine/invoice-api",
+      "provider": "billing-engine",
+      "version": "0.2.0",
+      "kind": "http",
+      "spec_path": "contracts/billing-engine__invoice-api.md",
+      "verify_cmd": "pnpm test:contract:billing-invoice",
+      "verify_cwd": "master",
+      "status": "frozen"
+    },
+    {
+      "id": "payment-gateway/checkout-api",
+      "provider": "payment-gateway",
+      "version": "2.1.0",
+      "kind": "http",
+      "spec_path": "contracts/payment-gateway__checkout-api.md",
+      "verify_cmd": "pnpm test:contract:payment-checkout",
+      "verify_cwd": "master",
+      "status": "frozen"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-auth-audit",
+      "from": "auth-core",
+      "to": "audit-logger",
+      "contract_id": "audit-logger/log-api",
+      "version_range": "^1.4.0",
+      "note": "相邻层依赖 (L1 -> L0)：认证核心写入审计日志"
+    },
+    {
+      "id": "e-billing-auth",
+      "from": "billing-engine",
+      "to": "auth-core",
+      "contract_id": "auth-core/token-api",
+      "version_range": "^1.2.0",
+      "note": "相邻层依赖 (L2 -> L1)：计费接口校验访问令牌"
+    },
+    {
+      "id": "e-billing-audit",
+      "from": "billing-engine",
+      "to": "audit-logger",
+      "contract_id": "audit-logger/log-api",
+      "version_range": ">=1.0.0 <2.0.0",
+      "note": "跨层向下依赖 (L2 -> L0)：计费结算直写审计日志"
+    },
+    {
+      "id": "e-gateway-billing",
+      "from": "api-gateway",
+      "to": "billing-engine",
+      "contract_id": "billing-engine/invoice-api",
+      "version_range": "~0.2.0",
+      "note": "相邻层依赖 (L3 -> L2)：网关转发账单请求"
+    },
+    {
+      "id": "e-gateway-auth",
+      "from": "api-gateway",
+      "to": "auth-core",
+      "contract_id": "auth-core/token-api",
+      "version_range": "^1.0.0",
+      "note": "跨层向下依赖 (L3 -> L1)：网关入口验签"
+    },
+    {
+      "id": "e-billing-payment",
+      "from": "billing-engine",
+      "to": "payment-gateway",
+      "contract_id": "payment-gateway/checkout-api",
+      "version_range": "^2.1.0",
+      "note": "跨建筑单向调用 (Brick -> Sibling)：调用外部支付网关"
+    }
+  ],
+  "integration": {
+    "entry": "integration/",
+    "verify_cmd": "pnpm test:integration",
+    "scripts_dir": "scripts/"
+  }
+}
