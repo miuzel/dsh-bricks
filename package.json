@@ -1,0 +1,22 @@
+{
+  "name": "dsh-bricks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Layered architecture blueprint domain model and validation engine for dsh-bricks (Phase 1 slice)",
+  "type": "module",
+  "exports": {
+    ".": "./core/index.ts",
+    "./core": "./core/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test core/tests/*.test.ts",
+    "example": "node examples/run-validate.ts",
+    "example:invalid": "node examples/run-validate.ts examples/invalid-blueprint.json"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.19.19",
+    "typescript": "^5.9.3"
+  }
+}

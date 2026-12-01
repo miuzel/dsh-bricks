@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "structure": {
+    "id": "broken-platform",
+    "title": "Broken Platform Example",
+    "version": "0.1.0"
+  },
+  "layers": [
+    {
+      "id": "foundation",
+      "level": 0,
+      "title": "基础层"
+    },
+    {
+      "id": "core",
+      "level": 1,
+      "title": "核心层"
+    }
+  ],
+  "bricks": [
+    {
+      "id": "auth-core",
+      "title": "认证核心",
+      "layer": "core",
+      "kind": "local",
+      "path": "bricks/auth-core",
+      "version": "1.0.0",
+      "status": "ready"
+    },
+    {
+      "id": "audit-log",
+      "title": "审计日志",
+      "layer": "foundation",
+      "kind": "local",
+      "path": "bricks/audit-log",
+      "version": "1.0.0",
+      "status": "ready"
+    },
+    {
+      "id": "orphan-brick",
+      "title": "未声明层级砖块",
+      "layer": "non-existent-layer",
+      "kind": "local",
+      "path": "bricks/orphan-brick",
+      "version": "0.1.0",
+      "status": "proposed"
+    }
+  ],
+  "siblings": [
+    {
+      "id": "payment-gateway",
+      "title": "支付网关",
+      "kind": "external-system",
+      "protocol": "http"
+    }
+  ],
+  "contracts": [
+    {
+      "id": "auth-core/token-api",
+      "provider": "auth-core",
+      "version": "2.0.0",
+      "kind": "ts-api",
+      "spec_path": "contracts/auth-core__token-api.md",
+      "status": "frozen"
+    },
+    {
+      "id": "ghost/api",
+      "provider": "ghost-provider",
+      "version": "1.0.0",
+      "kind": "http",
+      "spec_path": "contracts/ghost__api.md",
+      "status": "frozen"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-upward",
+      "from": "audit-log",
+      "to": "auth-core",
+      "contract_id": "auth-core/token-api",
+      "version_range": "^1.0.0"
+    },
+    {
+      "id": "e-sibling-source",
+      "from": "payment-gateway",
+      "to": "auth-core",
+      "contract_id": "auth-core/token-api",
+      "version_range": "^2.0.0"
+    }
+  ]
+}
