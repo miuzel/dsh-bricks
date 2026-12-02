@@ -25,6 +25,7 @@ import {
 } from '../storage.ts';
 import { parseYaml, stringifyYaml } from '../yaml.ts';
 import { recordMockVerified } from '../sync.ts';
+import { recordGuardDenial } from '../guard.ts';
 import { readEvents, projectEvents } from '../events.ts';
 import { BricksError } from '../errors.ts';
 import type { Blueprint } from '../model.ts';
@@ -1255,6 +1256,109 @@ describe('core/storage: helpers', () => {
   it('next-seq defaults when absent', () => {
     const root = makeTempRoot();
     assert.deepEqual(readNextSeq(root), { dir: 1, prop: 1, int: 1 });
+  });
+});
+
+/** Minimal blocked write-guard decision for `recordGuardDenial`. */
+function guardDecision(path: string) {
+  return {
+    allowed: false as const,
+    reason: 'guarded-brick-path' as const,
+    brickId: 'auth',
+    brickStatus: 'ready' as const,
+    repoPath: path,
+    canonicalPath: path,
+    relativePath: path,
+    unlockedUntil: null,
+    message: 'blocked',
+    guidance: null,
+    parentBrickIds: ['auth'],
+  };
+}
+
+describe('core/storage: side events never pollute the REVISION_CONFLICT digest', () => {
+  // Regression for review rev-att-003: guard events omitted `payload.revision`, so `eventRevision`
+  // fell back to `seq` and attributed them to a revision that does not exist. Once `seq` ran past
+  // `revision`, stale guard denials leaked into the conflict digest and new ones vanished from it.
+  it('guard denials carry the live revision, so stale denials never leak into the change digest', () => {
+    const { root } = init('no-siblings');
+    const deny = (name: string) =>
+      recordGuardDenial(root, {
+        path: `bricks/auth/${name}`,
+        tool: 'write',
+        decision: guardDecision(`bricks/auth/${name}`),
+      });
+
+    // Denials at revision 1 push `seq` well ahead of `revision`.
+    for (const name of ['a.ts', 'b.ts', 'c.ts']) deny(name);
+    const current = readBlueprintYaml(root);
+
+    // Real mutation: revision 1 -> 2.
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: 1,
+      next: current,
+      actor: master,
+      type: 'blueprint.brick_upserted',
+      payload: { brick_id: 'auth' },
+    });
+    // Another denial *at* revision 2 (a side event of the newest revision).
+    deny('d.ts');
+
+    const events = readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+    const denials = events.filter((e) => e.type === 'guard.write_denied');
+    assert.equal(denials.length, 4);
+    // Each denial records the revision live when it happened (not a seq-derived phantom revision).
+    assert.deepEqual(
+      denials.map((e) => e.payload['revision']),
+      [1, 1, 1, 2],
+    );
+
+    const err = expectBricksError(
+      () =>
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: 1,
+          next: current,
+          actor: master,
+          type: 'blueprint.layers_set',
+          payload: {},
+        }),
+      'REVISION_CONFLICT',
+    );
+    const changes = err.details['changes'] as { totalChanges: number; byType: Record<string, number> };
+    // Contract (DESIGN.md gate #4): the digest lists every event whose *revision* is in (1, 2].
+    // That is the one blueprint mutation plus the single denial written while revision 2 was
+    // current. The three earlier denials belong to revision 1 and must NOT leak in — before the
+    // fix they were attributed to seq-derived revisions (4, 5, 6) and did.
+    assert.equal(changes.totalChanges, 2);
+    assert.deepEqual(changes.byType, { 'blueprint.brick_upserted': 1, 'guard.write_denied': 1 });
+  });
+
+  it('every event the engine writes carries an integer payload.revision', () => {
+    const { root } = init('with-mock');
+    const current = readBlueprintYaml(root);
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: current.revision,
+      next: current,
+      actor: master,
+      type: 'blueprint.brick_upserted',
+      payload: { brick_id: 'auth' },
+    });
+    recordMockVerified({ rootDir: root, siblingId: 'payment-gw', actor: { kind: 'system' }, contractIds: ['payment/checkout'] });
+    recordGuardDenial(root, {
+      path: 'bricks/auth/x.ts',
+      tool: 'write',
+      decision: guardDecision('bricks/auth/x.ts'),
+    });
+    for (const e of readEvents({ file: join(root, '.dsh-brick/events.jsonl') })) {
+      const revision = e.payload['revision'];
+      assert.ok(
+        typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 1,
+        `${e.type} @seq ${e.seq} has no integer payload.revision`,
+      );
+    }
   });
 });
 

@@ -32,9 +32,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 
 import { BricksError } from './errors.ts';
 import {
-  appendEvent,
-  createEvent,
-  lastEventSeq,
+  appendNextEvents,
   projectEvents,
   readEvents,
   summarizeRevisionRange,
@@ -43,6 +41,7 @@ import {
   type ProjectionState,
   type RevisionSummary,
 } from './events.ts';
+import { withLock } from './lock.ts';
 import { diffBlueprints, type BlueprintDiff } from './diff.ts';
 import { validateBlueprint } from './dag.ts';
 import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
@@ -89,6 +88,14 @@ export const DEFAULT_GITIGNORE_LINES: readonly string[] = [
 
 export function pathIn(rootDir: string, relativePath: string): string {
   return join(rootDir, relativePath);
+}
+
+/**
+ * Lock directory serializing every blueprint read-modify-write (CAS, events, bindings, next-seq).
+ * It lives next to the events log so that `events.ts` can derive the same path from either side.
+ */
+export function controlLockDir(rootDir: string): string {
+  return join(rootDir, BRICKS_DIR, '.control.lock');
 }
 
 // ---------------------------------------------------------------------------
@@ -525,27 +532,25 @@ export function initStructure(options: InitStructureOptions): InitStructureResul
 
   if (!existsSync(blueprintFile)) {
     const actor = options.actor ?? { kind: 'system' };
-    const existingEvents = readEvents({ file: eventsFile });
     // Initializing always starts the structure at revision 1; the log slot is simply next.
-    const seq = lastEventSeq(existingEvents) + 1;
     const seeded: Blueprint = { ...blueprint, revision: 1 };
 
-    // Event-first: log record then file.
-    const event = createEvent({
-      seq,
-      actor,
-      type: 'structure.init',
-      payload: {
-        structure_id: blueprint.structure.id,
-        revision: 1,
-        layers: blueprint.layers.length,
-        bricks: blueprint.bricks.length,
-        siblings: blueprint.siblings.length,
-        contracts: blueprint.contracts.length,
-        edges: blueprint.edges.length,
+    // Event-first: log record then file. `seq` is allocated under the event lock.
+    appendNextEvents(eventsFile, [
+      {
+        actor,
+        type: 'structure.init',
+        payload: {
+          structure_id: blueprint.structure.id,
+          revision: 1,
+          layers: blueprint.layers.length,
+          bricks: blueprint.bricks.length,
+          siblings: blueprint.siblings.length,
+          contracts: blueprint.contracts.length,
+          edges: blueprint.edges.length,
+        },
       },
-    });
-    appendEvent({ file: eventsFile, event });
+    ]);
     atomicWriteFileSync(blueprintFile, serializeBlueprint(seeded));
     createdFiles.push(BRICKS_PATHS.blueprint);
     return { createdDirs, createdFiles, mocksDirCreated, revision: 1 };
@@ -773,12 +778,22 @@ export interface WriteBlueprintResult {
  * Both validation gates run before a single byte is written, so an illegal status move
  * (`published -> active`) or a stale revision leaves `blueprint.yaml` and `events.jsonl` untouched.
  *
+ * **Concurrency**: the whole funnel runs under `<root>/.dsh-brick/.control.lock`. Two writers that
+ * both read revision N cannot both commit: the second one re-reads inside the lock, sees N+1 and
+ * fails CAS with `REVISION_CONFLICT` (zero side effects). `seq` is allocated inside the same lock,
+ * so the log stays dense and monotonic. The lock is released in a `finally`, including on every
+ * rejection path, and `LOCK_TIMEOUT` (not a corrupt log) is what a hopelessly contended caller gets.
+ *
  * Events are appended *before* the file swap. If the process dies between the two, the log is
  * ahead by one revision; the next writer reconciles `revision = max(file revision, last seq)`
  * so state stays consistent (see `writeBlueprint`'s seq computation).
  */
 export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintResult {
   const rootDir = resolve(options.rootDir);
+  return withLock({ dir: controlLockDir(rootDir) }, () => writeBlueprintLocked(rootDir, options));
+}
+
+function writeBlueprintLocked(rootDir: string, options: WriteBlueprintOptions): WriteBlueprintResult {
   const blueprintFile = pathIn(rootDir, BRICKS_PATHS.blueprint);
   const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
 
@@ -829,7 +844,6 @@ export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintRe
   // `revision` counts blueprint mutations only; `seq` counts every event (proposals, guards,
   // mock verifications all share the log). They are independent counters.
   const nextRevision = current.revision + 1;
-  const firstSeq = lastEventSeq(existingEvents) + 1;
   const specs: BlueprintEventSpec[] = [
     { type: options.type, payload: options.payload },
     ...statusTransitionEvents(detected),
@@ -837,24 +851,23 @@ export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintRe
   ];
   const written: Blueprint = { ...candidate, revision: nextRevision };
 
-  const events: BricksEvent[] = specs.map((spec, i) => {
-    const isPrimary = i === 0;
-    return createEvent({
-      seq: firstSeq + i,
+  // Event-first. The batch is appended as one locked unit: all events of this revision share the
+  // committed `revision`, and `seq` is allocated under the lock so concurrent writers cannot
+  // duplicate it. The batch keeps its position in the log because the lock is still held.
+  const events = appendNextEvents(
+    eventsFile,
+    specs.map((spec, i) => ({
       actor: options.actor,
       type: spec.type,
       payload: {
         base_revision: options.baseRevision,
         revision: nextRevision,
-        ...(isPrimary ? {} : { batch_primary: options.type }),
+        ...(i === 0 ? {} : { batch_primary: options.type }),
         ...(spec.payload ?? {}),
       },
       ...(options.now !== undefined ? { now: options.now } : {}),
-    });
-  });
-
-  // Event-first (crash-safe: the next writer reconciles revision = max(file, last seq)).
-  for (const event of events) appendEvent({ file: eventsFile, event });
+    })),
+  );
   atomicWriteFileSync(blueprintFile, serializeBlueprint(written));
 
   return { blueprint: written, revision: nextRevision, event: events[events.length - 1]!, events };
@@ -1120,9 +1133,20 @@ export interface CreateProposalOptions {
   readonly now?: Date;
 }
 
-/** Persist a new pending Proposal (no blueprint mutation). */
+/**
+ * Persist a new pending Proposal (no blueprint mutation).
+ *
+ * Runs under the control-plane lock: the `base_revision` CAS check, the `prop-NNNN` id allocation
+ * and the `proposal.created` append are one atomic unit, so two concurrent creators cannot mint
+ * the same proposal id or the same `seq`. Event-first: the log is appended before the proposal
+ * file is written.
+ */
 export function createProposal(options: CreateProposalOptions): Proposal {
   const rootDir = resolve(options.rootDir);
+  return withLock({ dir: controlLockDir(rootDir) }, () => createProposalLocked(rootDir, options));
+}
+
+function createProposalLocked(rootDir: string, options: CreateProposalOptions): Proposal {
   const current = readBlueprintYaml(rootDir);
   if (options.baseRevision !== current.revision) {
     const events = readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) });
@@ -1170,14 +1194,9 @@ export function createProposal(options: CreateProposalOptions): Proposal {
     preview,
   };
 
-  writeProposalFile(rootDir, proposal);
-
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
-  appendEvent({
-    file: eventsFile,
-    event: createEvent({
-      seq,
+  // Event-first: the `proposal.created` record is durable before the proposal file exists.
+  appendNextEvents(pathIn(rootDir, BRICKS_PATHS.events), [
+    {
       actor: options.actor,
       type: 'proposal.created',
       payload: {
@@ -1190,8 +1209,10 @@ export function createProposal(options: CreateProposalOptions): Proposal {
         invalidated_sibling_mocks: preview.invalidatedSiblingMocks.map((m) => m.siblingId),
       },
       ...(options.now !== undefined ? { now: options.now } : {}),
-    }),
-  });
+    },
+  ]);
+
+  writeProposalFile(rootDir, proposal);
 
   atomicWriteFileSync(
     pathIn(rootDir, BRICKS_PATHS.nextSeq),
@@ -1237,6 +1258,10 @@ export interface EditProposalOptions {
 export function editProposal(options: EditProposalOptions): Proposal {
   assertUserActor(options.actor, 'editProposal');
   const rootDir = resolve(options.rootDir);
+  return withLock({ dir: controlLockDir(rootDir) }, () => editProposalLocked(rootDir, options));
+}
+
+function editProposalLocked(rootDir: string, options: EditProposalOptions): Proposal {
   const existing = getProposal(rootDir, options.id);
   if (existing.status !== 'pending') {
     throw new BricksError('PROPOSAL_NOT_PENDING', `Proposal "${options.id}" is ${existing.status}; only pending proposals can be edited.`, {
@@ -1270,20 +1295,17 @@ export function editProposal(options: EditProposalOptions): Proposal {
     preview,
     updated_at: nowIso,
   };
-  writeProposalFile(rootDir, updated);
 
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
-  appendEvent({
-    file: eventsFile,
-    event: createEvent({
-      seq,
+  // Event-first, `seq` allocated under the lock.
+  appendNextEvents(pathIn(rootDir, BRICKS_PATHS.events), [
+    {
       actor: options.actor,
       type: 'proposal.edited',
       payload: { proposal_id: updated.id, revision: current.revision, title: updated.title },
       ...(options.now !== undefined ? { now: options.now } : {}),
-    }),
-  });
+    },
+  ]);
+  writeProposalFile(rootDir, updated);
 
   return updated;
 }
@@ -1330,6 +1352,12 @@ export interface ApproveProposalResult {
 export function approveProposal(options: DecideProposalOptions): ApproveProposalResult {
   assertUserActor(options.actor, 'approveProposal');
   const rootDir = resolve(options.rootDir);
+  // The approval is one atomic unit: re-read + CAS + blueprint swap + proposal file. The inner
+  // write uses the *locked* variant because the filesystem lock is not re-entrant.
+  return withLock({ dir: controlLockDir(rootDir) }, () => approveProposalLocked(rootDir, options));
+}
+
+function approveProposalLocked(rootDir: string, options: DecideProposalOptions): ApproveProposalResult {
   const proposal = getProposal(rootDir, options.id);
   if (proposal.status !== 'pending') {
     throw new BricksError('PROPOSAL_NOT_PENDING', `Proposal "${options.id}" is ${proposal.status}.`, {
@@ -1376,7 +1404,7 @@ export function approveProposal(options: DecideProposalOptions): ApproveProposal
   }));
 
   const baseRevision = options.baseRevision ?? proposal.base_revision;
-  const written = writeBlueprint({
+  const written = writeBlueprintLocked(rootDir, {
     rootDir,
     baseRevision,
     next: nextBlueprint,
@@ -1411,6 +1439,10 @@ export function approveProposal(options: DecideProposalOptions): ApproveProposal
 export function rejectProposal(options: DecideProposalOptions): Proposal {
   assertUserActor(options.actor, 'rejectProposal');
   const rootDir = resolve(options.rootDir);
+  return withLock({ dir: controlLockDir(rootDir) }, () => rejectProposalLocked(rootDir, options));
+}
+
+function rejectProposalLocked(rootDir: string, options: DecideProposalOptions): Proposal {
   const proposal = getProposal(rootDir, options.id);
   if (proposal.status !== 'pending') {
     throw new BricksError('PROPOSAL_NOT_PENDING', `Proposal "${options.id}" is ${proposal.status}.`, {
@@ -1428,14 +1460,10 @@ export function rejectProposal(options: DecideProposalOptions): Proposal {
     decided_by: options.actor,
     ...(options.note !== undefined ? { decision_note: options.note } : {}),
   };
-  writeProposalFile(rootDir, decided);
 
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
-  appendEvent({
-    file: eventsFile,
-    event: createEvent({
-      seq,
+  // Event-first, `seq` allocated under the lock.
+  appendNextEvents(pathIn(rootDir, BRICKS_PATHS.events), [
+    {
       actor: options.actor,
       type: 'proposal.rejected',
       payload: {
@@ -1444,8 +1472,9 @@ export function rejectProposal(options: DecideProposalOptions): Proposal {
         ...(options.note !== undefined ? { note: options.note } : {}),
       },
       ...(options.now !== undefined ? { now: options.now } : {}),
-    }),
-  });
+    },
+  ]);
+  writeProposalFile(rootDir, decided);
   return decided;
 }
 
@@ -1479,8 +1508,22 @@ export function readBindings(rootDir: string): BindingsFile {
   }
 }
 
+/**
+ * Persist `bindings.json` (read-modify-write → taken under the control-plane lock).
+ * Callers already holding the lock must use {@link writeBindingsLocked}.
+ */
 export function writeBindings(rootDir: string, bindings: BindingsFile): void {
+  withLock({ dir: controlLockDir(rootDir) }, () => writeBindingsLocked(rootDir, bindings));
+}
+
+/** Lock-free `bindings.json` write; only for callers that already hold the control-plane lock. */
+export function writeBindingsLocked(rootDir: string, bindings: BindingsFile): void {
   atomicWriteFileSync(pathIn(rootDir, BRICKS_PATHS.bindings), `${JSON.stringify(bindings, null, 2)}\n`);
+}
+
+/** Atomically bump the `prop-NNNN` allocator; callers must already hold the control-plane lock. */
+export function bumpNextSeqLocked(rootDir: string, next: NextSeqState): void {
+  atomicWriteFileSync(pathIn(rootDir, BRICKS_PATHS.nextSeq), `${JSON.stringify(next, null, 2)}\n`);
 }
 
 /** Deterministic projection of the whole control plane, rebuilt from the event log. */

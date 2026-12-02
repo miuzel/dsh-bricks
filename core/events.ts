@@ -11,10 +11,15 @@
  * - **Atomic append**: each record is one line written with `appendFileSync`. A single
  *   `write()` of a small buffer to a file opened in append mode is atomic on POSIX for sizes
  *   well below `PIPE_BUF`; we additionally fsync so a crash cannot tear a record.
+ * - **Monotonic across processes**: `seq` is allocated by {@link appendNextEvents} *inside* a
+ *   filesystem lock (`<root>/.dsh-brick/.events.lock`), so concurrent writers — separate
+ *   processes, not just async tasks — can never mint duplicate `seq` values.
  */
 
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { BricksError } from './errors.ts';
+import { DEFAULT_LOCK_TIMEOUT_MS, acquireLock } from './lock.ts';
 import type { BrickStatus, ContractStatus } from './model.ts';
 
 // ---------------------------------------------------------------------------
@@ -237,6 +242,26 @@ export function lastEventSeq(events: readonly BricksEvent[]): number {
   return max;
 }
 
+/**
+ * The blueprint revision `eventsFile` currently sits at, for stamping **side events**
+ * (guard denials, overrides, mock verifications ...) with `payload.revision`.
+ *
+ * Side events must repeat the *current* revision: `eventRevision()` falls back to `seq` when the
+ * field is missing, which would attribute a side event to a revision that does not exist and
+ * let it leak into the `REVISION_CONFLICT` digest. Reads `blueprint.yaml` directly (the YAML
+ * module has no dependency on events, so this cannot cycle); a missing blueprint means revision 1.
+ */
+export function currentRevisionForSideEvent(eventsFile: string): number {
+  // Resolve first: a relative `eventsFile` (e.g. ".dsh-brick/events.jsonl") would otherwise have
+  // its two path segments stripped lexically and read a blueprint from the wrong directory.
+  const absoluteEvents = resolve(eventsFile);
+  const blueprintFile = join(dirname(dirname(absoluteEvents)), 'blueprint.yaml');
+  if (!existsSync(blueprintFile)) return 1;
+  const match = /^revision:\s*(\d+)\s*$/m.exec(readFileSync(blueprintFile, 'utf8'));
+  const parsed = match?.[1] === undefined ? NaN : Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1;
+}
+
 // ---------------------------------------------------------------------------
 // Appending
 // ---------------------------------------------------------------------------
@@ -257,14 +282,116 @@ export function serializeEvent(event: BricksEvent): string {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Sequence allocation (cross-process)
+// ---------------------------------------------------------------------------
+
+/** Lock directory guarding `events.jsonl` next to `<root>/.dsh-brick/`. */
+export function eventLogLockDir(eventsFile: string): string {
+  return join(dirname(eventsFile), '.events.lock');
+}
+
+/**
+ * Options for {@link appendNextEvent}.
+ */
+export interface AppendNextEventOptions {
+  /** Path of `events.jsonl`. */
+  readonly file: string;
+  /** Event fields, *without* `seq` — the allocator assigns it under the lock. */
+  readonly actor: Actor;
+  readonly type: EventType;
+  readonly payload?: EventPayload;
+  readonly now?: Date | undefined;
+  /** Lock acquisition budget; defaults to {@link DEFAULT_LOCK_TIMEOUT_MS}. */
+  readonly lockTimeoutMs?: number | undefined;
+}
+
+/**
+ * Append a batch of events with the next contiguous `seq` values, allocated atomically.
+ *
+ * **This is the only safe way to append.** Reading `lastSeq` and then appending in two steps is
+ * exactly the concurrency defect this function exists to remove: with several writers, every one
+ * of them can observe the same `lastSeq`, append duplicate `seq`, and permanently corrupt the log
+ * (`EVENT_LOG_CORRUPT` on the next read). Here the read, the allocation and the append all happen
+ * while holding `<root>/.dsh-brick/.events.lock`, so `seq` is dense and strictly increasing across
+ * processes. The lock is released in a `finally`, so a throwing caller never leaks it.
+ *
+ * `payload.revision` is **required**: every event records the blueprint revision it was written
+ * at (see {@link eventRevision}); a side event repeats the *current* revision so the conflict
+ * digest never attributes it to a bogus revision.
+ *
+ * Prepends nothing and does not touch `blueprint.yaml` — callers keep ownership of event-first
+ * ordering (append here first, then swap the file).
+ */
+export function appendNextEvents(
+  file: string,
+  specs: readonly { readonly actor: Actor; readonly type: EventType; readonly payload: EventPayload; readonly now?: Date | undefined }[],
+  lockTimeoutMs?: number | undefined,
+): BricksEvent[] {
+  if (specs.length === 0) return [];
+  for (const spec of specs) {
+    const revision = spec.payload['revision'];
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) {
+      throw new BricksError(
+        'INVALID_INPUT',
+        `Event "${spec.type}" must carry an integer payload.revision (the current blueprint revision).`,
+        { type: spec.type, revision },
+      );
+    }
+  }
+
+  const release = acquireLock({ dir: eventLogLockDir(file), ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}) });
+  try {
+    // Read *inside* the lock: any competing writer is either done (its seq is visible) or waiting.
+    const existing = readEvents({ file });
+    const firstSeq = lastEventSeq(existing) + 1;
+    const events = specs.map((spec, i) =>
+      createEvent({
+        seq: firstSeq + i,
+        actor: spec.actor,
+        type: spec.type,
+        payload: spec.payload,
+        ...(spec.now !== undefined ? { now: spec.now } : {}),
+      }),
+    );
+    for (const event of events) appendEvent({ file, event });
+    return events;
+  } finally {
+    release();
+  }
+}
+
+/** Single-event convenience wrapper around {@link appendNextEvents}. */
+export function appendNextEvent(options: AppendNextEventOptions): BricksEvent {
+  const events = appendNextEvents(
+    options.file,
+    [
+      {
+        actor: options.actor,
+        type: options.type,
+        payload: options.payload ?? {},
+        ...(options.now !== undefined ? { now: options.now } : {}),
+      },
+    ],
+    options.lockTimeoutMs,
+  );
+  return events[0]!;
+}
+
 /**
  * Atomically append one event line to the log (single `write` + `fsync`).
  * Callers are responsible for having validated the event and for `seq` continuity.
+ *
+ * This low-level primitive does **not** allocate `seq`; use {@link appendNextEvent} (or the
+ * producers built on it) for anything that must be safe under concurrency.
  */
 export function appendEvent(options: AppendEventOptions): void {
   validateEvent(options.event, { file: options.file });
   const line = `${serializeEvent(options.event)}\n`;
   // 'a' keeps existing bytes; a missing file is created. Single write + fsync => no torn record.
+  // The parent directory is created first: `openSync('a')` fails with ENOENT otherwise, which
+  // used to make the very first guard denial in a fresh repo throw instead of being recorded.
+  mkdirSync(dirname(options.file), { recursive: true });
   const fd = openSync(options.file, 'a');
   try {
     writeSync(fd, line);

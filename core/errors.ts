@@ -26,6 +26,7 @@ export const BRICKS_ERROR_CODES = [
   'GIT_UNAVAILABLE',
   'EVENT_LOG_CORRUPT',
   'MOCK_NOT_FOUND',
+  'LOCK_TIMEOUT',
 ] as const;
 
 export type BricksErrorCode = (typeof BRICKS_ERROR_CODES)[number];

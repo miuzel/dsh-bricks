@@ -15,8 +15,7 @@ import { BricksError } from './errors.ts';
 import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
 import type { Blueprint, Brick, BrickStatus, Contract } from './model.ts';
 import {
-  appendEvent,
-  createEvent,
+  appendNextEvents,
   lastEventSeq,
   readEvents,
   summarizeRevisionRange,
@@ -738,12 +737,9 @@ export function recordMockVerified(input: {
     // Mock-less sibling: nothing to verify. Explicitly not an error.
     return { recorded: false, seq: lastEventSeq(readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) })) };
   }
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
-  appendEvent({
-    file: eventsFile,
-    event: createEvent({
-      seq,
+  // `seq` is allocated under the event lock: concurrent verifications cannot mint duplicates.
+  const event = appendNextEvents(pathIn(rootDir, BRICKS_PATHS.events), [
+    {
       actor: input.actor,
       type: 'sibling.mock_verified',
       payload: {
@@ -754,9 +750,9 @@ export function recordMockVerified(input: {
         contract_ids: input.contractIds ?? [],
       },
       ...(input.now !== undefined ? { now: input.now } : {}),
-    }),
-  });
-  return { recorded: true, seq };
+    },
+  ])[0]!;
+  return { recorded: true, seq: event.seq };
 }
 
 /** Write an arbitrary control-plane file atomically (used by callers for reports). */

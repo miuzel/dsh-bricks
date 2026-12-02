@@ -17,16 +17,18 @@ import { existsSync, lstatSync, readlinkSync, realpathSync, type Stats } from 'n
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 
 import { BricksError } from './errors.ts';
-import { appendEvent, createEvent, lastEventSeq, readEvents, type Actor } from './events.ts';
+import { appendNextEvents, currentRevisionForSideEvent, lastEventSeq, readEvents, type Actor } from './events.ts';
+import { withLock } from './lock.ts';
 import { POST_SCAFFOLD_BRICK_STATUSES } from './machine.ts';
 import type { Blueprint, BrickStatus } from './model.ts';
 import {
   BRICKS_PATHS,
   assertUserActor,
+  controlLockDir,
   pathIn,
   readBindings,
   readConfig,
-  writeBindings,
+  writeBindingsLocked,
   type BindingsFile,
 } from './storage.ts';
 
@@ -459,15 +461,20 @@ export function recordGuardDenial(
   rootDir: string,
   input: { readonly path: string; readonly tool: string; readonly decision: WriteGuardDecision; readonly actor?: Actor; readonly now?: Date },
 ): number {
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
-  appendEvent({
-    file: eventsFile,
-    event: createEvent({
-      seq,
+  // The denial must never be lost: if the log cannot be written the caller still gets the
+  // decision, but the failure is *not* swallowed — `appendNextEvents` rethrows, and the caller
+  // sees it. Recording is event-first (nothing else is mutated here), so there is no half-state.
+  // `rootDir` is resolved so the side-event revision is read from *this* repo's blueprint, even
+  // when the caller passes a cwd-relative path.
+  const root = resolve(rootDir);
+  const event = appendNextEvents(pathIn(root, BRICKS_PATHS.events), [
+    {
       actor: input.actor ?? { kind: 'master' },
       type: 'guard.write_denied',
+      // `revision` is mandatory for every event; the guard is a side event, so it repeats the
+      // current revision rather than inventing one (otherwise the conflict digest miscounts).
       payload: {
+        revision: currentRevisionForSideEvent(pathIn(root, BRICKS_PATHS.events)),
         path: input.decision.repoPath || input.decision.canonicalPath,
         tool: input.tool,
         reason: input.decision.reason,
@@ -475,9 +482,9 @@ export function recordGuardDenial(
         brick_status: input.decision.brickStatus,
       },
       ...(input.now !== undefined ? { now: input.now } : {}),
-    }),
-  });
-  return seq;
+    },
+  ])[0]!;
+  return event.seq;
 }
 
 export interface OverrideToggleInput {
@@ -499,52 +506,59 @@ export interface OverrideToggleResult {
 
 /**
  * Toggle a single brick's temporary write-guard unlock (user-only, DESIGN.md §4.1 gate #6).
- * Writes the binding first, then appends `guard.override_toggled`.
+ *
+ * The binding change and its `guard.override_toggled` record are **one atomic unit**, taken under
+ * the control-plane lock and committed in `events → bindings` order. That ordering matters: if the
+ * event append fails, the binding is untouched (the lock is released in a `finally`), so the guard
+ * can never be left unlocked without an audit trail — the previous implementation wrote the
+ * binding first and could exit with the lock state changed by an unaudited write.
  */
 export function toggleBrickWriteGuard(input: OverrideToggleInput): OverrideToggleResult {
   assertUserActor(input.actor, 'toggleBrickWriteGuard');
   const rootDir = resolve(input.rootDir);
-  const bindings = readBindings(rootDir);
-  const existing = bindings.bricks[input.brickId];
-  const now = input.now ?? new Date();
   const ttl = input.ttlSeconds ?? 900;
   if (input.enabled && (!Number.isFinite(ttl) || ttl <= 0)) {
     throw new BricksError('INVALID_INPUT', 'ttlSeconds must be a positive number.', { ttlSeconds: ttl });
   }
-  const unlockedUntil = input.enabled ? new Date(now.getTime() + ttl * 1000).toISOString() : null;
 
-  const updated: BindingsFile = {
-    ...bindings,
-    bricks: {
-      ...bindings.bricks,
-      [input.brickId]: {
-        workspace_id: existing?.workspace_id ?? null,
-        supervisor_session_id: existing?.supervisor_session_id ?? null,
-        write_guard_unlocked_until: unlockedUntil,
-        write_guard_unlocked_by: input.enabled ? input.actor.kind : null,
-      },
-    },
-  };
-  writeBindings(rootDir, updated);
+  return withLock({ dir: controlLockDir(rootDir) }, () => {
+    const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+    const bindings = readBindings(rootDir);
+    const existing = bindings.bricks[input.brickId];
+    const now = input.now ?? new Date();
+    const unlockedUntil = input.enabled ? new Date(now.getTime() + ttl * 1000).toISOString() : null;
 
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
-  appendEvent({
-    file: eventsFile,
-    event: createEvent({
-      seq,
-      actor: input.actor,
-      type: 'guard.override_toggled',
-      payload: {
-        brick_id: input.brickId,
-        enabled: input.enabled,
-        unlocked_until: unlockedUntil,
+    const updated: BindingsFile = {
+      ...bindings,
+      bricks: {
+        ...bindings.bricks,
+        [input.brickId]: {
+          workspace_id: existing?.workspace_id ?? null,
+          supervisor_session_id: existing?.supervisor_session_id ?? null,
+          write_guard_unlocked_until: unlockedUntil,
+          write_guard_unlocked_by: input.enabled ? input.actor.kind : null,
+        },
       },
-      ...(input.now !== undefined ? { now: input.now } : {}),
-    }),
+    };
+
+    // Event-first: append, and only then publish the new bindings.
+    const seq = appendNextEvents(eventsFile, [
+      {
+        actor: input.actor,
+        type: 'guard.override_toggled',
+        payload: {
+          revision: currentRevisionForSideEvent(eventsFile),
+          brick_id: input.brickId,
+          enabled: input.enabled,
+          unlocked_until: unlockedUntil,
+        },
+        ...(input.now !== undefined ? { now: input.now } : {}),
+      },
+    ])[0]!.seq;
+    writeBindingsLocked(rootDir, updated);
+
+    return { bindings: updated, unlockedUntil, seq };
   });
-
-  return { bindings: updated, unlockedUntil, seq };
 }
 
 // ---------------------------------------------------------------------------
@@ -853,28 +867,31 @@ export function inspectBashCommandForWriteGuard(options: BashGuardOptions): Bash
 
 /** Record a `guard.write_denied` event for a blocked bash command. */
 export function recordBashGuardDenial(rootDir: string, report: BashGuardReport, actor: Actor = { kind: 'master' }): number {
-  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
-  let seq = lastEventSeq(readEvents({ file: eventsFile }));
-  for (const v of report.violations) {
-    seq += 1;
-    appendEvent({
-      file: eventsFile,
-      event: createEvent({
-        seq,
-        actor,
-        type: 'guard.write_denied',
-        payload: {
-          path: v.decision.repoPath || v.path,
-          tool: 'bash',
-          command: v.command,
-          reason: v.decision.reason,
-          brick_id: v.decision.brickId,
-          brick_status: v.decision.brickStatus,
-          detection: 'best-effort-static',
-        },
-      }),
-    });
+  const root = resolve(rootDir);
+  const eventsFile = pathIn(root, BRICKS_PATHS.events);
+  if (report.violations.length === 0) {
+    return lastEventSeq(readEvents({ file: eventsFile }));
   }
-  return seq;
+  // One locked batch: every violation of this command gets a contiguous `seq`, so a concurrent
+  // writer can never interleave between the denials of a single decision.
+  const revision = currentRevisionForSideEvent(eventsFile);
+  const events = appendNextEvents(
+    eventsFile,
+    report.violations.map((v) => ({
+      actor,
+      type: 'guard.write_denied' as const,
+      payload: {
+        revision,
+        path: v.decision.repoPath || v.path,
+        tool: 'bash',
+        command: v.command,
+        reason: v.decision.reason,
+        brick_id: v.decision.brickId,
+        brick_status: v.decision.brickStatus,
+        detection: 'best-effort-static',
+      },
+    })),
+  );
+  return events[events.length - 1]!.seq;
 }
 

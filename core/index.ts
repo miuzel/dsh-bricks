@@ -99,7 +99,11 @@ export {
   ACTOR_KINDS,
   EVENT_TYPES,
   appendEvent,
+  appendNextEvent,
+  appendNextEvents,
   createEvent,
+  currentRevisionForSideEvent,
+  eventLogLockDir,
   lastEventSeq,
   projectEvents,
   projectedBlockedFrom,
@@ -111,6 +115,7 @@ export {
   validateEvent,
   type Actor,
   type ActorKind,
+  type AppendNextEventOptions,
   type BricksEvent,
   type BrickProjection,
   type ContractProjection,
@@ -126,6 +131,16 @@ export {
 } from './events.ts';
 
 export {
+  DEFAULT_LOCK_STALE_MS,
+  DEFAULT_LOCK_TIMEOUT_MS,
+  acquireLock,
+  readLockOwner,
+  withLock,
+  type LockOptions,
+  type LockOwner,
+} from './lock.ts';
+
+export {
   BRICKS_PATHS,
   DEFAULT_GITIGNORE_LINES,
   EDIT_MODES,
@@ -134,7 +149,9 @@ export {
   assertUserActor,
   assertValidBlueprint,
   atomicWriteFileSync,
+  bumpNextSeqLocked,
   cleanupStaleTempFiles,
+  controlLockDir,
   createProposal,
   defaultConfig,
   editProposal,
@@ -157,6 +174,7 @@ export {
   submitBlueprintChange,
   toRepoPath,
   writeBindings,
+  writeBindingsLocked,
   writeBlueprint,
   type BindingRecord,
   type BindingsFile,
