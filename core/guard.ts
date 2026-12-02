@@ -1,0 +1,880 @@
+/**
+ * Master write-guard (DESIGN.md §4.1 gate #1).
+ *
+ * The guard answers one question: *may the Brick Master write this path?* Two call sites exist:
+ * 1. structured file tools (`write` / `edit`) => {@link evaluateWriteGuard} with exact
+ *    `realpath`-canonicalized paths;
+ * 2. `bash` => {@link inspectBashCommandForWriteGuard}, a best-effort static scan that reuses the
+ *    exact same canonicalization and unlock logic.
+ *
+ * Symlink containment is enforced against the **realpath of the deepest existing ancestor**, so
+ * `../` traversal and symlinked parent directories cannot escape `rootDir` or sneak into a
+ * guarded `bricks/<id>/`. Honest boundary (per DESIGN §4.1): static `bash` analysis cannot be
+ * complete without OS-level isolation; it is a defence-in-depth layer, not a sandbox.
+ */
+
+import { existsSync, lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+
+import { BricksError } from './errors.ts';
+import { appendEvent, createEvent, lastEventSeq, readEvents, type Actor } from './events.ts';
+import { POST_SCAFFOLD_BRICK_STATUSES } from './machine.ts';
+import type { Blueprint, BrickStatus } from './model.ts';
+import {
+  BRICKS_PATHS,
+  assertUserActor,
+  pathIn,
+  readBindings,
+  readConfig,
+  writeBindings,
+  type BindingsFile,
+} from './storage.ts';
+
+// ---------------------------------------------------------------------------
+// Canonicalization
+// ---------------------------------------------------------------------------
+
+export interface CanonicalPathResult {
+  /** Absolute, lexically normalized path. */
+  readonly absolute: string;
+  /** Real path of the intended target (or of the deepest existing ancestor + remainder). */
+  readonly real: string;
+  /** True when the target itself already exists. */
+  readonly exists: boolean;
+  /** Number of non-existent trailing path components (0 when the target exists). */
+  readonly missingSegments: number;
+}
+
+function toPosix(p: string): string {
+  return p.split(sep).join('/');
+}
+
+/**
+ * Resolve `inputPath` against `rootDir` and canonicalize it by realpath'ing the deepest existing
+ * ancestor (walking *up* on ENOENT) and re-appending the non-existent tail.
+ *
+ * This defeats parent-directory symlinks: if `bricks/auth-core` is a symlink to `/etc`, then the
+ * real path of a not-yet-created `bricks/auth-core/secret.txt` is `/etc/secret.txt`, which is
+ * outside `rootDir` and therefore rejected.
+ */
+export function canonicalizePath(rootDir: string, inputPath: string): CanonicalPathResult {
+  const rootAbs = resolve(rootDir);
+  const absolute = isAbsolute(inputPath) ? resolve(inputPath) : resolve(rootAbs, inputPath);
+
+  // Walk up to the deepest existing ancestor, collecting the non-existent remainder in order.
+  const missing: string[] = [];
+  let probe = absolute;
+  for (;;) {
+    const st = tryLstat(probe);
+    if (st !== null) break;
+    const parent = resolve(probe, '..');
+    if (parent === probe) break; // reached filesystem root
+    missing.unshift(posix.basename(toPosix(probe)));
+    probe = parent;
+  }
+
+  const realBase = resolveReal(probe);
+  const real = missing.length === 0 ? realBase : join(realBase, ...missing);
+  return {
+    absolute,
+    real,
+    exists: missing.length === 0,
+    missingSegments: missing.length,
+  };
+}
+
+function tryLstat(target: string): Stats | null {
+  try {
+    return lstatSync(target);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Realpath of `target`. Filesystem operations already dereference symlinks, so `realpath` is the
+ * authoritative answer; a dangling symlink (which would throw) is resolved one hop so the
+ * *intended* destination — not the link text — is what the guard judges.
+ */
+function resolveReal(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    const st = tryLstat(target);
+    if (st !== null && st.isSymbolicLink()) {
+      try {
+        let link = readlinkSync(target);
+        if (!isAbsolute(link)) link = resolve(resolve(target, '..'), link);
+        return resolveReal(link);
+      } catch {
+        return target;
+      }
+    }
+    return target;
+  }
+}
+
+/** True when `child` is `parent` itself or lives strictly inside it (both already canonical). */
+function isWithin(parent: string, child: string): boolean {
+  const p = parent.endsWith(sep) ? parent.slice(0, -1) : parent;
+  if (child === p) return true;
+  return child.startsWith(`${p}${sep}`);
+}
+
+// ---------------------------------------------------------------------------
+// Glob → RegExp (only the two forms the config needs)
+// ---------------------------------------------------------------------------
+
+export function globToRegExp(glob: string): RegExp {
+  const normalized = glob.replace(/\\/g, '/').replace(/^\.\//, '');
+  let out = '^';
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized.charAt(i);
+    if (ch === '*') {
+      if (normalized.charAt(i + 1) === '*') {
+        i++;
+        if (normalized.charAt(i + 1) === '/') {
+          i++;
+          out += '(?:.*/)?';
+        } else {
+          out += '.*';
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return new RegExp(`${out}$`);
+}
+
+/** Paths the Master may always write (DESIGN.md §4.1 gate #1 "放行" list). */
+export const DEFAULT_ALLOWED_EXACT: readonly string[] = [
+  BRICKS_PATHS.blueprint,
+  BRICKS_PATHS.lock,
+  BRICKS_PATHS.gitignore,
+  BRICKS_PATHS.readme,
+];
+
+export const DEFAULT_ALLOWED_GLOBS: readonly string[] = [
+  `${BRICKS_PATHS.contracts}/**`,
+  `${BRICKS_PATHS.mocks}/**`,
+  `${BRICKS_PATHS.integration}/**`,
+  `${BRICKS_PATHS.tests}/**`,
+  `${BRICKS_PATHS.scripts}/**`,
+];
+
+// ---------------------------------------------------------------------------
+// Decision model
+// ---------------------------------------------------------------------------
+
+export const GUARD_REASONS = [
+  'outside-root',
+  'guarded-brick-path',
+  'allowed-top-level',
+  'allowed-explicit',
+  'allowed-brick-unlocked',
+  'guard-disabled',
+  'not-guarded',
+] as const;
+export type GuardReason = (typeof GUARD_REASONS)[number];
+
+/** JSON file tools are always readable; only *writes* are guarded. */
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['read', 'glob', 'grep', 'lsp', 'search']);
+
+export interface GuardBindings {
+  readonly bricks: Readonly<
+    Record<string, { readonly write_guard_unlocked_until?: string | null | undefined } | undefined>
+  >;
+}
+
+export interface WriteGuardPolicy {
+  readonly enabled: boolean;
+  readonly allowPaths: readonly string[];
+  readonly allowedExact?: readonly string[];
+  readonly allowedGlobs?: readonly string[];
+}
+
+/** Load the write-guard policy from `.dsh-brick/config.yaml` (fails closed when missing). */
+export function readWriteGuardPolicy(rootDir: string): WriteGuardPolicy {
+  const file = pathIn(rootDir, BRICKS_PATHS.config);
+  if (!existsSync(file)) {
+    // Missing config must not silently disable a security gate: fail closed to enabled.
+    return { enabled: true, allowPaths: [] };
+  }
+  const config = readConfig(rootDir);
+  return {
+    enabled: config.write_guard.enabled,
+    allowPaths: config.write_guard.allow_paths,
+  };
+}
+
+export interface WriteGuardInput {
+  readonly rootDir: string;
+  /** Path as supplied by the tool (relative to rootDir or absolute). */
+  readonly path: string;
+  readonly tool?: string | undefined;
+  readonly operation?: 'write' | 'read' | undefined;
+  readonly policy?: WriteGuardPolicy | undefined;
+  readonly bindings?: GuardBindings | undefined;
+  readonly blueprint?: Blueprint | undefined;
+  readonly now?: Date | undefined;
+}
+
+export interface WriteGuardDecision {
+  readonly allowed: boolean;
+  readonly reason: GuardReason;
+  readonly canonicalPath: string;
+  readonly repoPath: string;
+  readonly relativePath: string;
+  /** Brick id owning the guarded path, when applicable. */
+  readonly brickId: string | null;
+  readonly parentBrickIds: readonly string[];
+  readonly brickStatus: BrickStatus | null;
+  readonly unlockedUntil: string | null;
+  readonly message: string;
+  readonly guidance: string | null;
+}
+
+const GUIDANCE =
+  '请使用 `brick_dispatch_directive` 将变更指令派发给该 Brick 的子工作区 Supervisor；如需临时授权 Master 直接写入，请由用户在 UI 显式开启该 Brick 的临时越界写解锁开关。';
+
+function normalizeUnlockUntil(value: string | null | undefined, now: Date): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return null;
+  return ms > now.getTime() ? value : null;
+}
+
+/** Statuses whose brick directories are guarded (scaffolded and beyond). */
+function isGuardedStatus(status: BrickStatus | null): boolean {
+  return status !== null && POST_SCAFFOLD_BRICK_STATUSES.includes(status);
+}
+
+/**
+ * Decide whether a write to `path` is permitted.
+ *
+ * Order of checks:
+ * 1. lexical escape / realpath escape outside `rootDir` => deny (`outside-root`);
+ * 2. guard disabled => allow;
+ * 3. `bricks/**`:
+ *    - a brick in `scaffolded..blocked` **or** any brick directory (unknown/undeletable origin)
+ *      => deny unless the brick has an active unlock window;
+ *    - `proposed` / `archived` bricks are not yet / no longer protected => allow;
+ * 4. explicit allow list, then default top-level allow list => allow;
+ * 5. anything else inside the repo (e.g. `.dsh-brick/**`, root-level scratch files) => allow,
+ *    because the guard's remit is Brick sources only.
+ */
+export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
+  const rootDir = resolve(input.rootDir);
+  const now = input.now ?? new Date();
+  const canonical = canonicalizePath(rootDir, input.path);
+  const rootReal = canonicalizePath(rootDir, '.').real;
+  const relRepo = toPosix(relative(rootReal, canonical.real));
+  const relativePath = relRepo.startsWith('..') ? '' : relRepo;
+
+  const base = {
+    canonicalPath: canonical.real,
+    repoPath: relativePath,
+    relativePath,
+    unlockedUntil: null,
+    brickStatus: null,
+  } as const;
+
+  // (1) Containment — lexical or real.
+  const lexicalRel = relative(resolve(rootDir), canonical.absolute);
+  const lexicallyOutside = lexicalRel.startsWith('..') || isAbsolute(lexicalRel);
+  if (lexicallyOutside || !isWithin(rootReal, canonical.real)) {
+    const message = lexicallyOutside
+      ? `Refused: "${input.path}" resolves outside the brick master repo (${rootDir}).`
+      : `Refused: "${input.path}" escapes the brick master repo through a symlink (real path ${canonical.real}).`;
+    return { ...base, allowed: false, reason: 'outside-root', brickId: null, parentBrickIds: [], message, guidance: null };
+  }
+
+  // (2) Global kill switch (user-only gate; the caller is responsible for authorizing it).
+  if (input.policy?.enabled === false) {
+    return {
+      ...base,
+      allowed: true,
+      reason: 'guard-disabled',
+      brickId: null,
+      parentBrickIds: [],
+      message: 'Write guard disabled by project config.',
+      guidance: null,
+    };
+  }
+
+  const blueprint = input.blueprint;
+  const brickById = new Map<string, { status: BrickStatus }>();
+  if (blueprint) {
+    for (const b of blueprint.bricks) brickById.set(b.id, { status: b.status });
+  }
+
+  const segments = relativePath.split('/').filter((s) => s.length > 0);
+  const parentBrickIds: string[] = [];
+
+  // (3) bricks/<id>/** protection.
+  if (segments[0] === BRICKS_PATHS.bricks) {
+    const brickId = segments.length >= 2 ? segments[1]! : null;
+    if (brickId !== null) {
+      parentBrickIds.push(brickId);
+      const known = brickById.get(brickId);
+      const status = known ? known.status : null;
+      const binding = input.bindings?.bricks[brickId];
+      const unlockedUntil = normalizeUnlockUntil(binding?.write_guard_unlocked_until, now);
+
+      // Unknown brick (not in blueprint) => conservative: treat as guarded, since it is
+      // exactly the "scaffolded or later" shape and we cannot prove otherwise.
+      const guarded = known === undefined || isGuardedStatus(status);
+
+      if (guarded) {
+        if (unlockedUntil !== null) {
+          return {
+            ...base,
+            unlockedUntil,
+            brickStatus: status,
+            allowed: true,
+            reason: 'allowed-brick-unlocked',
+            brickId,
+            parentBrickIds,
+            message: `Brick "${brickId}" is temporarily unlocked until ${unlockedUntil}.`,
+            guidance: null,
+          };
+        }
+        const message =
+          status === null
+            ? `Refused: "bricks/${brickId}/**" belongs to an undeclared brick and is treated as guarded.`
+            : `Refused: brick "${brickId}" is "${status}"; the Master must not write its source tree ("bricks/${brickId}/**").`;
+        return {
+          ...base,
+          brickStatus: status,
+          allowed: false,
+          reason: 'guarded-brick-path',
+          brickId,
+          parentBrickIds,
+          message,
+          guidance: GUIDANCE,
+        };
+      }
+
+      return {
+        ...base,
+        brickStatus: status,
+        allowed: true,
+        reason: 'not-guarded',
+        brickId,
+        parentBrickIds,
+        message: `Brick "${brickId}" is "${status ?? 'unknown'}" and not yet protected by the write guard.`,
+        guidance: null,
+      };
+    }
+    // `bricks/` itself (e.g. creating the parent dir) is allowed.
+    return {
+      ...base,
+      allowed: true,
+      reason: 'not-guarded',
+      brickId: null,
+      parentBrickIds,
+      message: 'Creating the bricks/ container directory is allowed.',
+      guidance: null,
+    };
+  }
+
+  // (4) Explicit allows (config.write_guard.allow_paths) then the default top-level list.
+  const allowPaths = input.policy?.allowPaths ?? [];
+  const explicit = allowPaths.some((g) => globToRegExp(g).test(relativePath));
+  if (explicit) {
+    return {
+      ...base,
+      allowed: true,
+      reason: 'allowed-explicit',
+      brickId: null,
+      parentBrickIds,
+      message: `"${relativePath}" is explicitly allowed by write_guard.allow_paths.`,
+      guidance: null,
+    };
+  }
+
+  const exact = input.policy?.allowedExact ?? DEFAULT_ALLOWED_EXACT;
+  const globs = input.policy?.allowedGlobs ?? DEFAULT_ALLOWED_GLOBS;
+  if (exact.includes(relativePath) || globs.some((g) => globToRegExp(g).test(relativePath))) {
+    return {
+      ...base,
+      allowed: true,
+      reason: 'allowed-top-level',
+      brickId: null,
+      parentBrickIds,
+      message: `"${relativePath}" is a top-level master-repo deliverable.`,
+      guidance: null,
+    };
+  }
+
+  return {
+    ...base,
+    allowed: true,
+    reason: 'not-guarded',
+    brickId: null,
+    parentBrickIds,
+    message: `"${relativePath}" is inside the master repo and outside brick source trees.`,
+    guidance: null,
+  };
+}
+
+export interface GuardConfigAccess {
+  readonly rootDir: string;
+  readonly blueprint?: Blueprint | undefined;
+  readonly now?: Date | undefined;
+}
+
+/** Convenience wrapper that loads policy + bindings from disk and evaluates. */
+export function guardWrite(access: GuardConfigAccess, path: string, tool?: string): WriteGuardDecision {
+  const decision = evaluateWriteGuard({
+    rootDir: access.rootDir,
+    path,
+    ...(tool !== undefined ? { tool } : {}),
+    policy: readWriteGuardPolicy(access.rootDir),
+    bindings: readBindings(access.rootDir),
+    ...(access.blueprint !== undefined ? { blueprint: access.blueprint } : {}),
+    ...(access.now !== undefined ? { now: access.now } : {}),
+  });
+  if (!decision.allowed) recordGuardDenial(access.rootDir, { path, tool: tool ?? 'write', decision, actor: { kind: 'master' } });
+  return decision;
+}
+
+// ---------------------------------------------------------------------------
+// Event recording + unlock toggle
+// ---------------------------------------------------------------------------
+
+export interface RecordGuardDenialOptions {
+  readonly actor?: Actor | undefined;
+  readonly now?: Date | undefined;
+}
+
+export function recordGuardDenial(
+  rootDir: string,
+  input: { readonly path: string; readonly tool: string; readonly decision: WriteGuardDecision; readonly actor?: Actor; readonly now?: Date },
+): number {
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
+  appendEvent({
+    file: eventsFile,
+    event: createEvent({
+      seq,
+      actor: input.actor ?? { kind: 'master' },
+      type: 'guard.write_denied',
+      payload: {
+        path: input.decision.repoPath || input.decision.canonicalPath,
+        tool: input.tool,
+        reason: input.decision.reason,
+        brick_id: input.decision.brickId,
+        brick_status: input.decision.brickStatus,
+      },
+      ...(input.now !== undefined ? { now: input.now } : {}),
+    }),
+  });
+  return seq;
+}
+
+export interface OverrideToggleInput {
+  readonly rootDir: string;
+  readonly brickId: string;
+  /** `true` => unlock; `false` => restore the lock. */
+  readonly enabled: boolean;
+  readonly actor: Actor;
+  /** Unlock window length in seconds (only when `enabled`). */
+  readonly ttlSeconds?: number | undefined;
+  readonly now?: Date | undefined;
+}
+
+export interface OverrideToggleResult {
+  readonly bindings: BindingsFile;
+  readonly unlockedUntil: string | null;
+  readonly seq: number;
+}
+
+/**
+ * Toggle a single brick's temporary write-guard unlock (user-only, DESIGN.md §4.1 gate #6).
+ * Writes the binding first, then appends `guard.override_toggled`.
+ */
+export function toggleBrickWriteGuard(input: OverrideToggleInput): OverrideToggleResult {
+  assertUserActor(input.actor, 'toggleBrickWriteGuard');
+  const rootDir = resolve(input.rootDir);
+  const bindings = readBindings(rootDir);
+  const existing = bindings.bricks[input.brickId];
+  const now = input.now ?? new Date();
+  const ttl = input.ttlSeconds ?? 900;
+  if (input.enabled && (!Number.isFinite(ttl) || ttl <= 0)) {
+    throw new BricksError('INVALID_INPUT', 'ttlSeconds must be a positive number.', { ttlSeconds: ttl });
+  }
+  const unlockedUntil = input.enabled ? new Date(now.getTime() + ttl * 1000).toISOString() : null;
+
+  const updated: BindingsFile = {
+    ...bindings,
+    bricks: {
+      ...bindings.bricks,
+      [input.brickId]: {
+        workspace_id: existing?.workspace_id ?? null,
+        supervisor_session_id: existing?.supervisor_session_id ?? null,
+        write_guard_unlocked_until: unlockedUntil,
+        write_guard_unlocked_by: input.enabled ? input.actor.kind : null,
+      },
+    },
+  };
+  writeBindings(rootDir, updated);
+
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  const seq = lastEventSeq(readEvents({ file: eventsFile })) + 1;
+  appendEvent({
+    file: eventsFile,
+    event: createEvent({
+      seq,
+      actor: input.actor,
+      type: 'guard.override_toggled',
+      payload: {
+        brick_id: input.brickId,
+        enabled: input.enabled,
+        unlocked_until: unlockedUntil,
+      },
+      ...(input.now !== undefined ? { now: input.now } : {}),
+    }),
+  });
+
+  return { bindings: updated, unlockedUntil, seq };
+}
+
+// ---------------------------------------------------------------------------
+// bash static target detection (best effort)
+// ---------------------------------------------------------------------------
+
+export const BASH_WRITE_COMMANDS: ReadonlySet<string> = new Set([
+  'cp', 'mv', 'rm', 'rmdir', 'touch', 'mkdir', 'truncate', 'ln', 'install', 'installer',
+  'rsync', 'unlink', 'shred', 'tee', 'dd', 'patch', 'sed', 'perl', 'python', 'python3',
+  'chmod', 'chown', 'cat',
+]);
+
+export interface BashTarget {
+  readonly command: string;
+  readonly path: string;
+  readonly kind: 'redirect' | 'copy-dest' | 'move-dest' | 'remove' | 'create' | 'inplace-edit' | 'tee';
+}
+
+/** Crude but strict shell tokenizer: honours single/double quotes and backslash escapes. */
+function tokenizeShell(segment: string): { tokens: string[]; redirects: { path: string; kind: '>' | '>>' }[] } {
+  const tokens: string[] = [];
+  const redirects: { path: string; kind: '>' | '>>' }[] = [];
+  let current = '';
+  let i = 0;
+  let hasToken = false;
+  const push = () => {
+    if (hasToken) tokens.push(current);
+    current = '';
+    hasToken = false;
+  };
+
+  while (i < segment.length) {
+    const ch = segment.charAt(i);
+    if (ch === "'") {
+      hasToken = true;
+      i++;
+      while (i < segment.length && segment.charAt(i) !== "'") {
+        current += segment.charAt(i);
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      hasToken = true;
+      i++;
+      while (i < segment.length && segment.charAt(i) !== '"') {
+        if (segment.charAt(i) === '\\' && i + 1 < segment.length) {
+          current += segment.charAt(i + 1);
+          i += 2;
+          continue;
+        }
+        current += segment.charAt(i);
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      hasToken = true;
+      current += segment.charAt(i + 1);
+      i += 2;
+      continue;
+    }
+    if (ch === '>' || ch === '<') {
+      const kind = ch === '>' && segment.charAt(i + 1) === '>' ? '>>' : ch === '>' ? '>' : '<';
+      i += kind === '>>' ? 2 : 1;
+      let target = '';
+      let targetHas = false;
+      while (i < segment.length && /\s/.test(segment.charAt(i))) i++;
+      if (segment.charAt(i) === '&') {
+        // `2>&1`, `>&2`: descriptor duplication, not a file target.
+        i++;
+        while (i < segment.length && !/[\s;&|]/.test(segment.charAt(i))) i++;
+        continue;
+      }
+      while (i < segment.length && !/[\s;&|]/.test(segment.charAt(i))) {
+        const c = segment.charAt(i);
+        if (c === '"' || c === "'") {
+          const quote = c;
+          i++;
+          while (i < segment.length && segment.charAt(i) !== quote) {
+            target += segment.charAt(i);
+            i++;
+          }
+          i++;
+          targetHas = true;
+          continue;
+        }
+        target += c;
+        targetHas = true;
+        i++;
+      }
+      if (kind !== '<' && targetHas) redirects.push({ path: target, kind: kind === '>>' ? '>>' : '>' });
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || /\s/.test(ch)) {
+      push();
+      i++;
+      continue;
+    }
+    hasToken = true;
+    current += ch;
+    i++;
+  }
+  push();
+  return { tokens, redirects };
+}
+
+function isFlag(token: string): boolean {
+  return token.startsWith('-') && token.length > 1;
+}
+
+/** Flags whose *next* token is their value (so it must not be mistaken for a path operand). */
+const FLAGS_WITH_VALUE: ReadonlySet<string> = new Set([
+  '-e', '-f', '-d', '-i', '--expression', '-m', '-M', '-l', '-w',
+]);
+
+/** Strip flag clusters and their values to leave genuine path operands. */
+function pathOperands(rawArgs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (isFlag(arg)) {
+      const takesValue =
+        FLAGS_WITH_VALUE.has(arg) || /^-[a-zA-Z]*[ei]$/.test(arg) && !arg.includes('=');
+      if (takesValue && i + 1 < rawArgs.length) i++;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+export interface BashGuardFinding {
+  readonly path: string;
+  readonly decision: WriteGuardDecision;
+  readonly command: string;
+  readonly kind: BashTarget['kind'];
+}
+
+export interface BashGuardReport {
+  readonly allowed: boolean;
+  readonly targets: readonly BashTarget[];
+  readonly violations: readonly BashGuardFinding[];
+  readonly message: string;
+}
+
+export interface BashGuardOptions {
+  readonly rootDir: string;
+  readonly command: string;
+  readonly policy?: WriteGuardPolicy | undefined;
+  readonly bindings?: GuardBindings | undefined;
+  readonly blueprint?: Blueprint | undefined;
+  readonly cwd?: string | undefined;
+  readonly now?: Date | undefined;
+}
+
+/** Extract probable write targets from a shell command (best effort; never executes it). */
+export function extractBashWriteTargets(command: string, cwd = '.'): BashTarget[] {
+  const targets: BashTarget[] = [];
+  // Split on command separators only. A pipeline (`a | b`) is split into stages so each
+  // stage is parsed with its own argv (that is how `... | tee file` is detected).
+  for (const statement of command.split(/(?:&&|\|\||;|\n)/)) {
+    for (const stage of statement.split('|')) {
+      const segment = stage.trim();
+      if (segment.length > 0) collectStageTargets(segment, targets);
+    }
+  }
+  return targets.map((t) => (cwd === '.' ? t : { ...t, path: resolve(cwd, t.path) }));
+}
+
+function collectStageTargets(segment: string, targets: BashTarget[]): void {
+  const { tokens, redirects } = tokenizeShell(segment);
+  for (const r of redirects) {
+    targets.push({ command: tokens[0] ?? '?', path: r.path, kind: 'redirect' });
+  }
+
+  // Strip leading env assignments (`FOO=bar cmd`) and privilege/time wrappers.
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? '')) idx++;
+  while (idx < tokens.length && ['sudo', 'env', 'command', 'nohup', 'time'].includes(tokens[idx]!)) idx++;
+  if (idx >= tokens.length) return;
+
+  const cmd = tokens[idx]!;
+  const rawArgs = tokens.slice(idx + 1);
+  const args = pathOperands(rawArgs);
+
+  switch (cmd) {
+    case 'cd':
+    case 'pushd':
+      // A cd target is itself a directory write candidate (creating/entering brick dirs).
+      if (args.length > 0) targets.push({ command: cmd, path: args[0]!, kind: 'create' });
+      return;
+    case 'git':
+      for (let i = 0; i < rawArgs.length - 1; i++) {
+        if (rawArgs[i] === '-C' || rawArgs[i] === '--git-dir' || rawArgs[i] === '--work-tree') {
+          targets.push({ command: 'git', path: rawArgs[i + 1]!, kind: 'create' });
+        }
+      }
+      return;
+    case 'tee':
+      for (const a of args) if (a !== '/dev/null') targets.push({ command: cmd, path: a, kind: 'tee' });
+      return;
+    case 'cp':
+    case 'rsync':
+    case 'install':
+      if (args.length >= 2) targets.push({ command: cmd, path: args[args.length - 1]!, kind: 'copy-dest' });
+      return;
+    case 'mv':
+    case 'ln':
+      if (args.length >= 2) targets.push({ command: cmd, path: args[args.length - 1]!, kind: 'move-dest' });
+      return;
+    case 'rm':
+    case 'rmdir':
+    case 'unlink':
+    case 'shred':
+      for (const a of args) targets.push({ command: cmd, path: a, kind: 'remove' });
+      return;
+    case 'truncate':
+    case 'touch':
+    case 'mkdir':
+    case 'chmod':
+    case 'chown':
+      for (const a of args) targets.push({ command: cmd, path: a, kind: 'create' });
+      return;
+    case 'dd': {
+      const of = args.find((a) => a.startsWith('of='));
+      if (of) targets.push({ command: cmd, path: of.slice(3), kind: 'create' });
+      return;
+    }
+    case 'sed':
+    case 'perl':
+    case 'python':
+    case 'python3':
+      // In-place editing: `-i`, `-i.bak`, and clusters such as perl's `-pi` / `-pie`.
+      if (rawArgs.some((a) => /^-[a-zA-Z]*i/.test(a))) {
+        for (const a of args) targets.push({ command: cmd, path: a, kind: 'inplace-edit' });
+      }
+      return;
+    case 'patch':
+      for (const a of args) targets.push({ command: cmd, path: a, kind: 'inplace-edit' });
+      return;
+    default:
+      // Generic fallback: any argument that clearly points into a brick directory.
+      for (const a of rawArgs) {
+        if (isFlag(a)) continue;
+        if (/(^|\/)bricks\//.test(a)) targets.push({ command: cmd, path: a, kind: 'create' });
+      }
+  }
+}
+
+/**
+ * Best-effort static write-guard inspection of a `bash` command line.
+ *
+ * Detects redirects (`>`, `>>`), `tee`, `cp`/`mv`/`rm`/`touch`/`mkdir`/`chmod`, `sed -i`,
+ * `perl -i`, patch, `cd bricks/<id> && ...`, `git -C bricks/<id> ...`, and any token that points
+ * into a brick directory. Reuses the exact {@link evaluateWriteGuard} canonicalization.
+ */
+export function inspectBashCommandForWriteGuard(options: BashGuardOptions): BashGuardReport {
+  const rootDir = resolve(options.rootDir);
+  const targets = extractBashWriteTargets(options.command);
+  const violations: BashGuardFinding[] = [];
+
+  // Also consider explicit `cd` prefixes so relative paths after `cd bricks/x` resolve right.
+  const cdMatches = [...options.command.matchAll(/(?:^|&&|;|\n)\s*cd\s+("([^"]+)"|'([^']+)'|([^\s;&|]+))/g)];
+  const cdPaths = cdMatches
+    .map((m) => m[2] ?? m[3] ?? m[4])
+    .filter((v): v is string => typeof v === 'string' && !v.startsWith('-'))
+    .filter((v) => v !== '~' && !v.startsWith('$'));
+
+  const extraTargets: BashTarget[] = cdPaths.map((p) => ({ command: 'cd', path: p, kind: 'create' }));
+
+  for (const target of [...targets, ...extraTargets]) {
+    const decision = evaluateWriteGuard({
+      rootDir,
+      path: target.path,
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.bindings !== undefined ? { bindings: options.bindings } : {}),
+      ...(options.blueprint !== undefined ? { blueprint: options.blueprint } : {}),
+      operation: 'write',
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+    if (decision.allowed) continue;
+    violations.push({ path: target.path, decision, command: target.command, kind: target.kind });
+  }
+
+  if (violations.length === 0) {
+    return {
+      allowed: true,
+      targets,
+      violations: [],
+      message: 'No guarded write targets detected in the bash command (best-effort static analysis).',
+    };
+  }
+
+  return {
+    allowed: false,
+    targets,
+    violations,
+    message: `Blocked (best-effort bash analysis): ${violations
+      .map((v) => `\`${v.command}\` -> ${v.decision.repoPath || v.path}`)
+      .join(', ')}. ${GUIDANCE}`,
+  };
+}
+
+/** Record a `guard.write_denied` event for a blocked bash command. */
+export function recordBashGuardDenial(rootDir: string, report: BashGuardReport, actor: Actor = { kind: 'master' }): number {
+  const eventsFile = pathIn(rootDir, BRICKS_PATHS.events);
+  let seq = lastEventSeq(readEvents({ file: eventsFile }));
+  for (const v of report.violations) {
+    seq += 1;
+    appendEvent({
+      file: eventsFile,
+      event: createEvent({
+        seq,
+        actor,
+        type: 'guard.write_denied',
+        payload: {
+          path: v.decision.repoPath || v.path,
+          tool: 'bash',
+          command: v.command,
+          reason: v.decision.reason,
+          brick_id: v.decision.brickId,
+          brick_status: v.decision.brickStatus,
+          detection: 'best-effort-static',
+        },
+      }),
+    });
+  }
+  return seq;
+}
+
