@@ -184,6 +184,7 @@ export interface SupervisorContractContext {
   }[];
   readonly consumedContracts: readonly {
     readonly id: string;
+    /** Who provides the consumed contract: an upstream brick id or a Sibling id. */
     readonly from: string;
     readonly versionRange: string;
     readonly specPath: string;
@@ -192,7 +193,7 @@ export interface SupervisorContractContext {
     readonly mockPath: string | null;
     readonly endpointEnv: string | null;
   }[];
-  /** Upstream brick ids this brick consumes contracts from (for "who owns the interface"). */
+  /** Internal upstream brick ids this brick consumes contracts from (for "who owns the interface"). */
   readonly upstreamBrickIds: readonly string[];
 }
 
@@ -939,6 +940,11 @@ export class BricksService {
   /**
    * Build the read-only contract boundary context for a bound supervisor session.
    *
+   * Edge direction follows DESIGN.md §4 (`from` = consumer, `to` = provider), so `consumedContracts`
+   * and `upstreamBrickIds` are derived from this brick's **outgoing** edges, while ownership of a
+   * provided contract comes from `contract.provider` (never from an edge: a brick owns its interface
+   * before anyone wires to it).
+   *
    * Sibling / mock are **optional at every step**: a structure with no siblings yields empty
    * `consumedContracts` mock fields and no reminder instead of an error, and a sibling whose
    * `mock` is unconfigured still contributes its `endpoint_env` wiring.
@@ -977,16 +983,23 @@ export class BricksService {
       }));
 
     // Consumption is edge-based: it exists only where this brick depends on something else.
+    // Edge direction (DESIGN.md §4 "edges"): `from` is the **consumer**, `to` is the **provider**.
+    // What this brick consumes is therefore declared by its *outgoing* edges, and the provider named
+    // by the edge is the other end (`e.to`) — for an internal edge that is an upstream brick, for a
+    // cross-structure edge it is a Sibling. Reading incoming edges instead would leave every brick
+    // with an empty consumer list and report its own consumers as its upstream.
     const consumed = edges
-      .filter((e) => e.to === brickId && contractById.get(e.contract_id)?.provider !== brickId)
+      .filter((e) => e.from === brickId && contractById.get(e.contract_id)?.provider !== brickId)
       .flatMap((e) => {
         const contract = contractById.get(e.contract_id);
         if (contract === undefined) return [];
-        const sibling = siblingById.get(e.from) ?? null;
+        // The provider end of the edge carries the mock / endpoint wiring when it is a Sibling;
+        // for an internal edge the lookup simply misses and the sibling fields stay null.
+        const sibling = siblingById.get(e.to) ?? null;
         return [
           {
             id: contract.id,
-            from: e.from,
+            from: e.to,
             versionRange: e.version_range,
             specPath: contract.spec_path,
             absoluteSpecPath: resolveSpecPath(this.rootDir, contract.spec_path),
@@ -997,13 +1010,14 @@ export class BricksService {
         ];
       });
 
-    // Siblings contribute outward edges (`from: brick`, `to: sibling`), so a sibling this brick
-    // calls into appears in `consumedContracts` via its contract; upstream brick ids are internal.
+    // Upstream bricks are the internal targets of this brick's outgoing edges. A cross-structure
+    // edge (`to: sibling`) contributes to `consumedContracts` above but is not an upstream *brick*,
+    // so it is filtered out here — the two views agree on direction, not on scope.
     const upstreamBrickIds = [
       ...new Set(
         edges
-          .filter((e) => e.to === brickId && blueprint.bricks.some((b) => b.id === e.from))
-          .map((e) => e.from),
+          .filter((e) => e.from === brickId && blueprint.bricks.some((b) => b.id === e.to))
+          .map((e) => e.to),
       ),
     ];
 

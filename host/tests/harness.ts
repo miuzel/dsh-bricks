@@ -11,7 +11,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { Blueprint } from '../../core/model.ts';
+import type { Blueprint, Brick } from '../../core/model.ts';
 import type { AgentLike } from '../types.ts';
 import { apply, type BricksPluginHandle } from '../index.ts';
 import {
@@ -75,6 +75,95 @@ export function blueprintFixture(): Blueprint {
     siblings: [],
     contracts: [],
     edges: [],
+  } as Blueprint;
+}
+
+/**
+ * A three-layer blueprint whose edges are drawn the way DESIGN.md draws them — `from` is the
+ * **consumer**, `to` is the **provider** — so both the multi-hop internal chain and the
+ * cross-structure (Sibling) edge are present in one graph:
+ *
+ * ```text
+ *   app (L2) ──> cpu (L1) ──> board (L0)      internal: consumer -> provider
+ *   app (L2) ──> billing (sibling)            cross-structure: brick -> sibling
+ * ```
+ *
+ * Every hop crosses a layer boundary (`level(from) > level(to)`), which is exactly the invariant
+ * `brick_validate` enforces, so the fixture is a legal blueprint rather than a convenient one.
+ */
+export function layeredBlueprintFixture(): Blueprint {
+  const brick = (id: string, layer: string): Brick => ({
+    id,
+    title: id,
+    layer,
+    kind: 'local',
+    path: `bricks/${id}`,
+    version: '0.1.0',
+    status: 'active',
+  });
+  return {
+    schema_version: 1,
+    revision: 1,
+    structure: { id: 'layered', title: 'Layered', version: '0.1.0' },
+    layers: [
+      { id: 'L0', level: 0, title: 'Hardware' },
+      { id: 'L1', level: 1, title: 'Kernel' },
+      { id: 'L2', level: 2, title: 'App' },
+    ],
+    bricks: [brick('board', 'L0'), brick('cpu', 'L1'), brick('app', 'L2')],
+    siblings: [
+      {
+        id: 'billing',
+        title: 'Billing',
+        kind: 'external-system',
+        protocol: 'http',
+        endpoint_env: 'BILLING_URL',
+        mock: { strategy: 'local-server', path: 'mocks/billing', start_cmd: 'node server.mjs' },
+      },
+    ],
+    contracts: [
+      {
+        id: 'board/bus',
+        provider: 'board',
+        version: '1.0.0',
+        kind: 'ts-api',
+        spec_path: 'contracts/board__bus.md',
+        verify_cmd: 'node -e "process.exit(0)"',
+        status: 'draft',
+      },
+      {
+        id: 'cpu/isa',
+        provider: 'cpu',
+        version: '1.0.0',
+        kind: 'ts-api',
+        spec_path: 'contracts/cpu__isa.md',
+        verify_cmd: 'node -e "process.exit(0)"',
+        status: 'draft',
+      },
+      {
+        id: 'app/cli',
+        provider: 'app',
+        version: '1.0.0',
+        kind: 'cli',
+        spec_path: 'contracts/app__cli.md',
+        verify_cmd: 'node -e "process.exit(0)"',
+        status: 'draft',
+      },
+      {
+        id: 'billing/invoice',
+        provider: 'billing',
+        version: '1.0.0',
+        kind: 'http',
+        spec_path: 'contracts/billing__invoice.md',
+        verify_cmd: 'node -e "process.exit(0)"',
+        status: 'draft',
+      },
+    ],
+    edges: [
+      { id: 'e-cpu-board', from: 'cpu', to: 'board', contract_id: 'board/bus', version_range: '^1.0.0' },
+      { id: 'e-app-cpu', from: 'app', to: 'cpu', contract_id: 'cpu/isa', version_range: '^1.0.0' },
+      { id: 'e-app-billing', from: 'app', to: 'billing', contract_id: 'billing/invoice', version_range: '^1.0.0' },
+    ],
   } as Blueprint;
 }
 

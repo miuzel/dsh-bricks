@@ -72,16 +72,22 @@ lock in `writeBlueprint`). Removing only one layer still refuses the write, whic
 defense-in-depth working as intended, not a test gap — the mutation only becomes observable when
 both layers go.
 
-## Reported gaps (found here, deliberately **not** patched)
+## Reported gaps
 
-Per the attempt's scope, defects in `core/` / `host/` are reported rather than fixed in this attempt.
+This suite reports defects it cannot fix within its own scope; they are fixed in follow-up goals.
 
 1. **Supervisor contract context omits the consumer side** (`host/service.ts`, `getSupervisorContext`).
-   `consumedContracts` and `upstreamBrickIds` are derived from **inbound** edges (`e.to === brickId`),
-   but the blueprint draws internal edges consumer→provider. Observed: `consumes: []` for *every*
-   brick, and `upstreamBrickIds` inverted (`money-core` is told its consumer is its upstream).
-   Pinned as current behaviour by
-   `loop6-supervisor-sse.test.ts › pins the supervisor contract context`.
+   **Fixed in g-009.** `consumedContracts` and `upstreamBrickIds` were derived from **inbound** edges
+   (`e.to === brickId`) although the blueprint draws edges consumer (`from`) → provider (`to`), so
+   `consumes` was `[]` for *every* brick and `upstreamBrickIds` was inverted (`money-core` was told
+   its consumer was its upstream). The derivation now follows the real edge direction; the
+   regression guard is
+   `loop6-supervisor-sse.test.ts › derives the supervisor contract context from outgoing edges`,
+   and the consumer half is asserted end-to-end in the dispatched directive by
+   `loop4-contracts-drift.test.ts › freezes contracts from the spec file on disk …`.
+   Negative control (g-009): reverting `getSupervisorContext` to inbound-edge derivation turns both
+   of those assertions, plus `host/tests/orchestrator.test.ts › derives consumedContracts/… across
+   layers`, red (1 each); restoring it returns the suite to green.
 2. **`brick_integrate` never starts the Sibling Mock around `integration.verify_cmd`**
    (`core/integrate.ts`). `sibling_mode: 'mock'` is accepted, recorded in the lock and reported, but
    `startSiblingMock` is only called by `verifyContracts`, so the integration test receives no
