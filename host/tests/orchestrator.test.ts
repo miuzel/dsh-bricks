@@ -204,7 +204,7 @@ describe('nested workspaces and supervisor orchestration', () => {
       // L2: consumes the L1 contract AND the Sibling contract, with the Sibling wiring attached.
       const app = h.handle.service.getSupervisorContext('app');
       assert.deepEqual(app.consumedContracts.map((c) => c.id), ['cpu/isa', 'billing/invoice']);
-      assert.deepEqual(app.consumedContracts.map((c) => c.from), ['cpu', 'billing']);
+      assert.deepEqual(app.consumedContracts.map((c) => c.provider), ['cpu', 'billing']);
       assert.deepEqual(app.upstreamBrickIds, ['cpu'], 'a Sibling is a consumer target, not an upstream brick');
       assert.deepEqual(app.providedContracts.map((c) => c.id), ['app/cli']);
       const invoice = app.consumedContracts.find((c) => c.id === 'billing/invoice')!;
@@ -226,6 +226,47 @@ describe('nested workspaces and supervisor orchestration', () => {
       // Multi-hop does not flatten: L2 must not be told it consumes L0's contract.
       assert.equal(app.consumedContracts.some((c) => c.id === 'board/bus'), false);
       assert.equal(app.upstreamBrickIds.includes('board'), false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  /**
+   * g-009: the `providedContracts` derivation used to carry a second, "compensating" edge loop.
+   *
+   * It iterated outgoing edges (`edge.from === brickId`) and re-added the contract when
+   * `contract.provider === brickId`. That conjunction is impossible to satisfy usefully *and* is a
+   * subset of the plain contract scan above it, so the loop could never change the result: it was
+   * dead code pretending to handle a case the first loop already covered. It has been removed; this
+   * test pins the behaviour that removal must preserve — ownership comes from `contract.provider`
+   * alone, whether or not any edge exists, and owning a contract is never mistaken for consuming it.
+   */
+  it('derives providedContracts from contract.provider alone (no edge required, none double-counted)', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: layeredBlueprintFixture() });
+      // `app` owns `app/cli` and, in this fixture, no edge points at it from `app` itself.
+      const app = h.handle.service.getSupervisorContext('app');
+      assert.deepEqual(app.providedContracts.map((c) => c.id), ['app/cli']);
+      // A contract the brick provides is not also reported as consumed.
+      assert.equal(app.consumedContracts.some((c) => c.id === 'app/cli'), false);
+      // ...and the provided entry carries the spec + verify wiring the supervisor needs to work.
+      const provided = app.providedContracts[0]!;
+      assert.equal(provided.version, '1.0.0');
+      assert.match(provided.specPath, /app__cli\.md$/);
+      // This fixture defines the contract in memory without a spec file on disk, so the absolute
+      // path is legitimately `null` while the relative `specPath` is always present.
+      assert.equal(provided.absoluteSpecPath, null, 'no spec file on disk -> no absolute path');
+
+      // Every brick that provides a contract sees exactly its own — one entry each, no duplicates
+      // (the removed loop re-`Set.add`ed ids, which could not have created one anyway).
+      for (const [brickId, contractId] of [
+        ['board', 'board/bus'],
+        ['cpu', 'cpu/isa'],
+      ] as const) {
+        const ctx = h.handle.service.getSupervisorContext(brickId);
+        assert.deepEqual(ctx.providedContracts.map((c) => c.id), [contractId]);
+      }
     } finally {
       h.dispose();
     }

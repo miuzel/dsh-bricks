@@ -193,7 +193,10 @@ export interface SiblingLockEntry {
   readonly protocol: string;
   readonly endpoint_env?: string | null;
   readonly mock_strategy?: string | null;
+  /** Present only when the mock was verified in this run; `null` under `sibling_mode: 'live'`. */
   readonly mock_sha256?: string | null;
+  /** `false` when no mock was verified (live mode, `verify:false`, or a failed mock). */
+  readonly mock_verified?: boolean;
   readonly contracts?: Readonly<Record<string, { readonly version: string; readonly spec_hash?: string }>>;
 }
 

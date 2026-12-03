@@ -19,8 +19,9 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
-import { GLOBAL_SCOPE } from '../../host/tests/mock-host.ts';
+import { GLOBAL_SCOPE, emitScopedWaterfall } from '../../host/tests/mock-host.ts';
 import { REPORT_TOOL_NAME } from '../../host/tools.ts';
+import { renderSupervisorContext } from '../../host/orchestrator.ts';
 import {
   asRecord,
   cleanupTempRoots,
@@ -138,7 +139,7 @@ describe('loop 6 — supervisor binding', () => {
       // L1: consumes the L0 contract from the provider named by the edge's `to`.
       const engine = host.handle.service.getSupervisorContext('ledger-engine');
       assert.deepEqual(engine.consumedContracts.map((c) => c.id), ['money-core/money']);
-      assert.deepEqual(engine.consumedContracts.map((c) => c.from), ['money-core']);
+      assert.deepEqual(engine.consumedContracts.map((c) => c.provider), ['money-core']);
       assert.deepEqual(engine.upstreamBrickIds, ['money-core']);
       // An internal upstream names no sibling and carries no mock wiring.
       assert.equal(engine.consumedContracts[0]!.siblingId, null);
@@ -147,7 +148,7 @@ describe('loop 6 — supervisor binding', () => {
       // L2: one internal hop plus the Sibling contract, with the Sibling's mock/env wiring attached.
       const cli = host.handle.service.getSupervisorContext('ledger-cli');
       assert.deepEqual(cli.consumedContracts.map((c) => c.id), ['ledger-engine/posting', 'fx-gateway/quote']);
-      assert.deepEqual(cli.consumedContracts.map((c) => c.from), ['ledger-engine', 'fx-gateway']);
+      assert.deepEqual(cli.consumedContracts.map((c) => c.provider), ['ledger-engine', 'fx-gateway']);
       assert.deepEqual(cli.upstreamBrickIds, ['ledger-engine']);
       const fx = cli.consumedContracts.find((c) => c.id === 'fx-gateway/quote')!;
       assert.equal(fx.siblingId, 'fx-gateway');
@@ -157,6 +158,17 @@ describe('loop 6 — supervisor binding', () => {
       assert.equal(cli.consumedContracts.some((c) => c.id === 'money-core/money'), false);
       // ...and it must not be told it consumes its own provided contract.
       assert.equal(cli.consumedContracts.some((c) => c.id === 'ledger-cli/report'), false);
+
+      // g-009: the entry names its *provider*. The field used to be `from`, which read as the edge's
+      // source — i.e. this brick, the consumer — and was mistaken for the consumer end. The rename
+      // must hold on the wire (no `from` left) and in what the supervisor is told.
+      for (const entry of cli.consumedContracts) {
+        assert.equal(Object.prototype.hasOwnProperty.call(entry, 'from'), false, 'the consumer-side `from` field must be gone');
+      }
+      const renderedConsumed = renderSupervisorContext(cli);
+      assert.match(renderedConsumed, /`ledger-engine\/posting` from `ledger-engine`/);
+      assert.match(renderedConsumed, /`fx-gateway\/quote` from `fx-gateway`/);
+      assert.doesNotMatch(renderedConsumed, /from `ledger-cli`/, 'a brick is never told it provides to itself');
     } finally {
       host.dispose();
     }
@@ -352,16 +364,28 @@ describe('loop 6 — directive dispatch and SSE aggregation', () => {
     }
   });
 
-  it('streams a question raised on the supervisor session and clears it when answered', async () => {
-    const { host } = await boot();
+  it('streams a question raised on the supervisor waterfall and clears it when answered', async () => {
+    const { host, supervisorSession } = await boot();
     try {
-      // Questions arrive through the `user-questions/request` waterfall observer.
-      const service = host.handle.service;
+      // Drive the REAL `user-questions/request` waterfall on the supervisor's own scope, exactly as
+      // the host does — not `service.markPendingQuestion` directly. The old version of this test
+      // called the service and therefore proved nothing about `observeQuestions`: the observer could
+      // have been deleted and the test would still pass.
+      let pendingWhileOpen = 0;
       const frames = await collectSse(host, async () => {
-        service.markPendingQuestion({ id: 'q1', brickId: 'ledger-cli', sessionId: 'sup', prompt: 'which rounding?' });
-        service.clearPendingQuestion('q1');
+        await emitScopedWaterfall(
+          `agent:${supervisorSession}`,
+          'user-questions/request',
+          { question: 'which rounding?' },
+          () => {
+            // This stands in for the answerer: sample the board while the question is still open.
+            pendingWhileOpen = host.handle.service.pendingQuestionList().length;
+            return 'round half up';
+          },
+        );
       });
       const joined = frames.join('');
+      assert.equal(pendingWhileOpen, 1, 'the waterfall observer must record the question while it is open');
       assert.match(joined, /event: question\/asked/);
       assert.match(joined, /event: question\/cleared/);
 

@@ -494,7 +494,7 @@ export function renderDirective(input: {
     ? context.consumedContracts
         .map(
           (c) =>
-            `- \`${c.id}\` from \`${c.from}\` (${c.versionRange}) — spec \`${c.specPath}\`` +
+            `- \`${c.id}\` from \`${c.provider}\` (${c.versionRange}) — spec \`${c.specPath}\`` +
             (c.siblingId !== null ? ` [sibling ${c.siblingId}${c.mockPath !== null ? `, mock ${c.mockPath}` : ''}${c.endpointEnv !== null ? `, env ${c.endpointEnv}` : ''}]` : ''),
         )
         .join('\n')
@@ -537,7 +537,7 @@ export function renderSupervisorContext(context: SupervisorContractContext): str
     : '- (none)';
   const consumed = context.consumedContracts.length
     ? context.consumedContracts
-        .map((c) => `- \`${c.id}\` from \`${c.from}\`: \`${c.absoluteSpecPath ?? c.specPath}\``)
+        .map((c) => `- \`${c.id}\` from \`${c.provider}\`: \`${c.absoluteSpecPath ?? c.specPath}\``)
         .join('\n')
     : '- (none)';
   const lines = [

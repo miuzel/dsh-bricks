@@ -23,7 +23,7 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import {
@@ -45,7 +45,7 @@ import {
 import { readTarGz, encodeTarGz, crc32, normalizeMemberPath } from '../archive.ts';
 import { BricksError } from '../errors.ts';
 import { readEvents } from '../events.ts';
-import { initStructure, parseConfig, readBlueprintYaml } from '../storage.ts';
+import { initStructure, parseConfig, readBlueprintYaml, writeBlueprint } from '../storage.ts';
 import type { Blueprint } from '../model.ts';
 import {
   assertIsolatedRegistry,
@@ -71,6 +71,22 @@ after(() => cleanupTempRoots());
 
 const SKIP_NO_GIT = !gitAvailable();
 const skip = SKIP_NO_GIT ? 'git is not available' : false;
+
+/** Rewrite a brick's `version` in the producer's blueprint (the only hop the release needs). */
+function bumpVersion(producerRoot: string, version: string): void {
+  const current = readBlueprintYaml(producerRoot);
+  writeBlueprint({
+    rootDir: producerRoot,
+    baseRevision: current.revision,
+    next: {
+      ...current,
+      // Only the version moves: the status stays `published` (its legal next hop is `drifted`).
+      bricks: current.bricks.map((b) => (b.id === 'money-core' ? { ...b, version } : b)),
+    },
+    actor: { kind: 'master' },
+    type: 'blueprint.brick_upserted',
+  });
+}
 
 function makeWorkspace(): { project: string; registry: string } {
   const tempRoot = makeTempRoot();
@@ -518,6 +534,46 @@ describe('core/pack: brick_import_brick', { skip }, () => {
     assert.equal(blueprint.revision, consumer.revision + 1);
   });
 
+  /**
+   * g-007: `highestVersion` must order by SemVer, not by a homegrown numeric-segment walk.
+   *
+   * The registry index can legitimately hold `1.0.0-rc.1` next to `1.0.0`. SemVer 2.0.0 §11 says a
+   * release outranks its own prereleases, so "latest" must be `1.0.0`. The old comparator split on
+   * `[.-+]` and compared segment by segment, which ranked `1.0.0-rc.1` (4 segments) *above*
+   * `1.0.0` (3 segments) — an unreleased candidate silently becoming the default import.
+   */
+  it('picks the release over its prerelease when no version is given (SemVer precedence)', () => {
+    const { project, registry } = makeWorkspace();
+    const producer = buildProducer(project, registry);
+
+    // Publish the prerelease first, then the release: index insertion order must not decide it.
+    bumpVersion(producer.root, '1.0.0-rc.1');
+    publishBrick({ rootDir: producer.root, brickId: 'money-core', actor: { kind: 'user' }, localDir: registry });
+    bumpVersion(producer.root, '1.0.0');
+    publishBrick({ rootDir: producer.root, brickId: 'money-core', actor: { kind: 'user' }, localDir: registry });
+
+    const index = readRegistryIndex(registry, 'money-core')!;
+    assert.deepEqual(Object.keys(index.versions).sort(), ['1.0.0', '1.0.0-rc.1']);
+
+    // No `version` -> the release wins.
+    const consumer = buildConsumer(project, registry);
+    const imported = importBrick({ rootDir: consumer.root, brickId: 'money-core', layer: 'foundation', actor: { kind: 'master' }, localDir: registry });
+    assert.equal(imported.version, '1.0.0', 'a release must outrank its own prerelease');
+    assert.equal(imported.ref, 'money-core@1.0.0');
+
+    // ...and an explicit prerelease is still importable by name (nothing was "hidden").
+    const consumer2 = buildConsumer(join(project, 'second'), registry);
+    const prerelease = importBrick({
+      rootDir: consumer2.root,
+      brickId: 'money-core',
+      version: '1.0.0-rc.1',
+      layer: 'foundation',
+      actor: { kind: 'master' },
+      localDir: registry,
+    });
+    assert.equal(prerelease.version, '1.0.0-rc.1');
+  });
+
   it('records a single brick.imported event with the integrity it verified', () => {
     const { registry, consumer } = publishedWorkspace();
     const imported = importBrick({ rootDir: consumer.root, brickId: 'money-core', layer: 'foundation', actor: { kind: 'master' }, localDir: registry });
@@ -525,6 +581,69 @@ describe('core/pack: brick_import_brick', { skip }, () => {
     assert.equal(events.length, 1);
     assert.equal(events[0]!.payload['integrity'], imported.integrity);
     assert.equal(events[0]!.payload['mount_to'], 'integration/vendor/money-core');
+  });
+
+  /**
+   * g-007: the payload used to be materialized with `rmSync(mount)` followed by a stream of
+   * `writeFileSync`, so a crash (or a full disk) between the two left a mount the freshly committed
+   * blueprint already references, and any concurrent reader could see a partial payload. It is now
+   * staged in a sibling temp directory and swapped in by rename.
+   *
+   * The observable guarantees that pins:
+   * - a stale payload file from a *previous* mount is gone (the swap replaced the tree, it did not
+   *   merge into it) — the old code's `rmSync` also did this, so it is a regression guard for the
+   *   rename path;
+   * - no `.import-*` / `.previous-*` staging sibling survives the call (success or failure);
+   * - the parent directory has nothing but the mount itself in it.
+   */
+  it('replaces the payload tree atomically and leaves no staging residue', () => {
+    const { registry, consumer } = publishedWorkspace();
+    const mountParent = join(consumer.root, 'integration/vendor');
+    const mount = join(mountParent, 'money-core');
+    // A stale file an earlier mount could have left behind: the swap must not preserve it.
+    writeTree(consumer.root, { 'integration/vendor/money-core/stale-from-an-older-import.txt': 'old\n' });
+    assert.ok(existsSync(join(mount, 'stale-from-an-older-import.txt')));
+
+    importBrick({ rootDir: consumer.root, brickId: 'money-core', layer: 'foundation', actor: { kind: 'master' }, localDir: registry });
+
+    // The new tree is in place...
+    assert.ok(existsSync(join(mount, 'index.mjs')));
+    // ...the stale file is gone (a replacement, not a merge)...
+    assert.equal(existsSync(join(mount, 'stale-from-an-older-import.txt')), false, 'the mount must be replaced wholesale');
+    // ...and `integration/vendor` holds the mount and nothing else (no temp/previous siblings).
+    assert.deepEqual(readdirSync(mountParent).sort(), ['money-core'], 'no staging directory may survive the swap');
+  });
+
+  /**
+   * The *point* of staging-then-rename: a failure while materializing must not destroy the mount
+   * that is already there. The old `rmSync(mount)` + `writeFileSync` loop deleted the previous tree
+   * before writing a byte, so any failure left the consumer with a blueprint pointing at a mount
+   * that no longer exists (or exists half-populated). Here the parent directory is made read-only,
+   * which makes the swap itself fail — the previous mount must survive intact and the import must
+   * fail loudly rather than silently leaving a broken mount.
+   */
+  it('leaves the previous mount intact when the swap cannot be completed', () => {
+    const { registry, consumer } = publishedWorkspace();
+    const mountParent = join(consumer.root, 'integration/vendor');
+    const mount = join(mountParent, 'money-core');
+    mkdirSync(mount, { recursive: true });
+    writeFileSync(join(mount, 'previous-payload.txt'), 'the consumer is still using this\n');
+
+    chmodSync(mountParent, 0o555); // no creating/renaming inside the parent directory
+    let failure: unknown = null;
+    try {
+      importBrick({ rootDir: consumer.root, brickId: 'money-core', layer: 'foundation', actor: { kind: 'master' }, localDir: registry });
+    } catch (error) {
+      failure = error;
+    } finally {
+      chmodSync(mountParent, 0o755);
+    }
+
+    assert.ok(failure !== null, 'an unwritable parent must make the import fail, not silently half-succeed');
+    // The old payload is still there, byte-identical: nothing was deleted before the swap.
+    assert.equal(readFileSync(join(mount, 'previous-payload.txt'), 'utf8'), 'the consumer is still using this\n');
+    // And no staging litter was left behind.
+    assert.deepEqual(readdirSync(mountParent).sort(), ['money-core'], 'a failed swap must clean up its staging directory');
   });
 
   it('refuses a tarball whose bytes were tampered with after packaging (CONTRACT_HASH_MISMATCH)', () => {

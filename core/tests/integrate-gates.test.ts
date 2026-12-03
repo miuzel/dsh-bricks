@@ -1,6 +1,6 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { evaluateIntegrationGates, integrate } from '../integrate.ts';
@@ -54,6 +54,21 @@ function assertNoSideEffects(root: string, label: string, lockBefore?: string): 
     existsSync(join(root, '.dsh-brick/runtime/integration-staging')),
     false,
     `${label}: staging dir must be cleaned up`,
+  );
+  // N1: the contract/mock gate runs *before* anything is mounted, so a refused integration must
+  // not leave a diagnostics report behind either. `verifyContracts({writeReport:'on-success'})` is
+  // what enforces this; before the fix the gate wrote `verify-contracts-*.json` on every refusal.
+  const reportsDir = join(root, '.dsh-brick/reports');
+  const reports = existsSync(reportsDir) ? readdirSync(reportsDir) : [];
+  assert.deepEqual(
+    reports.filter((name) => name.startsWith('verify-contracts-')),
+    [],
+    `${label}: a refused integration must not write a verification report (${reports.join(', ')})`,
+  );
+  assert.equal(
+    reports.filter((name) => name.startsWith('integration-')).length,
+    0,
+    `${label}: a refused integration must not write an integration report (${reports.join(', ')})`,
   );
 }
 

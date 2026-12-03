@@ -51,7 +51,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { BricksError } from './errors.ts';
 import type { Actor } from './events.ts';
@@ -67,6 +67,7 @@ import {
 } from './storage.ts';
 import { computeSpecHash, normalizeHash, resolveSpecPath } from './sync.ts';
 import { matchExtractGlob } from './integrate.ts';
+import { compareSemver, parseSemver } from './semver.ts';
 import type { Blueprint, Brick, BrickSourceRegistry, Contract, DeliveryMode } from './model.ts';
 import { BRICK_SOURCE_REGISTRIES, DELIVERY_MODES } from './model.ts';
 import { encodeTarGz, normalizeMemberPath, readTarGz, type ArchiveMember } from './archive.ts';
@@ -902,7 +903,6 @@ function toPosix(path: string): string {
   return path.split(sep).join('/');
 }
 
-/** Spec paths an `external-published` brick brought in with it (recorded in its `source` delta). */
 // ---------------------------------------------------------------------------
 // Registry read side
 // ---------------------------------------------------------------------------
@@ -1388,8 +1388,9 @@ export interface ImportResult {
 /**
  * Resolve `<brick-id>@<version>` from the registry and verify it end to end.
  *
- * When `version` is omitted the index's highest SemVer is chosen (prerelease-free ordering is not
- * needed here: `compareSemver` from `core/semver.ts` is reused so "latest" means what SemVer says).
+ * When `version` is omitted the index's highest SemVer is chosen by `compareSemver` from
+ * `core/semver.ts`, so "latest" means exactly what SemVer 2.0.0 §11 says — including that a release
+ * (`1.0.0`) outranks its own prereleases (`1.0.0-rc.1`). See {@link highestVersion}.
  */
 function resolveRegistryPackage(
   registryRoot: string,
@@ -1484,30 +1485,31 @@ function resolveRegistryPackage(
   return { pkg, version: chosen, entry };
 }
 
+/**
+ * Highest version among a registry index's keys, by SemVer 2.0.0 §11 precedence.
+ *
+ * `compareSemver` (not a homegrown numeric-segment walk) is the authority: it is the one comparison
+ * the rest of the engine uses, and it is what makes `1.0.0` outrank `1.0.0-rc.1` and
+ * `1.0.0-rc.2` outrank `1.0.0-rc.10`-style numeric prerelease identifiers correctly. A legacy
+ * index may still hold keys that are not valid SemVer; those sort **below** every valid version and
+ * among themselves by plain string order, so the choice stays total and deterministic instead of
+ * throwing on data the engine cannot re-derive.
+ */
 function highestVersion(versions: readonly string[]): string {
   let best = versions[0]!;
   for (const candidate of versions.slice(1)) {
-    if (compareVersionsBestEffort(candidate, best) > 0) best = candidate;
+    if (compareRegistryVersions(candidate, best) > 0) best = candidate;
   }
   return best;
 }
 
-/** Numeric-segment comparison; good enough for SemVer triples, and total for anything else. */
-function compareVersionsBestEffort(a: string, b: string): number {
-  const parse = (value: string): (string | number)[] =>
-    value.split(/[.\-+]/).map((part) => (/^\d+$/.test(part) ? Number(part) : part));
-  const left = parse(a);
-  const right = parse(b);
-  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-    const l = left[i];
-    const r = right[i];
-    if (l === undefined) return -1;
-    if (r === undefined) return 1;
-    if (l === r) continue;
-    if (typeof l === 'number' && typeof r === 'number') return l < r ? -1 : 1;
-    return String(l) < String(r) ? -1 : 1;
-  }
-  return 0;
+function compareRegistryVersions(a: string, b: string): number {
+  const left = parseSemver(a);
+  const right = parseSemver(b);
+  if (left !== null && right !== null) return compareSemver(left, right);
+  if (left !== null) return 1; // a real version always beats a legacy key
+  if (right !== null) return -1;
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
@@ -1664,11 +1666,7 @@ export function importBrick(options: ImportOptions): ImportResult {
     mkdirSync(dirname(write.abs), { recursive: true });
     atomicWriteBinarySync(write.abs, write.data);
   }
-  rmSync(mountAbs, { recursive: true, force: true });
-  for (const write of payloadWrites) {
-    mkdirSync(dirname(write.abs), { recursive: true });
-    writeFileSync(write.abs, write.data, { mode: write.executable ? 0o755 : 0o644 });
-  }
+  materializePayloadTree(mountAbs, payloadWrites);
 
   // The blueprint swap and its `brick.imported` event are **one** commit (extraEvents ride inside
   // `writeBlueprint`), so a reader can never see the node without the event that explains it.
@@ -1738,6 +1736,65 @@ function toDeliveryMode(mode: string): DeliveryMode {
 // ---------------------------------------------------------------------------
 // Read-only protection for `external-published` nodes
 // ---------------------------------------------------------------------------
+
+/**
+ * Replace the payload tree at `mountAbs` with exactly `writes`, without ever exposing a half-written
+ * mount.
+ *
+ * The previous shape — `rmSync(mountAbs)` followed by a stream of `writeFileSync` — was **not**
+ * atomic: a crash (or a full disk) between the two left the consumer with a mount that the freshly
+ * committed blueprint already references, and a concurrent reader could observe a partially
+ * materialized payload. It is now materialized into a sibling temp directory and swapped in by
+ * rename:
+ *
+ * 1. stage every file under `<parent>/.<mount>.import-<pid>-<rand>/` (same filesystem as the mount,
+ *    so `rename` is atomic and never crosses a device);
+ * 2. if the mount does not exist yet — the normal first-import case — `rename(tmp, mountAbs)` puts
+ *    it in place in one step;
+ * 3. if a mount already exists (re-import after a manual cleanup, which the blueprint does not
+ *    forbid), move the old one aside, move the new one in, then delete the old one. The window is
+ *    two renames rather than a full delete-then-rewrite, and a failure moves the old tree back.
+ *
+ * **Known limit**: a nested `mount_to` (one brick's mount inside another's) would be carried along
+ * when its parent is moved aside. `mount_to` validation forbids absolute paths and `..` but does not
+ * forbid nesting, so this is not an invariant the code may rely on. The risk is bounded — an
+ * `external-published` mount is a read-only payload copy, `brick_integrate` re-materializes every
+ * `delivery` brick anyway, and nesting such mounts is not a supported layout — and it is strictly
+ * narrower than the previous unconditional `rmSync`, which destroyed nested content outright.
+ */
+function materializePayloadTree(
+  mountAbs: string,
+  writes: readonly { readonly abs: string; readonly data: Buffer; readonly executable: boolean }[],
+): void {
+  const parent = dirname(mountAbs);
+  mkdirSync(parent, { recursive: true });
+  const tmp = join(parent, `.${basename(mountAbs)}.import-${process.pid}-${randomBytes(6).toString('hex')}`);
+  try {
+    for (const write of writes) {
+      // `write.abs` was built with `join(mountAbs, rel)`; rebasing keeps the same relative layout.
+      const rel = relative(mountAbs, write.abs);
+      const staged = join(tmp, rel);
+      mkdirSync(dirname(staged), { recursive: true });
+      writeFileSync(staged, write.data, { mode: write.executable ? 0o755 : 0o644 });
+    }
+    if (!existsSync(mountAbs)) {
+      renameSync(tmp, mountAbs);
+      return;
+    }
+    const previous = join(parent, `.${basename(mountAbs)}.previous-${process.pid}-${randomBytes(6).toString('hex')}`);
+    renameSync(mountAbs, previous);
+    try {
+      renameSync(tmp, mountAbs);
+    } catch (error) {
+      renameSync(previous, mountAbs); // put the old mount back: the blueprint still points at it
+      throw error;
+    }
+    rmSync(previous, { recursive: true, force: true });
+  } catch (error) {
+    rmSync(tmp, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 /**
  * Which fields of an imported node are frozen.
