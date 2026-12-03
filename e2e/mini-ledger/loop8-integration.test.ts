@@ -6,7 +6,9 @@
  *   dirty tree / drifted negative control (refused, nothing written)
  *   → clean commits → gates pass
  *   → extraction (git-archive + dist-extract) → staging → swap into `integration/`
- *   → `integration.verify_cmd` against the **mounted** artifacts
+ *   → Sibling mock started around `integration.verify_cmd`, its address injected as
+ *     `endpoint_env` → real multi-currency consolidation runs against the **mounted** artifacts
+ *   → the mock is reaped (asserted against the OS, not against the report)
  *   → `bricks.lock.json` (commits, artifact hashes, contract hashes, mock hash)
  *   → production-artifact zero-Mock-leak audit
  *   → the generated top-level `scripts/` run with plain Node.js, no plugin at all.
@@ -65,9 +67,27 @@ interface IntegrateResult {
   lock: LockJson | null;
   lockPath: string | null;
   mockLeakFindings: unknown[];
+  integrationMocks: {
+    siblingId: string;
+    strategy: string;
+    endpointUrl: string | null;
+    endpointEnv: string | null;
+    pid: number | null;
+    alive: boolean;
+  }[];
   integrationVerifyExitCode: number | null;
   summary: string;
   reportPath: string | null;
+}
+
+/** `kill(pid, 0)`: does the OS still know this process? (EPERM means "alive, not ours"). */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 interface Booted {
@@ -183,6 +203,34 @@ describe('loop 8 — deterministic integration', () => {
       assert.equal(first.integrationVerifyExitCode, 0, 'integration.verify_cmd must pass against the mounted tree');
       assert.deepEqual(first.mockLeakFindings, []);
 
+      // ---- the Sibling mock really ran AROUND integration.verify_cmd -----------------------
+      // This is the regression pin for the "mock mode never starts the mock" defect: before the
+      // fix this array was empty and the verify command saw no FX_GATEWAY_URL at all.
+      assert.equal(first.integrationMocks.length, 1);
+      const fxMock = first.integrationMocks[0]!;
+      assert.equal(fxMock.siblingId, 'fx-gateway');
+      assert.equal(fxMock.strategy, 'local-server');
+      assert.equal(fxMock.endpointEnv, 'FX_GATEWAY_URL');
+      // The address is the declared healthcheck on a concrete ephemeral port, not a placeholder.
+      assert.match(String(fxMock.endpointUrl), /^http:\/\/127\.0\.0\.1:\d+\/health$/);
+      assert.ok(fxMock.pid !== null, 'the integration mock reported no pid, so reaping cannot be verified');
+      // Reaped: asserted against the OS, not against the engine's own bookkeeping.
+      assert.equal(pidAlive(fxMock.pid!), false, `integration mock pid ${fxMock.pid} outlived the integration`);
+      await assert.rejects(fetch(fxMock.endpointUrl!), 'the integration mock endpoint must not answer after the run');
+
+      // And the FX maths really ran: the verify command leaves a beacon describing the rates it
+      // received over HTTP and the consolidation it computed from them. An exit code alone would
+      // not distinguish "converted currencies" from "took the single-currency fast path".
+      const beacon = readJson<{ fxUrl: string; rates: Record<string, number>; minor: number; major: number }>(
+        host.root,
+        'fx-beacon.json',
+      );
+      assert.deepEqual(beacon.rates, { 'EUR->USD': 1.09, 'GBP->USD': 1.27 });
+      assert.equal(beacon.minor, 17990);
+      assert.equal(beacon.major, 179.9);
+      // The beacon records the RAW injected value, so this proves the injection end to end.
+      assert.equal(beacon.fxUrl, fxMock.endpointUrl);
+
       // Both extraction modes really ran.
       const modes = Object.fromEntries(first.bricks.map((b) => [b.brickId, b.mode]));
       assert.deepEqual(modes, {
@@ -296,6 +344,33 @@ describe('loop 8 — deterministic integration', () => {
       const lock = readJson<LockJson>(host.root, 'bricks.lock.json');
       assert.deepEqual(lock.siblings, {});
       assert.equal(lock.integration_verify.exit_code, 0);
+      // No Sibling ⇒ no mock is started around the verify command either (the feature is opt-in
+      // per Sibling; a Structure with none must not acquire an unrelated process spawn).
+      assert.deepEqual(result.integrationMocks, []);
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('reaps the integration mock even when integration.verify_cmd fails', async () => {
+    const { host } = await boot();
+    try {
+      // Break a mounted artifact so the verify command exits non-zero: the mock it was talking to
+      // must still be reaped. This is the "no leaked process on the exception path" guarantee.
+      writeTree(host.root, { 'bricks/ledger-engine/src/index.mjs': 'export const post = () => ({ balanced: false });\n' });
+      commitAll(join(host.root, 'bricks/ledger-engine'), 'break the engine');
+
+      const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.failures.some((f) => f.code === 'INTEGRATION_VERIFY_FAILED'),
+        JSON.stringify(result.failures),
+      );
+      // It really did start the mock before failing, otherwise this test would pass vacuously.
+      assert.equal(result.integrationMocks.length, 1);
+      const pid = result.integrationMocks[0]!.pid;
+      assert.ok(pid !== null);
+      assert.equal(pidAlive(pid!), false, `integration mock pid ${pid} outlived a failed integration`);
     } finally {
       host.dispose();
     }
