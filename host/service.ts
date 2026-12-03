@@ -336,6 +336,14 @@ export class BricksService {
     readonly pendingApprovals: readonly PendingApproval[];
     readonly pendingQuestions: readonly PendingQuestion[];
     readonly activity: readonly SupervisorActivity[];
+    /**
+     * Contract id → has its on-disk spec drifted from the frozen hash? Read-only (`specDrifted`).
+     *
+     * Additive, never null: the blueprint view needs this to colour a contract light and to tell the
+     * user *which* consumers a re-freeze would actually move. It is a pure function of files already on
+     * disk, so exposing it here changes no write behaviour and bumps no revision.
+     */
+    readonly contractDrift: Readonly<Record<string, boolean>>;
   } {
     if (!this.initialized) {
       return {
@@ -348,18 +356,23 @@ export class BricksService {
         pendingApprovals: [],
         pendingQuestions: [],
         activity: [],
+        contractDrift: {},
       };
     }
+    const blueprint = this.readBlueprint();
     return {
       initialized: true,
       rootDir: this.rootDir,
-      blueprint: this.readBlueprint(),
+      blueprint,
       config: this.readConfig(),
       bindings: this.readBindings(),
       proposals: listProposals(this.rootDir),
       pendingApprovals: [...this.pendingApprovals.values()],
       pendingQuestions: [...this.pendingQuestions.values()],
       activity: [...this.activity.values()],
+      contractDrift: Object.fromEntries(
+        blueprint.contracts.map((contract) => [contract.id, specDrifted(this.rootDir, contract)]),
+      ),
     };
   }
 
@@ -1164,4 +1177,3 @@ function specDrifted(rootDir: string, contract: Contract): boolean {
     return true;
   }
 }
-

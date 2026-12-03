@@ -58,6 +58,29 @@ npm run typecheck
 npm test
 ```
 
+## 客户端半边（蓝图视图）构建与测试
+
+`client/` 是 DSH Web UI 插件（Phase 3）：原生 React、全部样式走 `--dsw-alias-*` 主题 token、无 iframe。
+它由 `scripts/build-client.sh` 打包为 `dist/client.js`（`window.__ModuleLoader__.load({ id: "dsh-bricks", factory })`，
+与宿主 client 模块表契约一致；React 保持 external，由宿主提供，产物内**不含**第二份 React）。
+
+```bash
+npm run build:client     # 打包 + 红线自检（无 iframe / 无宿主私有包 / node --check）→ dist/client.js
+npm run build:client:check        # 只校验 dist/client.js 是否与源码一致（陈旧即判红）
+npm run typecheck        # 根 tsconfig（core/host）+ tsconfig.client.json（client 源码）各查一遍
+npm run test:client      # 组件/交互测试（.tsx 需经 esbuild 加载钩子）
+```
+
+客户端测试以 `react-dom/server` 渲染**真实组件**，并用 `client/tests/harness.ts` 的 Mock Host
+（内存版 REST + SSE，与 `host/http.ts` 同契约）驱动交互：层级带顺序、Siblings Wing 可选性、
+单向内部边/虚线跨建筑边、非法连线拦截、Proposal 批准/驳回、CAS 冲突提示、zh/en 切换、
+后台审批角标的 SSE 实时出现/清除、`uiWorkspace` 缺失时的优雅降级，以及打包红线。
+
+> **React 类型与运行时的来源**：`react`/`react-dom` 只是 `devDependencies`，浏览器端由宿主模块表提供。
+> `tsc -p tsconfig.client.json` 需要 `node_modules/@types/react` 与 `node_modules/@types/react-dom`；
+> 若隔离工作树里没有 `npm install` 过，请先在该树执行 `npm install`，否则 client 类型检查会因为找不到
+> React 声明而整片报错（这不是源码问题）。
+
 ## CLI 离线示例运行
 
 示例入口为 `examples/run-validate.ts`，仅读取指定 JSON 文件并调用 `validateBlueprint`，不会启动服务或执行蓝图中的任何命令。

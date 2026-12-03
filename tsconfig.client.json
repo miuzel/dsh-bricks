@@ -1,0 +1,31 @@
+{
+  "//": "Client-half typecheck. Deliberately separate from the root tsconfig (which is Node-only and includes only core/host/examples): the browser half needs JSX and a DOM lib, and must NOT pull node globals into the bundle's type surface.",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    // React's typings are installed out-of-tree (they are a *type-only* need: the runtime resolves
+    // `react`/`react-dom` from DSH's own client module table at load time, which is why the bundle
+    // keeps them external). Point `typeRoots` at that install and at the repo's own devDependencies.
+    "typeRoots": ["./node_modules/@types"],
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "//include": "Shippable client source only. The test suite needs @types/react-dom and Node-only harness code; typechecking it under the same strict config would either pull the whole DOM app into a test-only shape or force looser flags. Tests are executed by `node --test` instead.",
+  "include": ["client/**/*.ts", "client/**/*.tsx", "core/model.ts"],
+  "exclude": ["client/tests/**"]
+}

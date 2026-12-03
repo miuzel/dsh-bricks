@@ -2,39 +2,56 @@
   "name": "dsh-bricks",
   "version": "0.1.0",
   "private": true,
-  "description": "Layered architecture blueprint engine and DSH host plugin for dsh-bricks (Phase 1 core + Phase 2 host)",
+  "description": "Layered architecture blueprint engine and DSH host plugin for dsh-bricks (Phase 1 core + Phase 2 host + Phase 3 blueprint view)",
   "type": "module",
   "main": "./dist/host.js",
   "exports": {
     ".": "./dist/host.js",
     "./host.js": "./dist/host.js",
+    "./client": "./dist/client.js",
     "./core": "./core/index.ts",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "dist/host.js",
+    "dist/client.js",
     "dist/prompts",
     "dist/cordis.patch.yml"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
     }
   },
   "scripts": {
-    "build": "bash scripts/build-host.sh",
-    "build:check": "bash scripts/build-host.sh --check",
-    "typecheck": "tsc --noEmit",
+    "build": "bash scripts/build-host.sh && bash scripts/build-client.sh",
+    "build:host": "bash scripts/build-host.sh",
+    "build:client": "bash scripts/build-client.sh",
+    "build:client:check": "bash scripts/build-client.sh --check",
+    "build:check": "bash scripts/build-host.sh --check && bash scripts/build-client.sh --check",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "node --test core/tests/*.test.ts",
     "test:host": "node --test host/tests/*.test.ts",
+    "test:client": "node --import ./client/tests/tsx-loader.mjs --test client/tests/*.test.ts",
     "test:all": "node --test core/tests/*.test.ts host/tests/*.test.ts",
+    "test:everything": "node --test core/tests/*.test.ts host/tests/*.test.ts && node --import ./client/tests/tsx-loader.mjs --test client/tests/*.test.ts",
     "example": "node examples/run-validate.ts",
     "example:invalid": "node examples/run-validate.ts examples/invalid-blueprint.json"
   },
   "devDependencies": {
     "@types/node": "^22.19.19",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.2.0",
     "esbuild": "^0.25.9",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.9.3"
   }
 }
