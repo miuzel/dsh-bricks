@@ -1,0 +1,16 @@
+# dsh-bricks bundle 层：以裸包名插入 profile 树（`dsh plugin add dsh-bricks` 时自动激活）。
+#
+# Phase 2 只交付 **host 半边**：brick_* 工具 + Master 越界写守卫 + systemPrompt 态势注入
+# + dsh-bricks-master Skill + 嵌套子工作区编排 + 单一前缀 /api/dsh-bricks REST/SSE。
+# client 半边（蓝图视图）属 Phase 3，尚未交付，故此处**不**声明 dsh.client。
+#
+# - `name` 用 npm 包名 `dsh-bricks`（裸包名 → 由 profile 按 <name>/package.json 解析主入口）。
+# - `id` 保留内部插件名 `dsh-bricks-host`，用户层 patch 可按 id 覆盖 config。
+# - `config.root` 相对**操作所属 workspace**（会话 cwd / 请求 workspace）解析，其次回退到
+#   部署级 sandboxPolicy.workspaceRoot；绝不回退到宿主进程 cwd（见 host/index.ts 的 resolveRoot）。
+#   默认 `.dsh-brick-project` 是显式子目录，避免在任意项目里直接散落 blueprint.yaml。
+- insert:
+    - id: dsh-bricks-host
+      name: dsh-bricks
+      config:
+        root: .dsh-brick-project

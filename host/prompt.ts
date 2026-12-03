@@ -1,0 +1,261 @@
+/**
+ * `host/prompt.ts` — the *guidance* layer (DESIGN.md §4.2): what the model is told, and when.
+ *
+ * The guard (hard constraint #1) and the gate (hard constraint #3) are enforcement; this module is
+ * the other half — making the correct behaviour the *obvious* one, so the model rarely needs
+ * correcting. Three contributions, all optional-service tolerant:
+ *
+ * 1. **Master situational injection** (`ctx.systemPrompt.context`): a compact, per-step summary of
+ *    revision / edit_mode / brick statuses / siblings+mock state / pending proposals / bound
+ *    supervisors and their pending approvals. Without it the Master must re-read files constantly
+ *    and still guesses wrong; with it, one screen of text answers "what is the state right now".
+ *    It is a *context* (operational, refreshed each assembly) rather than a *section* precisely
+ *    because it must change between steps.
+ * 2. **`dsh-bricks-master` Skill** (`ctx.skills.register`): the standard work loop and the four
+ *    Human Gates, loaded on demand — a long guide that must not sit in every request.
+ * 3. **Prompt assets** from `prompts/`: the text lives in markdown so it is editable without
+ *    touching code, and a missing asset degrades to a built-in fallback rather than crashing a turn.
+ *
+ * Sub-supervisor contract context is injected separately on the agent-scoped context by
+ * `host/orchestrator.ts` (it must be scope-exclusive, not global).
+ *
+ * @module host/prompt
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Context, PromptContext, SkillRegistration, SystemPromptService } from './types.ts';
+import type { BricksService } from './service.ts';
+
+/** Fallback body used when `prompts/master-skill.md` cannot be read. */
+const FALLBACK_MASTER_SKILL = `# dsh-bricks Master guide
+
+Work loop: layers -> contracts (frozen) -> provision workspaces -> bind supervisors -> dispatch by layer
+-> verify against mocks -> integrate. Freeze a contract before dispatching the brick that touches it.
+Report contract doubts through brick_report_brick, never by editing a brick's source or interface.`;
+
+/** Fallback guide hint injected when the asset is missing. */
+const FALLBACK_GUIDE_HINT = `dsh-bricks: this repo is a brick master repo. Use the brick_* tools to read and change
+blueprint.yaml, and brick_dispatch_directive (never direct edits) to change a brick's source.`;
+
+/** Section name of the always-on hint; exported so tests can assert it is literal-safe. */
+export const GUIDE_HINT_SECTION = 'dsh-bricks-guide-hint';
+export const SITUATION_CONTEXT = 'dsh-bricks-situation';
+export const MASTER_SKILL_NAME = 'dsh-bricks-master';
+
+export interface PromptAssets {
+  readonly masterSkill: string;
+  readonly supervisorContext: string;
+  readonly guideHint: string;
+}
+
+/**
+ * Resolve the `prompts/` directory next to the running module.
+ *
+ * Tries, in order: `$DSH_BRICKS_PROMPT_DIR` (explicit override, used by tests and packaging),
+ * `<module dir>/../prompts` (source layout), `<module dir>/prompts` (published dist layout).
+ * Returns `null` when none exists — callers fall back to embedded text.
+ */
+export function resolvePromptDir(moduleUrl: string = import.meta.url): string | null {
+  const override = process.env['DSH_BRICKS_PROMPT_DIR'];
+  if (typeof override === 'string' && override.length > 0) {
+    const candidate = resolve(override);
+    return existsSync(candidate) ? candidate : null;
+  }
+  const here = dirname(fileURLToPath(moduleUrl));
+  for (const candidate of [join(here, '..', 'prompts'), join(here, 'prompts')]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function readAsset(dir: string | null, name: string, fallback: string): string {
+  if (dir === null) return fallback;
+  const file = join(dir, name);
+  if (!existsSync(file)) return fallback;
+  try {
+    const text = readFileSync(file, 'utf8').trim();
+    return text.length > 0 ? text : fallback;
+  } catch {
+    // A permissions/IO problem must not break a model step; the fallback is still correct advice.
+    return fallback;
+  }
+}
+
+export function loadPromptAssets(moduleUrl?: string): PromptAssets {
+  const dir = resolvePromptDir(moduleUrl);
+  return {
+    masterSkill: readAsset(dir, 'master-skill.md', FALLBACK_MASTER_SKILL),
+    supervisorContext: readAsset(dir, 'supervisor-context.md', ''),
+    guideHint: readAsset(dir, 'guide-hint.md', FALLBACK_GUIDE_HINT),
+  };
+}
+
+/**
+ * Render the Master's situational block.
+ *
+ * Deliberately terse and stable-ordered: this text is rebuilt on every assembly, so it must be
+ * cheap to produce and diff-free when nothing changed (identical output means the prompt cache
+ * still hits). It never throws — a repo mid-initialization renders "not initialized" instead of
+ * failing the turn.
+ */
+export function renderSituation(service: BricksService): string {
+  let situation;
+  try {
+    situation = service.getSituation();
+  } catch (error) {
+    return `## dsh-bricks state\n\nunavailable: ${error instanceof Error ? error.message : String(error)}\n`;
+  }
+
+  if (!situation.initialized) {
+    return [
+      '## dsh-bricks state',
+      '',
+      'No blueprint.yaml yet — call `brick_init` to create the structure, then `brick_set_layers` and `brick_upsert_brick` to build it.',
+      '',
+    ].join('\n');
+  }
+
+  const lines: string[] = [
+    '## dsh-bricks state',
+    '',
+    `structure: \`${situation.structureId ?? '?'}\` · revision ${situation.revision} · edit_mode \`${situation.editMode}\` · write_guard ${situation.writeGuardEnabled ? 'on' : 'off'}`,
+    '',
+    '### Bricks (bottom-up)',
+    '',
+  ];
+
+  const layers = [...situation.layers].sort((a, b) => a.level - b.level);
+  for (const layer of layers) {
+    const bricks = situation.bricks.filter((b) => b.layer === layer.id);
+    if (bricks.length === 0) continue;
+    lines.push(`- **${layer.id}** (level ${layer.level})`);
+    for (const brick of bricks) {
+      const tags: string[] = [];
+      if (brick.status === 'drifted') tags.push('**drifted**');
+      if (brick.status === 'blocked') tags.push('**blocked**');
+      if (brick.supervisorSessionId === null) tags.push('no supervisor');
+      else tags.push(brick.activity === 'working' ? 'supervisor working' : 'supervisor idle');
+      lines.push(`  - \`${brick.id}\` — ${brick.title} [${brick.status}]${tags.length > 0 ? ` (${tags.join(', ')})` : ''}`);
+    }
+  }
+  if (situation.bricks.length === 0) lines.push('- (no bricks yet)');
+
+  lines.push('', '### Siblings', '');
+  if (situation.siblings.length === 0) lines.push('- (none — this structure has no neighbouring buildings)');
+  for (const sibling of situation.siblings) {
+    lines.push(`- \`${sibling.id}\` — ${sibling.title}${sibling.mock !== null ? ` (mock: \`${sibling.mock}\`)` : ' (no mock configured)'}`);
+  }
+
+  const drifted = situation.contracts.filter((c) => c.drift || c.status !== 'frozen');
+  lines.push('', '### Contracts', '');
+  if (situation.contracts.length === 0) lines.push('- (none)');
+  for (const contract of situation.contracts) {
+    const flag = contract.drift ? ' **spec drifted**' : contract.status !== 'frozen' ? ' (not frozen — blocks dispatch)' : '';
+    lines.push(`- \`${contract.id}\` [${contract.status}] provider \`${contract.provider}\`${flag}`);
+  }
+  if (drifted.length > 0) {
+    lines.push('', `⚠ ${drifted.length} contract(s) not dispatch-ready; freeze them before dispatching dependent bricks.`);
+  }
+
+  if (situation.pendingProposalIds.length > 0) {
+    lines.push('', '### Pending proposals (user must decide)', '');
+    lines.push(situation.pendingProposalIds.map((id) => `\`${id}\``).join(', '));
+    lines.push('You cannot approve these yourself — they are User-Only routes.');
+  }
+
+  if (situation.pendingApprovals.length > 0) {
+    lines.push('', '### Sub-supervisor approvals waiting for the user', '');
+    for (const approval of situation.pendingApprovals) {
+      lines.push(`- \`${approval.brickId}\` awaits approval${approval.toolName !== null ? ` for \`${approval.toolName}\`` : ''}`);
+    }
+  }
+
+  if (situation.pendingQuestions.length > 0) {
+    lines.push('', '### Sub-supervisor questions waiting for the user', '');
+    for (const question of situation.pendingQuestions) {
+      lines.push(`- \`${question.brickId}\`: ${question.prompt ?? '(question pending)'}`);
+    }
+  }
+
+  lines.push('');
+  return lines.join('\n');
+}
+
+/** Build the `dsh-bricks-master` skill registration from the markdown asset. */
+export function makeMasterSkill(assets: PromptAssets): SkillRegistration {
+  return {
+    name: MASTER_SKILL_NAME,
+    description:
+      'dsh-bricks Brick Master work guide: bottom-up layering, contract-first dispatch, sub-workspace ' +
+      'provisioning, mock-based verification and the Human Gates.',
+    content: assets.masterSkill,
+    source: 'dsh-bricks-host',
+  };
+}
+
+export interface PromptRegistrationResult {
+  readonly guideHint: boolean;
+  readonly situation: boolean;
+  readonly skill: boolean;
+}
+
+/**
+ * Register every prompt contribution; each is independently optional.
+ *
+ * `interpolate: false` on both the hint and the situation text is not cosmetic: DSH interpolates
+ * `{{name}}` in prompt text by default, so a brick id, spec path or user message containing braces
+ * would either throw `unknown prompt variable` (breaking the turn) or be silently substituted.
+ * Our text is data, never a template.
+ */
+export function registerPrompts(
+  ctx: Context,
+  service: BricksService,
+  assets: PromptAssets,
+  log: (message: string) => void = () => {},
+): PromptRegistrationResult {
+  const result = { guideHint: false, situation: false, skill: false };
+
+  const systemPrompt: SystemPromptService | null =
+    (ctx.systemPrompt as SystemPromptService | undefined) ?? ((ctx.get('systemPrompt') as SystemPromptService | undefined) ?? null);
+  if (systemPrompt && typeof systemPrompt.section === 'function') {
+    try {
+      systemPrompt.section({
+        name: GUIDE_HINT_SECTION,
+        order: 10,
+        interpolate: false,
+        text: assets.guideHint,
+      });
+      result.guideHint = true;
+    } catch (error) {
+      log(`dsh-bricks: guide hint registration failed: ${String(error)}`);
+    }
+  }
+  if (systemPrompt && typeof systemPrompt.context === 'function') {
+    try {
+      const context: PromptContext = {
+        name: SITUATION_CONTEXT,
+        order: 40,
+        interpolate: false,
+        text: () => renderSituation(service),
+      };
+      systemPrompt.context(context);
+      result.situation = true;
+    } catch (error) {
+      log(`dsh-bricks: situation context registration failed: ${String(error)}`);
+    }
+  }
+
+  const skills = (ctx.skills as Context['skills']) ?? ((ctx.get('skills') as Context['skills'] | undefined) ?? null);
+  if (skills && typeof skills.register === 'function') {
+    try {
+      skills.register(makeMasterSkill(assets));
+      result.skill = true;
+    } catch (error) {
+      log(`dsh-bricks: master skill registration failed: ${String(error)}`);
+    }
+  }
+
+  return result;
+}

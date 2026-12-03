@@ -1,0 +1,1167 @@
+/**
+ * `BricksService` — the **only** business orchestration layer of the dsh-bricks host half.
+ *
+ * DESIGN.md §5 calls this the *One Operation, Two Callers* split: every operation is implemented
+ * **once**, here, over the pure `core/` engine; the Agent tool surface (`host/tools.ts`) and the
+ * HTTP surface (`host/http.ts`) are thin adapters that both call the same method. Nothing in this
+ * file knows about cordis, tools, or HTTP — it is testable with plain objects, and the Mock Host
+ * suite exercises both callers against one implementation.
+ *
+ * Responsibilities kept here (and nowhere else), so the two surfaces cannot drift apart:
+ *
+ * 1. **Workspace resolution** — which `brick master repo root` an operation applies to.
+ * 2. **Actor attribution** — agent calls are `master`/`supervisor`, HTTP calls carry the user actor;
+ *    the engine's User-Only gates (`assertUserActor`) then work uniformly for both.
+ * 3. **CAS (hard constraint #4)** — every blueprint write carries `base_revision`; the engine
+ *    rejects with `REVISION_CONFLICT` and this layer never retries silently on the caller's behalf.
+ * 4. **Event broadcast** — after a mutation the service publishes a domain event to subscribers
+ *    (the SSE stream and the prompt layer subscribe); the event log itself stays the engine's.
+ * 5. **Runtime aggregation** — pending approvals/questions observed from session events, live
+ *    supervisor activity, and the pending-proposal list surfaced in the Master's situational prompt.
+ *
+ * Honest boundary: the engine owns *durability and invariants*; this service owns *orchestration
+ * and observation*. It never writes `blueprint.yaml` directly.
+ *
+ * @module host/service
+ */
+
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import type {
+  Blueprint,
+  Brick,
+  Contract,
+  Edge,
+  Layer,
+  Sibling,
+} from '../core/model.ts';
+import type { Actor } from '../core/events.ts';
+import {
+  BRICKS_PATHS,
+  approveProposal,
+  editProposal,
+  getProposal,
+  initStructure,
+  listProposals,
+  pathIn,
+  parseConfig,
+  readBindings,
+  readBlueprintYaml,
+  readConfig,
+  rejectProposal,
+  serializeConfig,
+  submitBlueprintChange,
+  writeBindings,
+  type BindingRecord,
+  type BindingsFile,
+  type BricksConfig,
+  type BlueprintChangeOutcome,
+  type Proposal,
+} from '../core/index.ts';
+import { evaluateContractDispatch, type ContractDispatchReport } from '../core/machine.ts';
+import { diffBlueprints, type BlueprintDiff } from '../core/diff.ts';
+import {
+  assertUserActor,
+  BricksError,
+  appendNextEvent,
+  computeSpecHash,
+  diagnoseBrickRepo,
+  ensureSiblingMockDirs,
+  freezeContract,
+  resolveSpecPath,
+  syncExternalChanges,
+  toggleBrickWriteGuard,
+  verifyContracts,
+  integrate,
+  type ExternalSyncReport,
+  type IntegrateResult,
+  type VerifyMode,
+  type VerifyReport,
+} from '../core/index.ts';
+import { HostError } from './errors.ts';
+
+// ---------------------------------------------------------------------------
+// Public value types
+// ---------------------------------------------------------------------------
+
+/** A live-domain event pushed to SSE subscribers and consumed by the prompt layer. */
+export interface BricksServiceEvent {
+  readonly type:
+    | 'state/changed'
+    | 'blueprint/changed'
+    | 'proposal/changed'
+    | 'acceptance/asked'
+    | 'acceptance/decided'
+    | 'question/asked'
+    | 'question/cleared'
+    | 'supervisor/activity'
+    | 'workspace/provisioned'
+    | 'supervisor/bound'
+    | 'directive/dispatched'
+    | 'report/received';
+  readonly at: string;
+  readonly revision: number;
+  /** Brick scope of the event when it concerns one brick. */
+  readonly brickId: string | null;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export type BricksServiceListener = (event: BricksServiceEvent) => void;
+
+/** A pending approval observed on a bound supervisor session (DESIGN.md §6.4). */
+export interface PendingApproval {
+  readonly id: string;
+  readonly brickId: string;
+  readonly sessionId: string;
+  readonly toolName: string | null;
+  readonly callId: string | null;
+  readonly reason: string | null;
+  readonly askedAt: string;
+}
+
+/** A pending `user-questions/request` observed on a bound supervisor session. */
+export interface PendingQuestion {
+  readonly id: string;
+  readonly brickId: string;
+  readonly sessionId: string;
+  readonly prompt: string | null;
+  readonly askedAt: string;
+}
+
+/** Live activity of a bound supervisor session, derived from durable session events. */
+export interface SupervisorActivity {
+  readonly sessionId: string;
+  readonly brickId: string;
+  readonly state: 'idle' | 'working';
+  readonly lastEventAt: string;
+  readonly lastEventType: string;
+  readonly lastSummary: string | null;
+}
+
+/** Structural snapshot handed to the Master's dynamic situational prompt (DESIGN.md §4.2.1). */
+export interface BlueprintSituation {
+  readonly initialized: boolean;
+  readonly structureId: string | null;
+  readonly revision: number;
+  readonly editMode: string;
+  readonly writeGuardEnabled: boolean;
+  readonly layers: readonly { readonly id: string; readonly level: number; readonly title: string }[];
+  readonly bricks: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly layer: string;
+    readonly status: string;
+    readonly supervisorSessionId: string | null;
+    readonly workspaceId: string | null;
+    readonly activity: SupervisorActivity['state'] | null;
+  }[];
+  readonly siblings: readonly { readonly id: string; readonly title: string; readonly mock: string | null }[];
+  readonly contracts: readonly {
+    readonly id: string;
+    readonly status: string;
+    readonly provider: string;
+    readonly drift: boolean;
+  }[];
+  readonly pendingProposalIds: readonly string[];
+  readonly pendingApprovals: readonly PendingApproval[];
+  readonly pendingQuestions: readonly PendingQuestion[];
+}
+
+/** Contract context injected into a bound supervisor's session (DESIGN.md §4.2.3). */
+export interface SupervisorContractContext {
+  readonly brickId: string;
+  readonly brickTitle: string;
+  readonly structureId: string;
+  readonly layer: string;
+  readonly workspacePath: string;
+  readonly providedContracts: readonly {
+    readonly id: string;
+    readonly version: string;
+    readonly specPath: string;
+    readonly absoluteSpecPath: string | null;
+    readonly verifyCmd: string | null;
+  }[];
+  readonly consumedContracts: readonly {
+    readonly id: string;
+    readonly from: string;
+    readonly versionRange: string;
+    readonly specPath: string;
+    readonly absoluteSpecPath: string | null;
+    readonly siblingId: string | null;
+    readonly mockPath: string | null;
+    readonly endpointEnv: string | null;
+  }[];
+  /** Upstream brick ids this brick consumes contracts from (for "who owns the interface"). */
+  readonly upstreamBrickIds: readonly string[];
+}
+
+/** Options accepted by the orchestrator-facing mutators (never by the raw engine). */
+export interface ChangeOptions {
+  readonly baseRevision: number;
+  readonly actor: Actor;
+  readonly proposalTitle?: string | undefined;
+  readonly proposalNote?: string | undefined;
+  readonly forceProposal?: boolean | undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Actor helpers
+// ---------------------------------------------------------------------------
+
+export const MASTER_ACTOR: Actor = { kind: 'master' };
+export const USER_ACTOR: Actor = { kind: 'user' };
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+/** Construction options; `now` is injectable so tests control timestamps deterministically. */
+export interface BricksServiceOptions {
+  readonly rootDir: string;
+  readonly now?: (() => Date) | undefined;
+}
+
+/**
+ * The orchestration service. One instance per brick master repo root.
+ *
+ * Instances are cheap; they hold **no** durable state (the repo is the state). Only in-memory
+ * observation caches (pending approvals / questions / activity) live here, and they are rebuilt
+ * from the durable event stream when needed — see {@link BricksService.markApprovalAsked}.
+ */
+export class BricksService {
+  readonly rootDir: string;
+  private readonly now: () => Date;
+  private readonly listeners = new Set<BricksServiceListener>();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly pendingQuestions = new Map<string, PendingQuestion>();
+  private readonly activity = new Map<string, SupervisorActivity>();
+
+  constructor(options: BricksServiceOptions) {
+    this.rootDir = options.rootDir;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  // -- lifecycle ------------------------------------------------------------
+
+  /** Whether `blueprint.yaml` exists (the glue between "repo present" and "structure initialized"). */
+  get initialized(): boolean {
+    return existsSync(pathIn(this.rootDir, BRICKS_PATHS.blueprint));
+  }
+
+  /** Fail closed with a precise code instead of a raw ENOENT from a deeper layer. */
+  assertInitialized(): void {
+    if (!this.initialized) {
+      throw new HostError(
+        'NOT_INITIALIZED',
+        `No "${BRICKS_PATHS.blueprint}" under ${this.rootDir}. Run brick_init first.`,
+        { rootDir: this.rootDir },
+      );
+    }
+  }
+
+  // -- broadcast ------------------------------------------------------------
+
+  /** Subscribe to domain events (SSE + prompt layer). Returns an unsubscribe function. */
+  subscribe(listener: BricksServiceListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /**
+   * Publish one domain event to every subscriber.
+   *
+   * A subscriber failure must **never** fail the caller's mutation: the blueprint write already
+   * committed, so rethrowing here would report failure for a durable success. Listener errors are
+   * therefore contained (the SSE stream re-synchronises from `state` on reconnect).
+   */
+  emit(
+    type: BricksServiceEvent['type'],
+    payload: Readonly<Record<string, unknown>> = {},
+    brickId: string | null = null,
+  ): void {
+    const event: BricksServiceEvent = {
+      type,
+      at: this.now().toISOString(),
+      revision: this.safeRevision(),
+      brickId,
+      payload,
+    };
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Contained on purpose; see the method contract above.
+      }
+    }
+  }
+
+  private safeRevision(): number {
+    try {
+      return this.readBlueprint().revision;
+    } catch {
+      return 0;
+    }
+  }
+
+  // -- reads ----------------------------------------------------------------
+
+  readBlueprint(): Blueprint {
+    this.assertInitialized();
+    return readBlueprintYaml(this.rootDir);
+  }
+
+  readConfig(): BricksConfig {
+    return readConfig(this.rootDir);
+  }
+
+  readBindings(): BindingsFile {
+    return readBindings(this.rootDir);
+  }
+
+  readBinding(brickId: string): BindingRecord | null {
+    return this.readBindings().bricks[brickId] ?? null;
+  }
+
+  /** Full `GET /state` projection: everything the UI needs in one round trip. */
+  getState(): {
+    readonly initialized: boolean;
+    readonly rootDir: string;
+    readonly blueprint: Blueprint | null;
+    readonly config: BricksConfig | null;
+    readonly bindings: BindingsFile | null;
+    readonly proposals: readonly Proposal[];
+    readonly pendingApprovals: readonly PendingApproval[];
+    readonly pendingQuestions: readonly PendingQuestion[];
+    readonly activity: readonly SupervisorActivity[];
+  } {
+    if (!this.initialized) {
+      return {
+        initialized: false,
+        rootDir: this.rootDir,
+        blueprint: null,
+        config: null,
+        bindings: null,
+        proposals: [],
+        pendingApprovals: [],
+        pendingQuestions: [],
+        activity: [],
+      };
+    }
+    return {
+      initialized: true,
+      rootDir: this.rootDir,
+      blueprint: this.readBlueprint(),
+      config: this.readConfig(),
+      bindings: this.readBindings(),
+      proposals: listProposals(this.rootDir),
+      pendingApprovals: [...this.pendingApprovals.values()],
+      pendingQuestions: [...this.pendingQuestions.values()],
+      activity: [...this.activity.values()],
+    };
+  }
+
+  /** Compact situational summary for the Master's per-step system-prompt injection. */
+  getSituation(): BlueprintSituation {
+    if (!this.initialized) {
+      return {
+        initialized: false,
+        structureId: null,
+        revision: 0,
+        editMode: 'unknown',
+        writeGuardEnabled: true,
+        layers: [],
+        bricks: [],
+        siblings: [],
+        contracts: [],
+        pendingProposalIds: [],
+        pendingApprovals: [],
+        pendingQuestions: [],
+      };
+    }
+    const blueprint = this.readBlueprint();
+    const config = this.readConfig();
+    const bindings = this.readBindings();
+    const proposals = listProposals(this.rootDir);
+
+    const contracts = blueprint.contracts.map((contract) => ({
+      id: contract.id,
+      status: contract.status,
+      provider: contract.provider,
+      drift: specDrifted(this.rootDir, contract),
+    }));
+
+    return {
+      initialized: true,
+      structureId: blueprint.structure.id,
+      revision: blueprint.revision,
+      editMode: config.edit_mode,
+      writeGuardEnabled: config.write_guard.enabled,
+      layers: blueprint.layers.map((l) => ({ id: l.id, level: l.level, title: l.title })),
+      bricks: blueprint.bricks.map((brick) => ({
+        id: brick.id,
+        title: brick.title,
+        layer: brick.layer,
+        status: brick.status,
+        supervisorSessionId: bindings.bricks[brick.id]?.supervisor_session_id ?? null,
+        workspaceId: bindings.bricks[brick.id]?.workspace_id ?? null,
+        activity: this.activity.get(bindings.bricks[brick.id]?.supervisor_session_id ?? '')?.state ?? null,
+      })),
+      siblings: blueprint.siblings.map((s) => ({ id: s.id, title: s.title, mock: s.mock?.path ?? null })),
+      contracts,
+      pendingProposalIds: proposals.filter((p) => p.status === 'pending').map((p) => p.id),
+      pendingApprovals: [...this.pendingApprovals.values()],
+      pendingQuestions: [...this.pendingQuestions.values()],
+    };
+  }
+
+  // -- initialization -------------------------------------------------------
+
+  /**
+   * `brick_init` (DESIGN.md §5.1): create the two-layer layout plus the standalone scripts.
+   *
+   * `mocks/` is **on demand only** — a zero-sibling structure legitimately has no `mocks/`, so the
+   * default is `ensureMocksDir: false` and the engine creates the directory only when a sibling
+   * actually declares a mock. This is the single place that decision is made for both callers.
+   */
+  init(options: {
+    readonly blueprint: Blueprint;
+    readonly actor: Actor;
+    readonly ensureMocksDir?: boolean | undefined;
+    readonly failIfExists?: boolean | undefined;
+  }): { readonly revision: number; readonly createdFiles: readonly string[]; readonly createdDirs: readonly string[] } {
+    const result = initStructure({
+      rootDir: this.rootDir,
+      blueprint: options.blueprint,
+      actor: options.actor,
+      ensureMocksDir: options.ensureMocksDir === true,
+      failIfExists: options.failIfExists === true,
+    });
+    this.emit('blueprint/changed', { op: 'init', revision: result.revision });
+    return result;
+  }
+
+  // -- CAS-guarded blueprint mutations --------------------------------------
+  //
+  // Every mutator below funnels through `submitBlueprintChange`, which applies `edit_mode`
+  // routing (direct / proposal-on-breaking / proposal-always) *and* the CAS check. The service
+  // deliberately does not re-implement either: a second implementation would be a second truth.
+
+  /**
+   * Apply a candidate blueprint through the edit-mode router (hard constraints #2 + #4).
+   *
+   * @returns either the applied write or the created proposal — callers must surface which.
+   */
+  applyChange(
+    op: string,
+    mutate: (current: Blueprint) => Blueprint,
+    options: ChangeOptions,
+  ): { readonly outcome: BlueprintChangeOutcome; readonly revision: number } {
+    const current = this.readBlueprint();
+    const next = mutate(current);
+    const outcome = submitBlueprintChange({
+      rootDir: this.rootDir,
+      next,
+      baseRevision: options.baseRevision,
+      actor: options.actor,
+      type: eventTypeFor(op),
+      payload: { op },
+      ...(options.proposalTitle !== undefined ? { proposalTitle: options.proposalTitle } : {}),
+      ...(options.proposalNote !== undefined ? { proposalNote: options.proposalNote } : {}),
+      ...(options.forceProposal === true ? { forceProposal: true } : {}),
+    });
+    this.afterChange(op, outcome);
+    return { outcome, revision: this.readBlueprint().revision };
+  }
+
+  private afterChange(op: string, outcome: BlueprintChangeOutcome): void {
+    if (outcome.kind === 'applied') {
+      this.emit('blueprint/changed', { op, revision: outcome.result.revision, applied: true });
+      return;
+    }
+    this.emit(
+      'proposal/changed',
+      { op, proposalId: outcome.proposal.id, status: outcome.proposal.status, destructive: outcome.destructive },
+      null,
+    );
+  }
+
+  setLayers(layers: readonly Layer[], options: ChangeOptions) {
+    return this.applyChange('set_layers', (b) => ({ ...b, layers }), {
+      ...options,
+      proposalTitle: options.proposalTitle ?? `Set layers (${layers.length})`,
+    });
+  }
+
+  upsertBrick(brick: Brick, options: ChangeOptions) {
+    return this.applyChange(
+      'upsert_brick',
+      (b) => ({
+        ...b,
+        bricks: b.bricks.some((x) => x.id === brick.id)
+          ? b.bricks.map((x) => (x.id === brick.id ? brick : x))
+          : [...b.bricks, brick],
+      }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Upsert brick ${brick.id}` },
+    );
+  }
+
+  removeBrick(brickId: string, options: ChangeOptions) {
+    this.assertBrickExists(brickId);
+    return this.applyChange(
+      'remove_brick',
+      (b) => ({
+        ...b,
+        bricks: b.bricks.filter((x) => x.id !== brickId),
+        edges: b.edges.filter((e) => e.from !== brickId && e.to !== brickId),
+      }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Remove brick ${brickId}` },
+    );
+  }
+
+  upsertSibling(sibling: Sibling, options: ChangeOptions) {
+    return this.applyChange(
+      'upsert_sibling',
+      (b) => ({
+        ...b,
+        siblings: b.siblings.some((x) => x.id === sibling.id)
+          ? b.siblings.map((x) => (x.id === sibling.id ? sibling : x))
+          : [...b.siblings, sibling],
+      }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Upsert sibling ${sibling.id}` },
+    );
+  }
+
+  removeSibling(siblingId: string, options: ChangeOptions) {
+    return this.applyChange(
+      'remove_sibling',
+      (b) => ({
+        ...b,
+        siblings: b.siblings.filter((x) => x.id !== siblingId),
+        edges: b.edges.filter((e) => e.to !== siblingId),
+      }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Remove sibling ${siblingId}` },
+    );
+  }
+
+  setEdge(edge: Edge, options: ChangeOptions) {
+    return this.applyChange(
+      'set_edge',
+      (b) => ({
+        ...b,
+        edges: b.edges.some((x) => x.id === edge.id)
+          ? b.edges.map((x) => (x.id === edge.id ? edge : x))
+          : [...b.edges, edge],
+      }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Set edge ${edge.id}` },
+    );
+  }
+
+  removeEdge(edgeId: string, options: ChangeOptions) {
+    return this.applyChange(
+      'remove_edge',
+      (b) => ({ ...b, edges: b.edges.filter((x) => x.id !== edgeId) }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Remove edge ${edgeId}` },
+    );
+  }
+
+  defineContract(contract: Contract, options: ChangeOptions) {
+    return this.applyChange(
+      'define_contract',
+      (b) => ({
+        ...b,
+        contracts: b.contracts.some((x) => x.id === contract.id)
+          ? b.contracts.map((x) => (x.id === contract.id ? contract : x))
+          : [...b.contracts, contract],
+      }),
+      { ...options, proposalTitle: options.proposalTitle ?? `Define contract ${contract.id}` },
+    );
+  }
+
+  /** `brick_propose_changes`: always a proposal, regardless of `edit_mode` (explicit batch review). */
+  proposeChanges(mutate: (current: Blueprint) => Blueprint, options: ChangeOptions) {
+    return this.applyChange('propose_changes', mutate, {
+      ...options,
+      forceProposal: true,
+      proposalTitle: options.proposalTitle ?? 'Batch architecture change',
+    });
+  }
+
+  // -- diff / preview -------------------------------------------------------
+
+  /** Current-vs-candidate diff, used by the UI overlay and by `brick_propose_changes` previews. */
+  previewDiff(mutate: (current: Blueprint) => Blueprint): BlueprintDiff {
+    const current = this.readBlueprint();
+    return diffBlueprints(current, mutate(current));
+  }
+
+  // -- proposals (User-Only at the HTTP boundary) ---------------------------
+
+  listProposals(): readonly Proposal[] {
+    this.assertInitialized();
+    return listProposals(this.rootDir);
+  }
+
+  getProposal(id: string): Proposal {
+    this.assertInitialized();
+    return getProposal(this.rootDir, id);
+  }
+
+  /**
+   * Approve a pending proposal. **User-Only** (hard constraint #6): the HTTP layer supplies a user
+   * actor, and the engine's `assertUserActor` rejects anything else. No agent tool exposes this.
+   */
+  approveProposal(
+    id: string,
+    actor: Actor,
+    options: { readonly note?: string | undefined; readonly baseRevision?: number | undefined } = {},
+  ): { readonly proposal: Proposal; readonly revision: number } {
+    assertUserActor(actor, 'approve_proposal');
+    const result = approveProposal({
+      rootDir: this.rootDir,
+      id,
+      actor,
+      ...(options.note !== undefined ? { note: options.note } : {}),
+      ...(options.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+    });
+    this.emit('proposal/changed', { proposalId: id, status: 'approved' });
+    this.emit('blueprint/changed', { op: 'approve_proposal', proposalId: id });
+    return { proposal: result.proposal, revision: result.revision };
+  }
+
+  /** Reject a pending proposal. **User-Only**; the comment travels back to the Master. */
+  rejectProposal(id: string, actor: Actor, comment?: string): Proposal {
+    assertUserActor(actor, 'reject_proposal');
+    const proposal = rejectProposal({
+      rootDir: this.rootDir,
+      id,
+      actor,
+      ...(comment !== undefined ? { note: comment } : {}),
+    });
+    this.emit('proposal/changed', { proposalId: id, status: 'rejected' });
+    return proposal;
+  }
+
+  /** Save user micro-adjustments on a pending proposal before approving it (canvas edit). */
+  editProposal(id: string, actor: Actor, mutate: (current: Blueprint) => Blueprint): Proposal {
+    assertUserActor(actor, 'edit_proposal');
+    const base = this.readBlueprint();
+    const next = mutate(base);
+    const proposal = editProposal({
+      rootDir: this.rootDir,
+      id,
+      actor,
+      blueprint: next,
+    });
+    this.emit('proposal/changed', { proposalId: id, status: proposal.status, edited: true });
+    return proposal;
+  }
+
+  // -- config (User-Only at the HTTP boundary) ------------------------------
+
+  /** `PUT /config` — User-Only. Writes `.dsh-brick/config.yaml`; never touches the blueprint. */
+  updateConfig(actor: Actor, patch: Partial<BricksConfig>): BricksConfig {
+    assertUserActor(actor, 'update_config');
+    this.assertInitialized();
+    const current = readConfig(this.rootDir);
+    const merged: BricksConfig = {
+      ...current,
+      ...patch,
+      write_guard: { ...current.write_guard, ...(patch.write_guard ?? {}) },
+      supervisor: { ...current.supervisor, ...(patch.supervisor ?? {}) },
+      registry: { ...current.registry, ...(patch.registry ?? {}) },
+    };
+    const file = pathIn(this.rootDir, BRICKS_PATHS.config);
+    // Round-trip through parseConfig so an invalid patch is rejected *before* touching the file.
+    const normalized = parseConfig(serializeConfig(merged), BRICKS_PATHS.config);
+    writeFileSync(file, serializeConfig(normalized), 'utf8');
+    this.emit('state/changed', { op: 'update_config', editMode: normalized.edit_mode });
+    return normalized;
+  }
+
+  /** `POST /bricks/:id/write-guard` — User-Only temporary unlock of one brick's write guard. */
+  setWriteGuardUnlock(brickId: string, actor: Actor, unlocked: boolean, minutes = 30) {
+    assertUserActor(actor, 'toggle_write_guard');
+    this.assertBrickExists(brickId);
+    const result = toggleBrickWriteGuard({
+      rootDir: this.rootDir,
+      brickId,
+      actor,
+      enabled: unlocked,
+      ...(unlocked ? { ttlSeconds: Math.max(1, Math.round(minutes * 60)) } : {}),
+      now: this.now(),
+    });
+    this.emit('state/changed', { op: 'toggle_write_guard', brickId, unlocked });
+    return result;
+  }
+
+  // -- contracts & dispatch gate (hard constraint #3) -----------------------
+
+  /** Is every contract touching `brickId` frozen with an intact spec hash? */
+  evaluateDispatch(brickId: string): ContractDispatchReport {
+    const blueprint = this.readBlueprint();
+    return evaluateContractDispatch(blueprint, brickId, {
+      readSpecHash: (contract) => this.specHashOf(contract),
+    });
+  }
+
+  /**
+   * `brick_freeze_contract`: compute `spec_hash` from the spec file and commit it (CAS-guarded).
+   *
+   * The hash is taken from the **file on disk**, never from caller input: a caller-supplied hash
+   * could freeze a contract against content that does not exist, which would defeat gate #3.
+   */
+  freezeContract(contractId: string, options: ChangeOptions): { readonly revision: number; readonly specHash: string } {
+    const blueprint = this.readBlueprint();
+    const contract = blueprint.contracts.find((c) => c.id === contractId);
+    if (!contract) throw new BricksError('INVALID_INPUT', `Unknown contract "${contractId}".`, { contractId });
+    const result = freezeContract({
+      rootDir: this.rootDir,
+      contractId,
+      baseRevision: options.baseRevision,
+      actor: options.actor,
+      now: this.now(),
+    });
+    this.emit('blueprint/changed', { op: 'freeze_contract', contractId, specHash: result.specHash });
+    return { revision: result.revision, specHash: result.specHash };
+  }
+
+  private specHashOf(contract: Contract): string | null {
+    const absolute = resolveSpecPath(this.rootDir, contract.spec_path);
+    return absolute === null ? null : computeSpecHash(absolute);
+  }
+
+  /**
+   * `brick_inspect_brick`: read-only diagnostic bundle for one brick.
+   *
+   * Composed from the engine's own diagnostics (git status/HEAD, dispatch gate) plus this service's
+   * runtime view, so the agent sees exactly what the gates will see — no second, softer judgement.
+   */
+  inspectBrick(brickId: string): {
+    readonly brick: Brick;
+    readonly binding: BindingRecord | null;
+    readonly git: unknown;
+    readonly dispatchable: boolean;
+    readonly dispatch: ContractDispatchReport;
+    readonly activity: SupervisorActivity | null;
+    readonly directives: readonly string[];
+  } {
+    const blueprint = this.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new BricksError('INVALID_INPUT', `Unknown brick "${brickId}".`, { brickId });
+    const binding = this.readBinding(brickId);
+    let git: unknown = null;
+    try {
+      git = diagnoseBrickRepo(this.rootDir, brick);
+    } catch (error) {
+      git = { error: error instanceof Error ? error.message : String(error) };
+    }
+    const dispatch = this.evaluateDispatch(brickId);
+    const activity =
+      binding?.supervisor_session_id !== null && binding?.supervisor_session_id !== undefined
+        ? this.getActivity(binding.supervisor_session_id)
+        : null;
+    return {
+      brick,
+      binding,
+      git,
+      dispatchable: dispatch.dispatchable,
+      dispatch,
+      activity,
+      directives: this.listDirectivesFor(brickId),
+    };
+  }
+
+  /** Directive ids that mention this brick, newest last (cheap filename scan of the header). */
+  private listDirectivesFor(brickId: string): readonly string[] {
+    const dir = pathIn(this.rootDir, BRICKS_PATHS.directives);
+    if (!existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.md')) continue;
+      const text = readFileSync(join(dir, name), 'utf8');
+      if (text.includes(`\`${brickId}\``)) out.push(`${BRICKS_PATHS.directives}/${name}`);
+    }
+    return out.sort();
+  }
+
+  // -- verification / integration / sync ------------------------------------
+
+  async verify(mode: VerifyMode, contractIds?: readonly string[], writeReport = true): Promise<VerifyReport> {
+    this.assertInitialized();
+    const report = await verifyContracts({
+      rootDir: this.rootDir,
+      actor: { kind: 'master' },
+      mode,
+      writeReport,
+      ...(contractIds !== undefined ? { contractIds } : {}),
+    });
+    this.emit('state/changed', { op: 'verify', ok: report.ok, mode });
+    return report;
+  }
+
+  async integrate(options: {
+    readonly siblingMode?: VerifyMode | undefined;
+    readonly release?: boolean | undefined;
+  }): Promise<IntegrateResult> {
+    this.assertInitialized();
+    const result = await integrate({
+      rootDir: this.rootDir,
+      ...(options.siblingMode !== undefined ? { siblingMode: options.siblingMode } : {}),
+      ...(options.release === true ? { release: true } : {}),
+    });
+    this.emit('state/changed', { op: 'integrate', ok: result.ok });
+    return result;
+  }
+
+  syncExternal(apply: boolean): ExternalSyncReport {
+    this.assertInitialized();
+    const report = syncExternalChanges({ rootDir: this.rootDir, actor: { kind: 'system' }, apply });
+    if (apply && report.externalChangesDetected) {
+      this.emit('blueprint/changed', { op: 'external_sync', driftedBrickIds: report.driftedBrickIds });
+    }
+    return report;
+  }
+
+  /** Create `mocks/<sibling-id>/` for siblings declaring a mock (idempotent, on demand). */
+  ensureMockDirs(): string[] {
+    const created = ensureSiblingMockDirs(this.rootDir, this.readBlueprint());
+    if (created.length > 0) this.emit('state/changed', { op: 'ensure_mock_dirs', created });
+    return created;
+  }
+
+  // -- runtime bindings ----------------------------------------------------
+
+  /** Persist one brick's runtime binding record (workspace / supervisor session / unlock window). */
+  writeBinding(brickId: string, patch: Partial<BindingRecord>): BindingRecord {
+    const current = this.readBindings();
+    const previous = current.bricks[brickId] ?? {
+      workspace_id: null,
+      supervisor_session_id: null,
+      write_guard_unlocked_until: null,
+      write_guard_unlocked_by: null,
+    };
+    const next: BindingRecord = { ...previous, ...patch };
+    writeBindings(this.rootDir, { ...current, bricks: { ...current.bricks, [brickId]: next } });
+    return next;
+  }
+
+  /** Bind (or rebind) the brick master session for this repo. */
+  bindMaster(sessionId: string): BindingsFile {
+    const current = this.readBindings();
+    const next: BindingsFile = { ...current, master_session_id: sessionId };
+    writeBindings(this.rootDir, next);
+    this.emit('state/changed', { op: 'claim_master', sessionId });
+    return next;
+  }
+
+  /** Append one orchestration audit event to `.dsh-brick/events.jsonl` (engine-allocated seq). */
+  appendEvent(
+    type: 'workspace.provisioned' | 'supervisor.bound' | 'directive.dispatched' | 'directive.reported',
+    payload: Readonly<Record<string, unknown>>,
+    actor: Actor,
+  ): void {
+    this.assertInitialized();
+    appendNextEvent({
+      file: pathIn(this.rootDir, BRICKS_PATHS.events),
+      actor,
+      type,
+      // Side events share the log with blueprint revisions but never bump `revision`; the engine
+      // still requires the *current* revision on every event, so it is stamped here once rather
+      // than left for each caller to remember.
+      payload: { revision: this.readBlueprint().revision, ...payload },
+      now: this.now(),
+    });
+  }
+
+  // -- directive artifacts -------------------------------------------------
+
+  /**
+   * Write `.dsh-brick/directives/dir-NNNN.md` and return the repo-relative path.
+   *
+   * The sequence is allocated from the same `next-seq` allocator the engine uses for proposals, so
+   * directive ids never collide with proposal ids even under concurrent dispatches.
+   */
+  writeDirective(markdown: string): { readonly id: string; readonly relativePath: string; readonly absolutePath: string } {
+    this.assertInitialized();
+    const dir = pathIn(this.rootDir, BRICKS_PATHS.directives);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const id = this.allocateDirectiveId();
+    const relativePath = `${BRICKS_PATHS.directives}/${id}.md`;
+    const absolutePath = pathIn(this.rootDir, relativePath);
+    writeFileSync(absolutePath, markdown, 'utf8');
+    return { id, relativePath, absolutePath };
+  }
+
+  private allocateDirectiveId(): string {
+    const counterFile = pathIn(this.rootDir, '.dsh-brick/next-seq.json');
+    let state = { dir: 1, prop: 1, int: 1 };
+    if (existsSync(counterFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(counterFile, 'utf8')) as Partial<typeof state>;
+        state = {
+          dir: typeof parsed.dir === 'number' ? parsed.dir : 1,
+          prop: typeof parsed.prop === 'number' ? parsed.prop : 1,
+          int: typeof parsed.int === 'number' ? parsed.int : 1,
+        };
+      } catch {
+        state = { dir: 1, prop: 1, int: 1 };
+      }
+    }
+    const id = `dir-${String(state.dir).padStart(4, '0')}`;
+    state.dir = state.dir + 1;
+    writeFileSync(counterFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    return id;
+  }
+
+  readDirective(relativePath: string): string | null {
+    const absolute = pathIn(this.rootDir, relativePath);
+    return existsSync(absolute) ? readFileSync(absolute, 'utf8') : null;
+  }
+
+  // -- supervisor contract context -----------------------------------------
+
+  /**
+   * Build the read-only contract boundary context for a bound supervisor session.
+   *
+   * Sibling / mock are **optional at every step**: a structure with no siblings yields empty
+   * `consumedContracts` mock fields and no reminder instead of an error, and a sibling whose
+   * `mock` is unconfigured still contributes its `endpoint_env` wiring.
+   */
+  getSupervisorContext(brickId: string): SupervisorContractContext {
+    const blueprint = this.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new BricksError('INVALID_INPUT', `Unknown brick "${brickId}".`, { brickId });
+    const contractById = new Map(blueprint.contracts.map((c) => [c.id, c] as const));
+    const siblingById = new Map(blueprint.siblings.map((s) => [s.id, s] as const));
+    const edges = blueprint.edges.filter((e) => e.from === brickId || e.to === brickId);
+
+    // Ownership is declared by `contract.provider`, not by an edge: a brick owns the interfaces it
+    // provides even before any consumer wires an edge to them (and often before it is dispatched).
+    // Edge-derived "provider" roles are unioned in to also cover an outgoing edge to a contract that
+    // is provided by this brick. Relying on edges alone would leave a supervisor blind to the very
+    // interface it is responsible for.
+    const providedIds = new Set<string>();
+    for (const contract of blueprint.contracts) {
+      if (contract.provider === brickId) providedIds.add(contract.id);
+    }
+    for (const edge of edges) {
+      if (edge.from !== brickId) continue;
+      const contract = contractById.get(edge.contract_id);
+      if (contract !== undefined && contract.provider === brickId) providedIds.add(contract.id);
+    }
+    const provided = [...providedIds]
+      .map((id) => contractById.get(id))
+      .filter((c): c is Contract => c !== undefined)
+      .map((contract) => ({
+        id: contract.id,
+        version: contract.version,
+        specPath: contract.spec_path,
+        absoluteSpecPath: resolveSpecPath(this.rootDir, contract.spec_path),
+        verifyCmd: contract.verify_cmd ?? null,
+      }));
+
+    // Consumption is edge-based: it exists only where this brick depends on something else.
+    const consumed = edges
+      .filter((e) => e.to === brickId && contractById.get(e.contract_id)?.provider !== brickId)
+      .flatMap((e) => {
+        const contract = contractById.get(e.contract_id);
+        if (contract === undefined) return [];
+        const sibling = siblingById.get(e.from) ?? null;
+        return [
+          {
+            id: contract.id,
+            from: e.from,
+            versionRange: e.version_range,
+            specPath: contract.spec_path,
+            absoluteSpecPath: resolveSpecPath(this.rootDir, contract.spec_path),
+            siblingId: sibling?.id ?? null,
+            mockPath: sibling?.mock?.path ?? null,
+            endpointEnv: sibling?.endpoint_env ?? null,
+          },
+        ];
+      });
+
+    // Siblings contribute outward edges (`from: brick`, `to: sibling`), so a sibling this brick
+    // calls into appears in `consumedContracts` via its contract; upstream brick ids are internal.
+    const upstreamBrickIds = [
+      ...new Set(
+        edges
+          .filter((e) => e.to === brickId && blueprint.bricks.some((b) => b.id === e.from))
+          .map((e) => e.from),
+      ),
+    ];
+
+    return {
+      brickId,
+      brickTitle: brick.title,
+      structureId: blueprint.structure.id,
+      layer: brick.layer,
+      workspacePath: pathIn(this.rootDir, `${BRICKS_PATHS.bricks}/${brick.id}`),
+      providedContracts: provided,
+      consumedContracts: consumed,
+      upstreamBrickIds,
+    };
+  }
+
+  // -- observation caches (DESIGN.md §6.4) ---------------------------------
+
+  /** Record `approval/asked`; broadcasts an `acceptance/asked` event for the SSE badge. */
+  markApprovalAsked(input: {
+    readonly id: string;
+    readonly brickId: string;
+    readonly sessionId: string;
+    readonly toolName?: string | null;
+    readonly callId?: string | null;
+    readonly reason?: string | null;
+  }): PendingApproval {
+    const pending: PendingApproval = {
+      id: input.id,
+      brickId: input.brickId,
+      sessionId: input.sessionId,
+      toolName: input.toolName ?? null,
+      callId: input.callId ?? null,
+      reason: input.reason ?? null,
+      askedAt: this.now().toISOString(),
+    };
+    this.pendingApprovals.set(input.id, pending);
+    this.emit('acceptance/asked', { ...pending }, input.brickId);
+    return pending;
+  }
+
+  /** Record `approval/decided`; broadcasts `acceptance/decided` so the badge clears immediately. */
+  markApprovalDecided(id: string, outcome: string): void {
+    const existing = this.pendingApprovals.get(id);
+    this.pendingApprovals.delete(id);
+    this.emit('acceptance/decided', { id, outcome }, existing?.brickId ?? null);
+  }
+
+  /** Clear every outstanding approval of one session (the `turn/end` zombie-badge sweep). */
+  clearApprovalsForSession(sessionId: string): number {
+    let cleared = 0;
+    for (const [id, pending] of [...this.pendingApprovals]) {
+      if (pending.sessionId !== sessionId) continue;
+      this.pendingApprovals.delete(id);
+      cleared += 1;
+      this.emit('acceptance/decided', { id, outcome: 'turn-ended' }, pending.brickId);
+    }
+    return cleared;
+  }
+
+  markPendingQuestion(input: {
+    readonly id: string;
+    readonly brickId: string;
+    readonly sessionId: string;
+    readonly prompt?: string | null;
+  }): PendingQuestion {
+    const pending: PendingQuestion = {
+      id: input.id,
+      brickId: input.brickId,
+      sessionId: input.sessionId,
+      prompt: input.prompt ?? null,
+      askedAt: this.now().toISOString(),
+    };
+    this.pendingQuestions.set(input.id, pending);
+    this.emit('question/asked', { ...pending }, input.brickId);
+    return pending;
+  }
+
+  clearPendingQuestion(id: string): void {
+    const existing = this.pendingQuestions.get(id);
+    this.pendingQuestions.delete(id);
+    this.emit('question/cleared', { id }, existing?.brickId ?? null);
+  }
+
+  /** Update a bound supervisor's activity from a durable session event (never polls `agent/status`). */
+  recordActivity(input: {
+    readonly sessionId: string;
+    readonly brickId: string;
+    readonly state: SupervisorActivity['state'];
+    readonly eventType: string;
+    readonly summary?: string | null;
+  }): SupervisorActivity {
+    const activity: SupervisorActivity = {
+      sessionId: input.sessionId,
+      brickId: input.brickId,
+      state: input.state,
+      lastEventAt: this.now().toISOString(),
+      lastEventType: input.eventType,
+      lastSummary: input.summary ?? null,
+    };
+    this.activity.set(input.sessionId, activity);
+    this.emit('supervisor/activity', { ...activity }, input.brickId);
+    return activity;
+  }
+
+  getActivity(sessionId: string): SupervisorActivity | null {
+    return this.activity.get(sessionId) ?? null;
+  }
+
+  pendingApprovalList(): readonly PendingApproval[] {
+    return [...this.pendingApprovals.values()];
+  }
+
+  pendingQuestionList(): readonly PendingQuestion[] {
+    return [...this.pendingQuestions.values()];
+  }
+
+  /** Brick id bound to a supervisor session, or null (used to scope passive observers). */
+  brickForSupervisorSession(sessionId: string): string | null {
+    const bindings = this.readBindings();
+    for (const [brickId, record] of Object.entries(bindings.bricks)) {
+      if (record.supervisor_session_id === sessionId) return brickId;
+    }
+    return null;
+  }
+
+  // -- internal helpers ----------------------------------------------------
+
+  private assertBrickExists(brickId: string): void {
+    const blueprint = this.readBlueprint();
+    if (!blueprint.bricks.some((b) => b.id === brickId)) {
+      throw new BricksError('INVALID_INPUT', `Unknown brick "${brickId}".`, { brickId });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Module helpers
+// ---------------------------------------------------------------------------
+
+/** Tool op -> event log type. Keeping the map here avoids a second switch in each surface. */
+function eventTypeFor(op: string): Parameters<typeof submitBlueprintChange>[0]['type'] {
+  switch (op) {
+    case 'set_layers':
+      return 'blueprint.layers_set';
+    case 'upsert_brick':
+      return 'blueprint.brick_upserted';
+    case 'remove_brick':
+      return 'blueprint.brick_removed';
+    case 'upsert_sibling':
+      return 'blueprint.sibling_upserted';
+    case 'remove_sibling':
+      return 'blueprint.sibling_removed';
+    case 'set_edge':
+    case 'remove_edge':
+      return 'blueprint.edge_set';
+    case 'define_contract':
+      return 'contract.defined';
+    default:
+      return 'blueprint.brick_upserted';
+  }
+}
+
+/** Has the on-disk spec drifted from the frozen hash? (Read-only; never mutates.) */
+function specDrifted(rootDir: string, contract: Contract): boolean {
+  if (contract.status !== 'frozen' || contract.spec_hash === undefined) return false;
+  const absolute = resolveSpecPath(rootDir, contract.spec_path);
+  if (absolute === null) return true;
+  try {
+    return computeSpecHash(absolute) !== contract.spec_hash;
+  } catch {
+    return true;
+  }
+}
+
