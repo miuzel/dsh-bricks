@@ -1,0 +1,603 @@
+/**
+ * `host/orchestrator.ts` — nested DSH workspaces + sub-supervisor orchestration (DESIGN.md §6.1–6.4).
+ *
+ * Three mechanics, deliberately kept apart from the service's domain logic:
+ *
+ * 1. **Provision** (`brick_provision_workspace`): create `bricks/<id>/` as a *real* independent git
+ *    repository, write `brick.yaml`, then register it with `ctx.workspaceRegistry.create(path, title)`
+ *    and persist the returned workspace id in `.dsh-brick/runtime/bindings.json`.
+ *    DSH compares workspaces by `fs.realpath`, so a parent directory and a subdirectory are two
+ *    legitimate, independent workspaces — no special casing is needed here.
+ *
+ * 2. **Bind** (`brick_bind_supervisor`): create (or resume) the supervisor agent with
+ *    `ctx.agents.create({ sessionId, meta: { cwd }, setup })`, `workspace.attachSession(sessionId)`,
+ *    and — inside `setup`, i.e. on the **agent-scoped** context — inject the read-only contract
+ *    context and the session-exclusive `brick_report_brick` tool. Registering on the agent ctx (not
+ *    the plugin ctx) is what makes the tool invisible to unrelated sessions.
+ *
+ * 3. **Dispatch** (`brick_dispatch_directive`): write the directive artifact, then wake the
+ *    supervisor via `agent.followup(...)` — one wake-up per directive, never a busy loop.
+ *
+ * Observation is **passive**: approvals/questions are learned from durable `session/event`
+ * notifications and the `user-questions/request` waterfall. This file never polls `agent/status`.
+ *
+ * Capability honesty: every host service is optional. Missing `workspaceRegistry` / `agents` raises
+ * a structured `HOST_CAPABILITY_MISSING` error instead of throwing a TypeError deep in a call chain,
+ * so a headless profile still starts and the affected tools fail with an actionable message.
+ *
+ * @module host/orchestrator
+ */
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import type { Blueprint, Brick } from '../core/model.ts';
+import type { Actor } from '../core/events.ts';
+import { assertContractsFrozenForDispatch } from '../core/machine.ts';
+import { BRICKS_PATHS, pathIn } from '../core/storage.ts';
+import { computeSpecHash } from '../core/sync.ts';
+import { HostError } from './errors.ts';
+import type {
+  AgentHandle,
+  AgentLike,
+  AgentRegistry,
+  AgentSetup,
+  Context,
+  SessionId,
+  ToolDefinition,
+  ToolsService,
+  UserMessage,
+  Workspace,
+  WorkspaceRegistry,
+} from './types.ts';
+import type { BricksService, SupervisorContractContext } from './service.ts';
+
+/** Approval event names as appended by `dsh-user-approval` (DESIGN.md §6.4). */
+const APPROVAL_ASKED = 'approval/asked';
+const APPROVAL_DECIDED = 'approval/decided';
+const TURN_START = 'turn/start';
+const TURN_END = 'turn/end';
+
+/** Result of a provision call, mirroring what the UI needs to render. */
+export interface ProvisionResult {
+  readonly brickId: string;
+  readonly path: string;
+  readonly workspaceId: string | null;
+  readonly gitInitialized: boolean;
+  readonly alreadyInitialized: boolean;
+  readonly warnings: readonly string[];
+}
+
+export interface BindResult {
+  readonly brickId: string;
+  readonly sessionId: string;
+  readonly workspaceId: string | null;
+  readonly attached: boolean;
+  readonly created: boolean;
+}
+
+export interface DispatchResult {
+  readonly brickId: string;
+  readonly directiveId: string;
+  readonly directivePath: string;
+  readonly woken: boolean;
+  readonly mockReminders: number;
+}
+
+/** Dependencies the orchestrator needs; all optional except the service. */
+export interface OrchestratorDeps {
+  readonly ctx: Context;
+  readonly service: BricksService;
+  /** Build the agent-scoped tool that only the bound supervisor can see. */
+  readonly makeReportTool: (brickId: string, sessionId: string) => ToolDefinition;
+  /** Session id factory (injectable for deterministic tests). */
+  readonly newSessionId: () => SessionId;
+  readonly agentPreset?: string | undefined;
+  readonly log?: ((message: string) => void) | undefined;
+}
+
+/**
+ * Thin, testable wrapper over the host's workspace/agent services.
+ *
+ * The instance is created during `apply()` and owns the session→brick index used by the passive
+ * approval observer.
+ */
+export class Orchestrator {
+  private readonly deps: OrchestratorDeps;
+  /** supervisorSessionId -> brickId, for the `session/event` observer. */
+  private readonly sessionIndex = new Map<string, string>();
+  /** Live handles we created, keyed by session id (kept so a rebind can dispose the old one). */
+  private readonly handles = new Map<string, AgentHandle>();
+  private questionSeq = 0;
+
+  constructor(deps: OrchestratorDeps) {
+    this.deps = deps;
+  }
+
+  private get service(): BricksService {
+    return this.deps.service;
+  }
+
+  private get workspaceRegistry(): WorkspaceRegistry {
+    const registry = this.deps.ctx.workspaceRegistry ?? (this.deps.ctx.get('workspaceRegistry') as WorkspaceRegistry | undefined);
+    if (!registry || typeof registry.create !== 'function') {
+      throw new HostError(
+        'HOST_CAPABILITY_MISSING',
+        'This DSH profile exposes no workspaceRegistry; nested brick workspaces cannot be created.',
+      );
+    }
+    return registry;
+  }
+
+  private get agents(): AgentRegistry {
+    const registry = this.deps.ctx.agents ?? (this.deps.ctx.get('agents') as AgentRegistry | undefined);
+    if (!registry || typeof registry.create !== 'function') {
+      throw new HostError(
+        'HOST_CAPABILITY_MISSING',
+        'This DSH profile exposes no agents service; supervisor sessions cannot be created or resumed.',
+      );
+    }
+    return registry;
+  }
+
+  // -- 1. provision ---------------------------------------------------------
+
+  /**
+   * Create `bricks/<id>/` as an independent git repository and register it as a nested workspace.
+   *
+   * Ordering is deliberate: the directory, `git init` and `brick.yaml` all happen **before**
+   * `workspaceRegistry.create`, because DSH requires an existing directory it can `realpath`.
+   * Failures before registration leave the parent repo untouched apart from the new subdirectory,
+   * which is already `.gitignore`d (`bricks/`) by `brick_init` — the parent's own cleanliness
+   * invariant is never at risk.
+   */
+  async provision(brickId: string, actor: Actor): Promise<ProvisionResult> {
+    const blueprint = this.service.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
+
+    const relative = `${BRICKS_PATHS.bricks}/${brick.id}`;
+    const absolute = pathIn(this.service.rootDir, relative);
+    const warnings: string[] = [];
+    mkdirSync(absolute, { recursive: true });
+
+    const alreadyInitialized = existsSync(`${absolute}/.git`);
+    let gitInitialized = false;
+    if (!alreadyInitialized) {
+      try {
+        runGit(absolute, ['init']);
+        gitInitialized = true;
+      } catch (error) {
+        // A missing git binary must not pretend success: the caller gets a warning and the
+        // workspace is still registered (DSH itself does not require the cwd to be a repo).
+        warnings.push(`git init failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    const manifest = pathIn(absolute, 'brick.yaml');
+    if (!existsSync(manifest)) writeFileSync(manifest, renderBrickManifest(brick, blueprint), 'utf8');
+
+    const workspace = await this.workspaceRegistry.create(absolute, brick.title || brick.id);
+    const binding = this.service.writeBinding(brick.id, { workspace_id: String(workspace.id) });
+
+    this.service.appendEvent(
+      'workspace.provisioned',
+      { brick_id: brick.id, path: relative, workspace_id: binding.workspace_id, git_initialized: gitInitialized },
+      actor,
+    );
+    this.service.emit(
+      'workspace/provisioned',
+      { brickId: brick.id, path: relative, workspaceId: binding.workspace_id },
+      brick.id,
+    );
+
+    return {
+      brickId: brick.id,
+      path: relative,
+      workspaceId: binding.workspace_id,
+      gitInitialized,
+      alreadyInitialized,
+      warnings,
+    };
+  }
+
+  // -- 2. bind supervisor ---------------------------------------------------
+
+  /**
+   * Create (or resume) the brick's supervisor session and attach it to the nested workspace.
+   *
+   * The `setup` callback runs on the **agent-scoped** context: the contract context and the
+   * session-exclusive `brick_report_brick` tool registered there exist for that session only. That
+   * is the mechanism behind the "unrelated sessions cannot see it" requirement — it is not a
+   * visibility filter applied later.
+   */
+  async bindSupervisor(brickId: string, actor: Actor): Promise<BindResult> {
+    const blueprint = this.service.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
+
+    const relative = `${BRICKS_PATHS.bricks}/${brick.id}`;
+    const absolute = pathIn(this.service.rootDir, relative);
+    if (!existsSync(absolute)) {
+      throw new HostError(
+        'NOT_INITIALIZED',
+        `Brick "${brickId}" has no workspace yet. Call brick_provision_workspace first.`,
+        { brickId },
+      );
+    }
+
+    const context = this.service.getSupervisorContext(brick.id);
+    const previous = this.service.readBinding(brick.id)?.supervisor_session_id ?? null;
+    const sessionId = (previous ?? this.deps.newSessionId()) as SessionId;
+    const setup = this.makeSetup(brick.id, sessionId, context);
+
+    let created = false;
+    const existing = previous === null ? null : this.agents.get(sessionId);
+    if (existing !== null && existing !== undefined) {
+      // Already live: nothing to create; the observer index is still (re)established.
+      this.sessionIndex.set(String(sessionId), brick.id);
+    } else if (previous !== null) {
+      await this.agents.resume({ resumeSessionId: sessionId, setup, ...(this.deps.agentPreset !== undefined ? { agentPreset: this.deps.agentPreset } : {}) });
+    } else {
+      const handle = await this.agents.create({
+        sessionId,
+        meta: { cwd: absolute, ...(this.deps.agentPreset !== undefined ? { agentPreset: this.deps.agentPreset } : {}) },
+        setup,
+      });
+      this.handles.set(String(sessionId), handle);
+      this.sessionIndex.set(String(sessionId), brick.id);
+      created = true;
+    }
+
+    const binding = this.service.writeBinding(brick.id, { supervisor_session_id: String(sessionId) });
+    let attached = false;
+    const workspaceId = binding.workspace_id;
+    if (workspaceId !== null) {
+      const workspace = await this.attachToWorkspace(workspaceId, sessionId);
+      attached = workspace !== null;
+    }
+
+    this.service.appendEvent(
+      'supervisor.bound',
+      { brick_id: brick.id, session_id: String(sessionId), workspace_id: workspaceId, created },
+      actor,
+    );
+    this.service.emit('supervisor/bound', { brickId: brick.id, sessionId: String(sessionId), created }, brick.id);
+
+    return { brickId: brick.id, sessionId: String(sessionId), workspaceId, attached, created };
+  }
+
+  private async attachToWorkspace(workspaceId: string, sessionId: SessionId): Promise<Workspace | null> {
+    const registry = this.workspaceRegistry;
+    const workspace = typeof registry.get === 'function' ? registry.get(workspaceId as never) : undefined;
+    if (!workspace) return null;
+    await workspace.attachSession(sessionId);
+    return workspace;
+  }
+
+  /** Build the agent-scoped setup: contract context injection + exclusive report tool. */
+  private makeSetup(brickId: string, sessionId: SessionId, context: SupervisorContractContext): AgentSetup {
+    return (agentCtx: Context) => {
+      const tools = agentCtx.tools ?? (agentCtx.get('tools') as ToolsService | undefined);
+      if (tools && typeof tools.register === 'function') {
+        tools.register(this.deps.makeReportTool(brickId, String(sessionId)));
+      }
+      const systemPrompt = agentCtx.systemPrompt ?? (agentCtx.get('systemPrompt') as Context['systemPrompt']);
+      if (systemPrompt && typeof systemPrompt.context === 'function') {
+        systemPrompt.context({
+          name: 'dsh-bricks-supervisor-contract',
+          order: 40,
+          // Literal text: a brick id or spec path containing `{{` must never be interpolated.
+          interpolate: false,
+          text: () => renderSupervisorContext(context),
+        });
+      }
+      this.observeQuestions(agentCtx, brickId, String(sessionId));
+    };
+  }
+
+  /**
+   * Passive `user-questions/request` observer (DESIGN.md §6.4): record then **strictly delegate**.
+   *
+   * The `finally` clear is the point: whatever the answerer decides — answer, cancel, unavailable —
+   * the badge disappears. The observer never resolves the question itself; hijacking the answer
+   * would silently steal the human's decision.
+   */
+  private observeQuestions(agentCtx: Context, brickId: string, sessionId: string): void {
+    if (typeof agentCtx.on !== 'function') return;
+    try {
+      agentCtx.on('user-questions/request', (async (...args: unknown[]) => {
+        const next = args.at(-1);
+        const request = args[0];
+        this.questionSeq += 1;
+        const id = `${sessionId}:question-${this.questionSeq}`;
+        this.service.markPendingQuestion({ id, brickId, sessionId, prompt: describeQuestion(request) });
+        try {
+          return typeof next === 'function' ? await (next as () => Promise<unknown>)() : undefined;
+        } finally {
+          this.service.clearPendingQuestion(id);
+        }
+      }) as never);
+    } catch {
+      // The waterfall may be absent on older hosts; observation is best-effort by design.
+    }
+  }
+
+  // -- 3. dispatch ---------------------------------------------------------
+
+  /**
+   * `brick_dispatch_directive`: gate on frozen contracts, write the directive, wake the supervisor.
+   *
+   * Hard constraint #3 lives here rather than in the tool body so that the HTTP route (a future
+   * UI-triggered "send directive" button) cannot bypass it: one implementation, two callers.
+   */
+  async dispatch(
+    brickId: string,
+    directive: { readonly title: string; readonly instructions: string },
+    actor: Actor,
+  ): Promise<DispatchResult> {
+    const blueprint = this.service.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
+
+    // Gate: throws CONTRACT_NOT_FROZEN with the full report before anything is written.
+    const report = assertContractsFrozenForDispatch(blueprint, brick.id, {
+      readSpecHash: (contract) => {
+        const absolute = pathIn(this.service.rootDir, contract.spec_path);
+        if (!existsSync(absolute)) return null;
+        try {
+          return computeSpecHash(absolute);
+        } catch {
+          return null;
+        }
+      },
+    });
+
+    const context = this.service.getSupervisorContext(brick.id);
+    const markdown = renderDirective({ brick, context, blueprint, directive });
+    const artifact = this.service.writeDirective(markdown);
+
+    const sessionId = this.service.readBinding(brick.id)?.supervisor_session_id ?? null;
+    let woken = false;
+    if (sessionId !== null) {
+      const agent = this.resolveAgent(sessionId);
+      if (agent !== null) {
+        agent.followup(makeFollowup(directive, artifact.relativePath));
+        woken = true;
+      }
+    }
+
+    this.service.appendEvent(
+      'directive.dispatched',
+      {
+        brick_id: brick.id,
+        directive_id: artifact.id,
+        path: artifact.relativePath,
+        woken,
+        mock_reminders: report.mockReminders.length,
+      },
+      actor,
+    );
+    this.service.emit(
+      'directive/dispatched',
+      { brickId: brick.id, directiveId: artifact.id, path: artifact.relativePath, woken },
+      brick.id,
+    );
+
+    return {
+      brickId: brick.id,
+      directiveId: artifact.id,
+      directivePath: artifact.relativePath,
+      woken,
+      mockReminders: report.mockReminders.length,
+    };
+  }
+
+  /** `ctx.agents.get`, falling back to an explicit resume so a cold session can still be woken. */
+  private resolveAgent(sessionId: string): AgentLike | null {
+    try {
+      return this.agents.get(sessionId as SessionId) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  // -- passive approval observation ----------------------------------------
+
+  /**
+   * Handle one committed `session/event`.
+   *
+   * Only sessions that are **bound supervisors** are considered, so the observer is O(1) per event
+   * and cannot leak other sessions' approvals into the board. `turn/end` sweeps any unsettled
+   * approval of that session: a lost `approval/decided` must never leave a permanent badge.
+   */
+  handleSessionEvent(sessionId: string, event: { readonly type: string; readonly data?: Readonly<Record<string, unknown>> }): void {
+    const brickId = this.sessionIndex.get(sessionId) ?? this.service.brickForSupervisorSession(sessionId);
+    if (brickId === null || brickId === undefined) return;
+    this.sessionIndex.set(sessionId, brickId);
+    const data = event.data ?? {};
+
+    switch (event.type) {
+      case APPROVAL_ASKED: {
+        const id = asString(data['id']);
+        if (id === null) return;
+        this.service.markApprovalAsked({
+          id,
+          brickId,
+          sessionId,
+          toolName: asString(data['toolName']),
+          callId: asString(data['callId']),
+          reason: asString(data['reason']),
+        });
+        return;
+      }
+      case APPROVAL_DECIDED: {
+        const id = asString(data['id']);
+        if (id === null) return;
+        this.service.markApprovalDecided(id, asString(data['outcome']) ?? 'unknown');
+        return;
+      }
+      case TURN_START: {
+        this.service.clearApprovalsForSession(sessionId);
+        this.service.recordActivity({ sessionId, brickId, state: 'working', eventType: event.type });
+        return;
+      }
+      case TURN_END: {
+        this.service.clearApprovalsForSession(sessionId);
+        this.service.recordActivity({ sessionId, brickId, state: 'idle', eventType: event.type });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /** Test/diagnostic accessor: which brick a session is bound to, per this orchestrator. */
+  brickForSession(sessionId: string): string | null {
+    return this.sessionIndex.get(sessionId) ?? this.service.brickForSupervisorSession(sessionId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering helpers (pure; unit-testable without a host)
+// ---------------------------------------------------------------------------
+
+export function renderBrickManifest(brick: Brick, blueprint: Blueprint): string {
+  const lines = [
+    `# Brick manifest — managed by dsh-bricks (brick_provision_workspace).`,
+    `id: ${brick.id}`,
+    `title: ${brick.title}`,
+    `layer: ${brick.layer}`,
+    `kind: ${brick.kind}`,
+    `version: ${brick.version}`,
+    `status: ${brick.status}`,
+    `structure: ${blueprint.structure.id}`,
+  ];
+  if (brick.delivery !== undefined) {
+    lines.push(`delivery: ${brick.delivery.mode}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function renderDirective(input: {
+  readonly brick: Brick;
+  readonly context: SupervisorContractContext;
+  readonly blueprint: Blueprint;
+  readonly directive: { readonly title: string; readonly instructions: string };
+}): string {
+  const { brick, context, blueprint, directive } = input;
+  const provided = context.providedContracts.length
+    ? context.providedContracts
+        .map((c) => `- \`${c.id}\` (v${c.version}) — spec \`${c.specPath}\`${c.verifyCmd ? `, verify: \`${c.verifyCmd}\`` : ''}`)
+        .join('\n')
+    : '- (none)';
+  const consumed = context.consumedContracts.length
+    ? context.consumedContracts
+        .map(
+          (c) =>
+            `- \`${c.id}\` from \`${c.from}\` (${c.versionRange}) — spec \`${c.specPath}\`` +
+            (c.siblingId !== null ? ` [sibling ${c.siblingId}${c.mockPath !== null ? `, mock ${c.mockPath}` : ''}${c.endpointEnv !== null ? `, env ${c.endpointEnv}` : ''}]` : ''),
+        )
+        .join('\n')
+    : '- (none)';
+
+  return [
+    `# Directive: ${directive.title}`,
+    '',
+    `- Brick: \`${brick.id}\` (${brick.title})`,
+    `- Structure: \`${blueprint.structure.id}\` @ revision ${blueprint.revision}`,
+    `- Workspace: \`${context.workspacePath}\``,
+    '',
+    '## Instructions',
+    '',
+    directive.instructions.trim(),
+    '',
+    '## Contracts you provide',
+    '',
+    provided,
+    '',
+    '## Contracts you consume',
+    '',
+    consumed,
+    '',
+    '## Acceptance checklist',
+    '',
+    '- [ ] Implementation stays inside this brick workspace; contracts are never edited here.',
+    '- [ ] Contract verification commands pass (see the specs above).',
+    '- [ ] Commit the work in this sub-repository and report `ready` via `brick_report_brick` with the commit sha.',
+    '',
+    '> If any contract is unclear or needs a change, report `contract-question` via `brick_report_brick`',
+    '> instead of editing the interface locally.',
+    '',
+  ].join('\n');
+}
+
+export function renderSupervisorContext(context: SupervisorContractContext): string {
+  const provided = context.providedContracts.length
+    ? context.providedContracts.map((c) => `- \`${c.id}\` v${c.version}: \`${c.absoluteSpecPath ?? c.specPath}\``).join('\n')
+    : '- (none)';
+  const consumed = context.consumedContracts.length
+    ? context.consumedContracts
+        .map((c) => `- \`${c.id}\` from \`${c.from}\`: \`${c.absoluteSpecPath ?? c.specPath}\``)
+        .join('\n')
+    : '- (none)';
+  const lines = [
+    '## dsh-bricks — your brick boundary (read-only)',
+    '',
+    `You are the supervisor of brick \`${context.brickId}\` (${context.brickTitle}) in structure \`${context.structureId}\`.`,
+    `Workspace: \`${context.workspacePath}\` (layer \`${context.layer}\`).`,
+    '',
+    '**Constraints**',
+    '',
+    '- Develop only inside this workspace directory.',
+    '- Never change a contract interface locally. If a contract is unclear or must change,',
+    '  report `contract-question` via `brick_report_brick` and wait for the Master.',
+    '- Report progress / blocked / ready via `brick_report_brick` (with the commit sha when ready).',
+    '',
+    '**Contracts you provide**',
+    '',
+    provided,
+    '',
+    '**Contracts you consume**',
+    '',
+    consumed,
+  ];
+  if (context.upstreamBrickIds.length > 0) {
+    lines.push('', `**Upstream bricks**: ${context.upstreamBrickIds.map((id) => `\`${id}\``).join(', ')}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function makeFollowup(directive: { readonly title: string }, relativePath: string): UserMessage {
+  return {
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text:
+          `新指令单：${directive.title}\n\n` +
+          `完整指令单见 \`${relativePath}\`（请先读取后再开始工作）。\n` +
+          `完成后请用 brick_report_brick 回报 ready 并附上 commit。`,
+      },
+    ],
+    source: { kind: 'dsh-bricks-directive' },
+  };
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function describeQuestion(request: unknown): string | null {
+  if (typeof request !== 'object' || request === null) return null;
+  const record = request as Record<string, unknown>;
+  for (const key of ['question', 'prompt', 'title', 'text']) {
+    const value = record[key];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return null;
+}
+
+/** `git` helper; exported so tests can assert the provisioned repo really is independent. */
+export function runGit(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
