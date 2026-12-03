@@ -177,11 +177,13 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
 });
 
 describe('hard constraint #6 — User-Only Gate', () => {
-  it('registers exactly the 19 documented Master tools, and no User-Only capability', () => {
+  it('registers exactly the documented Master tools (22 after Phase 4), and no User-Only capability', () => {
     const h = createHarness();
     try {
       const registered = h.tools.namesIn();
-      assert.equal(registered.length, 19);
+      // Pinned to the catalogue itself: a tool added without updating MASTER_TOOL_NAMES fails here.
+      assert.equal(registered.length, MASTER_TOOL_NAMES.length);
+      assert.equal(registered.length, 22);
       assert.deepEqual([...registered].sort(), [...MASTER_TOOL_NAMES].sort());
 
       // The gate is enforced by absence: no registered tool name may encode a user-only capability.

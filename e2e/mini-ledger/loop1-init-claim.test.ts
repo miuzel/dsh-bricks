@@ -40,10 +40,13 @@ function bootLedger(): { host: E2EHost; blueprint: ReturnType<typeof makeMiniLed
 }
 
 describe('loop 1 — brick_init + brick_claim_master', () => {
-  it('exposes exactly the 19 Master tools and nothing user-only, before any init', () => {
+  it('exposes exactly the documented Master tools and nothing user-only, before any init', () => {
     const host = createE2EHost();
     try {
-      assert.equal(host.handle.tools.length, 19);
+      // Pinned to the catalogue AND to the Phase-4 count: a tool added without updating
+      // MASTER_TOOL_NAMES (or a tool silently dropped) fails here.
+      assert.equal(host.handle.tools.length, MASTER_TOOL_NAMES.length);
+      assert.equal(host.handle.tools.length, 22);
       assert.deepEqual([...host.handle.tools].sort(), [...MASTER_TOOL_NAMES].sort());
 
       // The Master tools live on the plugin (global) scope — that is where `apply()` registers them,

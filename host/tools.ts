@@ -3,15 +3,18 @@
  *
  * **What is registered here, and what deliberately is not.**
  *
- * The 19 `brick_*` Master tools are registered on the plugin context; `brick_report_brick` is
+ * The 22 `brick_*` Master tools are registered on the plugin context; `brick_report_brick` is
  * created by {@link makeReportTool} and registered **only** on a bound supervisor's agent-scoped
  * context (see `host/orchestrator.ts`). Nothing else is exposed to the model.
  *
  * Hard constraint #6 (User-Only Gate) is enforced by **absence**, not by a runtime check: approving
- * or rejecting a proposal, toggling a brick's write-guard unlock, and changing `config` /
- * `edit_mode` exist only as HTTP routes in `host/http.ts`. There is no tool definition for them
- * anywhere in this file, so an Agent cannot call them even by guessing the name. The Mock Host test
- * asserts this negatively against the live registry (see `test/host-tools.test.ts`).
+ * or rejecting a proposal, toggling a brick's write-guard unlock, approving a **publish request**,
+ * and changing `config` / `edit_mode` exist only as HTTP routes in `host/http.ts`. There is no tool
+ * definition for them anywhere in this file, so an Agent cannot call them even by guessing the name.
+ * The Mock Host test asserts this negatively against the live registry (see `host/tests/guard.test.ts`).
+ *
+ * `brick_publish` is therefore deliberately *not* a publishing tool: it registers a pending
+ * request. Publishing happens only when a human approves that request over HTTP.
  *
  * Every tool body is a thin adapter: validate arguments → call `BricksService` / `Orchestrator` →
  * shape the result. Business rules stay in the service so the HTTP routes share them.
@@ -27,7 +30,7 @@ import type { Orchestrator } from './orchestrator.ts';
 import type { Context, ContentBlock, ToolDefinition, ToolRunContext } from './types.ts';
 import { toHostErrorBody } from './errors.ts';
 
-/** The 19 Master tool names, in registration order. Exported so tests can reconcile exactly. */
+/** The 22 Master tool names, in registration order. Exported so tests can reconcile exactly. */
 export const MASTER_TOOL_NAMES = [
   'brick_init',
   'brick_claim_master',
@@ -48,6 +51,9 @@ export const MASTER_TOOL_NAMES = [
   'brick_inspect_brick',
   'brick_verify_contracts',
   'brick_integrate',
+  'brick_pack',
+  'brick_publish',
+  'brick_import_brick',
 ] as const;
 
 export type MasterToolName = (typeof MASTER_TOOL_NAMES)[number];
@@ -65,6 +71,8 @@ export const USER_ONLY_CAPABILITIES = [
   'approve_proposal',
   'reject_proposal',
   'toggle_write_guard',
+  'approve_publish',
+  'reject_publish',
   'update_config',
   'set_edit_mode',
 ] as const;
@@ -209,6 +217,10 @@ export function parseLayer(raw: unknown): Layer {
 export function parseBrick(raw: unknown): Brick {
   const r = asRecord(raw, 'brick');
   const delivery = r['delivery'] === undefined ? undefined : asRecord(r['delivery'], 'brick.delivery');
+  // `source` identifies an imported `external-published` node and is what makes its contracts
+  // verifiable. Dropping it (the previous behaviour) silently turned every round-trip through
+  // `brick_upsert_brick` into "unpin the dependency", so it is parsed explicitly here.
+  const source = r['source'] === undefined ? undefined : asRecord(r['source'], 'brick.source');
   return {
     id: strOf(r, 'id', 'brick'),
     title: strOf(r, 'title', 'brick'),
@@ -223,6 +235,19 @@ export function parseBrick(raw: unknown): Brick {
         ? { path: `bricks/${r['id']}` }
         : {}),
     ...(typeof r['repo'] === 'string' ? { repo: r['repo'] } : {}),
+    ...(source !== undefined
+      ? {
+          source: {
+            registry: (typeof source['registry'] === 'string' ? source['registry'] : 'local-registry') as NonNullable<Brick['source']>['registry'],
+            ref: typeof source['ref'] === 'string' ? source['ref'] : '',
+            ...(typeof source['integrity'] === 'string' ? { integrity: source['integrity'] } : {}),
+            ...(Array.isArray(source['imported_contract_specs'])
+              ? { imported_contract_specs: source['imported_contract_specs'].filter((v): v is string => typeof v === 'string') }
+              : {}),
+            ...(typeof source['payload_sha256'] === 'string' ? { payload_sha256: source['payload_sha256'] } : {}),
+          },
+        }
+      : {}),
     version: typeof r['version'] === 'string' ? r['version'] : '0.1.0',
     status: (typeof r['status'] === 'string' ? r['status'] : 'proposed') as Brick['status'],
     ...(delivery !== undefined
@@ -674,6 +699,69 @@ function toolSpecs(): readonly ToolSpec[] {
           siblingMode: args.string('sibling_mode') === 'live' ? 'live' : 'mock',
           release: args.bool('release') === true,
         }),
+    },
+    {
+      name: 'brick_pack',
+      description:
+        'Package one brick into a deterministic .brick.tgz (brick.yaml + contracts/ + payload/ + BRICK_GUIDE.md + ' +
+        'SHA256SUMS) under .dsh-brick/packages/. Local artifact only: nothing is published and the blueprint is unchanged.',
+      parameters: {
+        type: 'object',
+        properties: { brick_id: str, build: bool },
+        required: ['brick_id'],
+      },
+      run: (args, _exec, deps) =>
+        deps.service.packBrick(args.string('brick_id', true)!, { build: args.bool('build') !== false }),
+    },
+    {
+      name: 'brick_publish',
+      description:
+        'Request publication of one brick to the local-registry. This only REGISTERS a pending request: a human must ' +
+        'approve it (User-Only route) before anything is pushed, because an Agent may not publish on its own.',
+      parameters: {
+        type: 'object',
+        properties: { brick_id: str, registry: { type: 'string', enum: ['local-registry'] }, build: bool },
+        required: ['brick_id'],
+      },
+      run: (args, _exec, deps) => {
+        const request = deps.service.requestPublish(args.string('brick_id', true)!, {
+          registry: 'local-registry',
+          build: args.bool('build') !== false,
+        });
+        return {
+          request,
+          approval_route: `POST /api/dsh-bricks/bricks/${request.brick_id}/publish/approve`,
+          note: 'Pending. No bytes reached the registry; a human must approve the request.',
+        };
+      },
+    },
+    {
+      name: 'brick_import_brick',
+      description:
+        'Import a published brick from the local-registry as a read-only kind=external-published node: verifies ' +
+        'SHA256SUMS, imports the frozen contracts and materializes the payload at delivery.mount_to.',
+      parameters: {
+        type: 'object',
+        properties: {
+          brick_id: str,
+          layer: str,
+          version: str,
+          integrity: str,
+          initial_status: { type: 'string', enum: ['proposed', 'active', 'published'] },
+        },
+        required: ['brick_id', 'layer'],
+      },
+      run: (args, exec, deps) => {
+        const status = args.string('initial_status');
+        return deps.service.importBrick({
+          brickId: args.string('brick_id', true)!,
+          layer: args.string('layer', true)!,
+          actor: actorFor(exec),
+          ...(args.string('version') !== undefined ? { version: args.string('version')! } : {}),
+          ...(args.string('integrity') !== undefined ? { integrity: args.string('integrity')! } : {}),
+          ...(status === 'proposed' || status === 'active' || status === 'published' ? { initialStatus: status } : {}),
+        });
+      },
     },
   ];
 }

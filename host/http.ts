@@ -6,7 +6,8 @@
  * route escaping the prefix.
  *
  * **User-Only Gate (hard constraint #6).** `POST .../proposals/:id/approve`, `.../reject`,
- * `.../bricks/:id/write-guard` and `PUT /config` are the *only* way to perform those actions. They
+ * `.../bricks/:id/write-guard`, `.../bricks/:id/publish/approve`, `.../bricks/:id/publish/reject`
+ * and `PUT /config` are the *only* way to perform those actions. They
  * take their actor from this HTTP boundary (a user actor) and the engine re-checks it
  * (`assertUserActor`). No agent tool exists for any of them — the gate is enforced by absence in
  * `host/tools.ts`, and this file is where the capability legitimately lives.
@@ -220,6 +221,46 @@ function routeTable(): readonly RouteDefinition[] {
           typeof body.minutes === 'number' && body.minutes > 0 ? body.minutes : 30,
         );
       },
+    },
+    {
+      method: 'POST',
+      pattern: ['bricks', ':id', 'publish', 'approve'],
+      handler: (request, { service, notifyMaster }) => {
+        const body = (request.body ?? {}) as { request_id?: unknown };
+        // The route is addressed by brick id, the request by id: accept either, but never guess
+        // *which* pending request when the brick has several.
+        const requestId = typeof body.request_id === 'string' ? body.request_id : request.params['id']!;
+        const result = service.approvePublishRequest(requestId, USER_ACTOR);
+        notifyMaster(
+          `用户已批准发布 ${result.ref} 到 ${result.registry}（integrity=${result.artifactSha256}），蓝图 revision=${result.revision}。不要重复发起发布请求。`,
+        );
+        return result;
+      },
+    },
+    {
+      method: 'POST',
+      pattern: ['bricks', ':id', 'publish', 'reject'],
+      handler: (request, { service, notifyMaster }) => {
+        const body = (request.body ?? {}) as { request_id?: unknown; comment?: unknown };
+        const requestId = typeof body.request_id === 'string' ? body.request_id : request.params['id']!;
+        const rejected = service.rejectPublishRequest(
+          requestId,
+          USER_ACTOR,
+          typeof body.comment === 'string' ? body.comment : undefined,
+        );
+        notifyMaster(`用户驳回了发布请求 ${rejected.id}（${rejected.brick_id}@${rejected.version}），未推送任何字节。`);
+        return { request: rejected };
+      },
+    },
+    {
+      method: 'GET',
+      pattern: ['publish', 'requests'],
+      handler: (_request, { service }) => ({ requests: service.listPublishRequests() }),
+    },
+    {
+      method: 'GET',
+      pattern: ['registry'],
+      handler: (_request, { service }) => service.listRegistry(),
     },
     {
       method: 'PUT',
@@ -489,6 +530,8 @@ export const USER_ONLY_ROUTES: readonly { readonly method: string; readonly path
   { method: 'POST', path: `${API_PREFIX}/proposals/:id/approve` },
   { method: 'POST', path: `${API_PREFIX}/proposals/:id/reject` },
   { method: 'POST', path: `${API_PREFIX}/bricks/:id/write-guard` },
+  { method: 'POST', path: `${API_PREFIX}/bricks/:id/publish/approve` },
+  { method: 'POST', path: `${API_PREFIX}/bricks/:id/publish/reject` },
   { method: 'PUT', path: `${API_PREFIX}/config` },
 ];
 

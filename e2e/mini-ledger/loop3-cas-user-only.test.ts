@@ -150,8 +150,10 @@ describe('loop 3 — User-Only approval gate', () => {
         assert.equal(host.visibleGlobal(`brick_${capability}`), false);
         assert.equal(host.visibleGlobal(capability), false);
       }
-      // And the four capability routes are exactly the documented User-Only set.
+      // And the documented User-Only routes are exactly this set (Phase 4 adds publish approve/reject).
       assert.deepEqual([...USER_ONLY_ROUTES].map((r) => `${r.method} ${r.path}`).sort(), [
+        `POST ${API_PREFIX}/bricks/:id/publish/approve`,
+        `POST ${API_PREFIX}/bricks/:id/publish/reject`,
         `POST ${API_PREFIX}/bricks/:id/write-guard`,
         `POST ${API_PREFIX}/proposals/:id/approve`,
         `POST ${API_PREFIX}/proposals/:id/reject`,
