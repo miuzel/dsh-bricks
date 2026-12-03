@@ -273,3 +273,66 @@ export {
   type YamlScalar,
   type YamlValue,
 } from './yaml.ts';
+
+// ---------------------------------------------------------------------------
+// Phase 4 deterministic integration engine (g-003): dist-extract / git-archive
+// extractors, Sibling-Mock lifecycle, `brick_integrate` gates and `bricks.lock.json`.
+// ---------------------------------------------------------------------------
+
+export {
+  INTEGRATABLE_BRICK_STATUSES,
+  INTEGRITY_PREFIX,
+  auditMockLeakage,
+  evaluateIntegrationGates,
+  extractDist,
+  extractGitArchive,
+  hashDirectoryTree,
+  hashFile,
+  integrate,
+  matchExtractGlob,
+  materializeScratchTree,
+  resolveInside,
+  runCommand,
+  runGit,
+  startSiblingMock,
+  verifyContracts,
+  writeIntegrateReport,
+  writeVerifyReport,
+  type BrickIntegrationOutcome,
+  type BrickLockEntry,
+  type BricksLockSnapshot,
+  type CommandResult,
+  type ContractVerification,
+  type DistExtractInput,
+  type ExtractResult,
+  type GitArchiveInput,
+  type GitResult,
+  type ImplementedExtractMode,
+  type IntegrateOptions,
+  type IntegrateResult,
+  type IntegrationGateCode,
+  type IntegrationGateFailure,
+  type MockHandle,
+  type MockLeakFinding,
+  type MockProcessInfo,
+  type MockStrategy,
+  type MockVerification,
+  type RunCommandOptions,
+  type SiblingLockEntry,
+  type StartMockOptions,
+  type VerifyContractsOptions,
+  type VerifyMode,
+  type VerifyReport,
+} from './integrate.ts';
+
+// ---------------------------------------------------------------------------
+// Standalone `scripts/` generation (DESIGN.md §8.1, Phase-4 acceptance #4).
+// ---------------------------------------------------------------------------
+
+export {
+  STANDALONE_SCRIPT_NAMES,
+  defaultScriptsDir,
+  standaloneScripts,
+  writeStandaloneScripts,
+  type StandaloneScript,
+} from './scripts.ts';
