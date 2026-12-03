@@ -193,8 +193,14 @@ export interface SupervisorContractContext {
   }[];
   readonly consumedContracts: readonly {
     readonly id: string;
-    /** Who provides the consumed contract: an upstream brick id or a Sibling id. */
-    readonly from: string;
+    /**
+     * Who **provides** the consumed contract: an upstream brick id or a Sibling id.
+     *
+     * Named `provider` (it used to be `from`, which read as "the edge's source" — i.e. this very
+     * brick, the consumer — and was routinely mistaken for the consumer end). It is the edge's
+     * `to`, and now agrees with `contract.provider` / `providedContracts[].provider`.
+     */
+    readonly provider: string;
     readonly versionRange: string;
     readonly specPath: string;
     readonly absoluteSpecPath: string | null;
@@ -1167,18 +1173,14 @@ export class BricksService {
     const edges = blueprint.edges.filter((e) => e.from === brickId || e.to === brickId);
 
     // Ownership is declared by `contract.provider`, not by an edge: a brick owns the interfaces it
-    // provides even before any consumer wires an edge to them (and often before it is dispatched).
-    // Edge-derived "provider" roles are unioned in to also cover an outgoing edge to a contract that
-    // is provided by this brick. Relying on edges alone would leave a supervisor blind to the very
-    // interface it is responsible for.
+    // provides even before any consumer wires an edge to them (and often before it is dispatched),
+    // so this is a plain scan of the contract list and nothing else. There is deliberately **no**
+    // edge-based "compensation" pass: an edge-derived provider would need `contract.provider ===
+    // brickId`, which the scan above has already covered, and edge direction only adds the
+    // *consumer* end (see `consumed` below).
     const providedIds = new Set<string>();
     for (const contract of blueprint.contracts) {
       if (contract.provider === brickId) providedIds.add(contract.id);
-    }
-    for (const edge of edges) {
-      if (edge.from !== brickId) continue;
-      const contract = contractById.get(edge.contract_id);
-      if (contract !== undefined && contract.provider === brickId) providedIds.add(contract.id);
     }
     const provided = [...providedIds]
       .map((id) => contractById.get(id))
@@ -1208,7 +1210,7 @@ export class BricksService {
         return [
           {
             id: contract.id,
-            from: e.to,
+            provider: e.to,
             versionRange: e.version_range,
             specPath: contract.spec_path,
             absoluteSpecPath: resolveSpecPath(this.rootDir, contract.spec_path),

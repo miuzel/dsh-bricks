@@ -537,10 +537,16 @@ export function materializeScratchTree(input: {
  * `git-archive`: expand a clean `HEAD` into `targetDir` with the project's own Git, so relative
  * links, `export-ignore` attributes and `.gitattributes` filters behave exactly as a release does.
  *
- * Deliberately **not** `tar -x`: staging a tarball and shelling out to `tar` would add a moving
- * part (GNU vs BSD tar, pax header quirks) for zero benefit, and `tar` cannot be trusted to strip
- * `.git`-adjacent entries. The extracted tree is re-hashed rather than trusting the tarball digest,
- * because `git archive` embeds mtimes and a pax global header that differ per run.
+ * The expansion **does** shell out to `tar -x` (see the `spawnSync('tar', …)` below), exactly like
+ * {@link materializeScratchTree}: `git archive --output` writes a binary tar that must not travel
+ * through a UTF-8 pipe, and the system `tar` is the only portable expander Node offers. The cost is
+ * the moving part (GNU vs BSD tar, pax header quirks) — accepted because the alternative would be
+ * re-implementing a tar reader here.
+ *
+ * Only the extraction result is trusted, never the archive: the expanded tree is re-hashed
+ * (`hashDirectoryTree`) because `git archive` embeds mtimes and a pax global header that differ
+ * per run. `.git` is removed explicitly after extraction — `git archive` does not emit it, but the
+ * directory must not appear even if a future revision of `tar` or the archive changes.
  */
 export function extractGitArchive(input: GitArchiveInput): ExtractResult {
   const revision = input.revision ?? 'HEAD';
@@ -600,6 +606,11 @@ export interface MockProcessInfo {
   readonly endpointUrl: string | null;
   readonly endpointEnv: string | null;
   readonly startedAt: string;
+  /**
+   * Whether the mock process is alive **at the moment `info()` was called** (a live `kill(pid, 0)`
+   * probe, not a cached flag). `integrate` samples it *after* `close()`, so a reported `true` is a
+   * real leak rather than a pre-reap snapshot.
+   */
   readonly alive: boolean;
 }
 
@@ -998,7 +1009,17 @@ export interface VerifyContractsOptions {
   /** Only verify these contract ids (default: every contract). */
   readonly contractIds?: readonly string[] | undefined;
   /** Only run this many verifications concurrently (default 1: commands are heavy and IO-bound). */
-  readonly writeReport?: boolean | undefined;
+  /**
+   * Persist the report under `.dsh-brick/reports/`.
+   *
+   * - `true` / omitted: never write (the caller keeps the report in memory).
+   * - `true`: always write, success or failure. Correct for a **standalone** verification whose own
+   *   report *is* the product — a rejected run that leaves no diagnostics behind is useless.
+   * - `'on-success'`: write only when the verification passed. Required by any caller whose
+   *   rejection contract is "zero side effects": `integrate` (DESIGN.md §7) must not leave a
+   *   report file behind when it refuses the integration.
+   */
+  readonly writeReport?: boolean | 'on-success' | undefined;
   readonly readyTimeoutMs?: number | undefined;
   readonly now?: (() => number) | undefined;
   /** Skip the `verify_cmd` execution and only check spec hashes (used by `integrate` pre-flight). */
@@ -1154,7 +1175,9 @@ export async function verifyContracts(options: VerifyContractsOptions): Promise<
     reportPath: null,
   };
 
-  if (options.writeReport === true) {
+  const shouldWrite =
+    options.writeReport === true || (options.writeReport === 'on-success' && ok);
+  if (shouldWrite) {
     return { ...report, reportPath: writeVerifyReport(rootDir, report) };
   }
   return report;
@@ -1379,7 +1402,19 @@ export interface SiblingLockEntry {
   readonly protocol: string;
   readonly endpoint_env: string | null;
   readonly mock_strategy: MockStrategy | null;
+  /**
+   * Digest of the Sibling's `mock.path` tree — recorded **only** when that mock was actually
+   * verified in this run.
+   *
+   * Under `sibling_mode: 'live'` no mock is started and no `mock.verify_cmd` runs, so the digest
+   * would attest to a mock nobody exercised: a consumer reading the lock would take "sha256 of an
+   * unverified mock" for proof of conformance. In that mode this field is `null` and
+   * {@link SiblingLockEntry.mock_verified} is `false`, which is an explicit "not applicable",
+   * never a fabricated hash (mirroring how `mock_*` stays `null` for a mock-less sibling).
+   */
   readonly mock_sha256: string | null;
+  /** Whether `mock_sha256` was produced by a mock verification in this run (`false` in live mode). */
+  readonly mock_verified: boolean;
   readonly mock_verified_exit_code: number | null;
   readonly contracts: Readonly<
     Record<
@@ -1448,6 +1483,16 @@ export interface IntegrateResult {
    */
   readonly integrationMocks: readonly MockProcessInfo[];
   readonly integrationVerifyExitCode: number | null;
+  /**
+   * Whether `integration.verify_cmd` actually **ran to completion**.
+   *
+   * `integrationVerifyExitCode === null` is ambiguous on its own: it means "no command declared",
+   * "`runIntegrationVerify: false`", *and* "the command could not even be prepared (a Sibling mock
+   * failed its healthcheck)". This flag is the unambiguous answer — `false` on every refusal that
+   * happened before the child process was spawned, so a caller (or a human reading the refusal)
+   * never mistakes "never ran" for "ran and passed with no exit code".
+   */
+  readonly integrationVerifyRan: boolean;
   readonly summary: string;
   readonly reportPath: string | null;
 }
@@ -1633,6 +1678,9 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     mockLeakFindings: [] as readonly MockLeakFinding[],
     integrationMocks: [] as readonly MockProcessInfo[],
     integrationVerifyExitCode: null,
+    // Every early refusal in this function happens before `integration.verify_cmd` is even
+    // considered, so the honest default is "did not run"; the one place that flips it is below.
+    integrationVerifyRan: false,
     reportPath: null,
   } satisfies Partial<IntegrateResult>;
 
@@ -1663,7 +1711,12 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
       rootDir,
       actor,
       mode: siblingMode,
-      writeReport: true,
+      // `integrate` promises a **zero-side-effect** refusal (DESIGN.md §7), and this gate runs
+      // before anything is mounted — so it must not persist anything here. Not even on success:
+      // gates 3 (mock leak) and 4 (`integration.verify_cmd`) can still refuse afterwards, and a
+      // report file would then be residue of a refused integration. The successful path writes the
+      // verification report itself, at the very end, next to the lock (see below).
+      writeReport: false,
       now: () => now.getTime(),
       hashOnly: false,
       ...(options.readyTimeoutMs !== undefined ? { readyTimeoutMs: options.readyTimeoutMs } : {}),
@@ -1824,6 +1877,8 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
 
   // ---- integration.verify_cmd inside integration/ ---------------------------------
   let integrationVerifyExitCode: number | null = null;
+  // Flipped to `true` only once the child process actually ran and reported an exit code.
+  let integrationVerifyRan = false;
   const integrationMocks: MockProcessInfo[] = [];
   const verifyCmd = blueprint.integration?.verify_cmd;
   if (options.runIntegrationVerify !== false && verifyCmd && verifyCmd.length > 0) {
@@ -1855,10 +1910,12 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
         ],
         integrationMocks,
         integrationVerifyExitCode,
+        integrationVerifyRan,
         summary: 'integration refused: integration.verify_cmd could not run',
       };
     }
     integrationVerifyExitCode = run.exitCode;
+    integrationVerifyRan = true;
     if (run.exitCode !== 0) {
       return {
         ...base,
@@ -1874,6 +1931,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
         ],
         integrationMocks,
         integrationVerifyExitCode,
+        integrationVerifyRan,
         summary: 'integration refused: integration.verify_cmd failed',
       };
     }
@@ -1902,6 +1960,11 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
 
   atomicWriteFileSync(pathIn(rootDir, lockPath), `${JSON.stringify(lock, null, 2)}\n`);
 
+  // Success is now certain: this is the first moment at which persisting the verification report
+  // is not a side effect of a refusal. It is written *before* the integration report so that a
+  // failure halfway through still leaves the diagnostics that explain the verification.
+  const verifyReportPath = verify === null ? null : writeVerifyReport(rootDir, verify);
+  verify = verify === null ? null : { ...verify, reportPath: verifyReportPath };
   const reportPath = writeIntegrateReport(rootDir, { lock, outcomes, verify, now });
   return {
     ok: true,
@@ -1915,6 +1978,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     mockLeakFindings: [],
     integrationMocks,
     integrationVerifyExitCode,
+    integrationVerifyRan,
     summary: `integrated ${outcomes.length} brick(s) (${siblingMode} mode${release ? ', release' : ''}); lock written to ${lockPath}`,
     reportPath,
   };
@@ -2028,11 +2092,21 @@ async function runIntegrationVerifyCommand(input: {
   } finally {
     // Reverse start order: the last mock started is the first reaped.
     for (const handle of [...handles].reverse()) {
-      // Recorded *before* the close on purpose: `close()` is bound to the success path, so the
-      // pre-close info() is the only place the mock's pid/endpoint survive a failed reap for the
-      // caller to inspect. `close()` still runs unconditionally.
-      mocks.push(handle.info());
       await handle.close();
+      // Re-sampled **after** `close()`, not before it. `info()` re-probes the OS (`kill(pid, 0)`),
+      // so the pre-close snapshot always said `alive: true` on the success path — which reads as
+      // "the reap failed" to anyone inspecting `integrationMocks`. Post-close is the honest
+      // answer: `alive: false` proves the process is really gone, `alive: true` is a genuine leak.
+      // The identity fields come from the handle itself so nothing is lost by re-sampling.
+      mocks.push({
+        ...handle.info(),
+        siblingId: handle.siblingId,
+        strategy: handle.strategy,
+        endpointUrl: handle.endpointUrl,
+        endpointEnv: handle.endpointEnv,
+        pid: handle.pid,
+        startedAt: handle.startedAt,
+      });
     }
     input.reportMocks?.(mocks);
   }
@@ -2077,6 +2151,12 @@ function buildLockSnapshot(input: {
     const mock = input.verify?.mocks.find((m) => m.siblingId === sibling.id) ?? null;
     // A sibling has a lock entry whenever it participates at all; `mock_*` stays null when no mock
     // is declared — an explicit "not applicable", never a fabricated hash.
+    //
+    // "Verified" means this run actually started the mock and ran its `verify_cmd` (status
+    // `passed`). Under `live` mode the record is `skipped`, so no digest is attested; the same
+    // applies when the gate did not run at all (`integrate({verify:false})` → `verify === null`)
+    // or when the mock failed, so `mock_verified: false` always pairs with `mock_sha256: null`.
+    const mockVerified = mock?.status === 'passed';
     const mockStrategy = sibling.mock?.strategy ?? null;
     const contracts: Record<string, { version: string; spec_hash: string; verified_mode: VerifyMode; verified_exit_code: number | null }> = {};
     for (const contract of input.blueprint.contracts) {
@@ -2094,7 +2174,10 @@ function buildLockSnapshot(input: {
       protocol: sibling.protocol,
       endpoint_env: sibling.endpoint_env ?? null,
       mock_strategy: mockStrategy,
-      mock_sha256: mockSha256Of(input.rootDir, sibling),
+      // `verified` is the mock record of *this* run: `live` mode records `status: 'skipped'` and
+      // starts nothing, so the digest is withheld rather than published as if it were checked.
+      mock_sha256: mockVerified ? mockSha256Of(input.rootDir, sibling) : null,
+      mock_verified: mockVerified,
       mock_verified_exit_code: mock?.exitCode ?? null,
       contracts,
     };

@@ -9,7 +9,12 @@
  *    zero-side-effect `VALIDATION_FAILED`.
  * 3. **Event-first**: the event is appended to `events.jsonl` *before* `blueprint.yaml` is swapped.
  *    A crash in between leaves the log one revision ahead, which the next writer repairs by
- *    reconciling `revision` to `max(file revision, last event seq)`. `revision === seq` always.
+ *    computing the next revision from the *file's* revision (`current.revision + 1`), so the next
+ *    write simply overwrites the log's unreached claim instead of trusting it.
+ *    `revision` and `seq` are **independent counters** and are *not* equal: `revision` counts
+ *    blueprint mutations only, while `seq` counts every event (one mutation can append several —
+ *    a batch of `brick.transition`/`contract.defined` events — and proposals, mock verifications
+ *    and guard records also consume `seq`). Never compare the two; use `base_revision` for CAS.
  * 4. **Atomic file replace**: same-directory temp file + `rename` (POSIX atomic within a filesystem).
  * 5. **Siblings are optional**: `mocks/` is created on demand only. Zero siblings, or siblings
  *    without `mock`, are ordinary first-class cases and never cause an error.
@@ -752,8 +757,9 @@ export interface WriteBlueprintOptions {
   readonly payload?: Readonly<Record<string, unknown>> | undefined;
   /**
    * Additional events committed atomically with the primary one (e.g. N `brick.drifted`
-   * followed by one `blueprint.external_sync`). The *last* event carries the committed
-   * revision number; earlier ones get `seq` values strictly below it so `revision === last seq`.
+   * followed by one `blueprint.external_sync`). Every event of the batch carries the same
+   * committed `revision`, while each consumes its own `seq`; the two counters are independent
+   * (see the module header), so a batch makes `revision !== last seq` by construction.
    */
   readonly extraEvents?: readonly BlueprintEventSpec[] | undefined;
   /**
@@ -790,8 +796,10 @@ export interface WriteBlueprintResult {
  * rejection path, and `LOCK_TIMEOUT` (not a corrupt log) is what a hopelessly contended caller gets.
  *
  * Events are appended *before* the file swap. If the process dies between the two, the log is
- * ahead by one revision; the next writer reconciles `revision = max(file revision, last seq)`
- * so state stays consistent (see `writeBlueprint`'s seq computation).
+ * **ahead** of the file. There is no `max(file revision, last seq)` reconciliation: the next
+ * writer recomputes `revision = file revision + 1` and lets `appendNextEvents` allocate the
+ * following `seq`, so the orphaned events still describe a revision number the file later
+ * reaches. The counters stay independent by design (see the module header, invariant 3).
  */
 export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintResult {
   const rootDir = resolve(options.rootDir);

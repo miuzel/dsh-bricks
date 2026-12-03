@@ -242,3 +242,73 @@ describe('core/scripts: standalone execution (no dsh-bricks runtime)', { skip: S
     assert.equal(verify.code, 0, verify.output);
   });
 });
+
+/**
+ * N3: the standalone integrator used to ship **without** the Mock-leakage audit that
+ * `core/integrate.ts` performs, so a project built without the plugin could mount a production
+ * artifact with a baked-in Mock that the plugin would have refused. These tests pin the audit into
+ * the generated script and prove it refuses for the same reason (no `integration/` residue).
+ */
+describe('core/scripts: standalone integrator runs the Mock-leak audit', { skip: SKIP_NO_GIT }, () => {
+  it('refuses when a staged artifact bakes in mock data, leaving integration/ untouched', () => {
+    const { root, blueprint } = buildLedgerProject({ scenario: 'no-siblings' });
+    initAndFreeze(root, blueprint);
+    // ledger-engine's build emits a file that hard-codes the local Mock endpoint.
+    writeTree(join(root, 'bricks/ledger-engine'), {
+      'build.mjs': [
+        "import { cpSync, mkdirSync, writeFileSync } from 'node:fs';",
+        "mkdirSync('dist', { recursive: true });",
+        "cpSync('src/index.mjs', 'dist/index.mjs');",
+        "writeFileSync('dist/config.mjs', 'export const FX = \"http://127.0.0.1:4101/mock/quote\";');",
+        '',
+      ].join('\n'),
+    });
+    git(join(root, 'bricks/ledger-engine'), ['add', '-A']);
+    git(join(root, 'bricks/ledger-engine'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'leak']);
+    // Re-seed so the HEAD gate cannot fire first: the leak gate must be the one under test.
+    seedLock(root);
+    writeStandaloneScripts(root);
+    const lockBefore = readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+
+    const result = runScript(root, 'integrate.mjs');
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /REFUSED/);
+    assert.match(result.output, /leaks mock data \(hardcoded-mock-endpoint\)/);
+    assert.match(result.output, /config\.mjs/);
+    // Zero side effects: no mount, lock byte-identical, staging cleaned up.
+    assert.equal(existsSync(join(root, 'integration/vendor')), false);
+    assert.equal(readFileSync(join(root, 'bricks.lock.json'), 'utf8'), lockBefore);
+    assert.equal(existsSync(join(root, '.dsh-brick/runtime/scripts-staging')), false);
+  });
+
+  it('--live withholds mock_sha256 and marks mock_verified false (N2 parity)', () => {
+    const { root, blueprint } = buildLedgerProject({ scenario: 'with-mock' });
+    initAndFreeze(root, blueprint);
+    writeStandaloneScripts(root);
+    seedLock(root);
+
+    const result = runScript(root, 'integrate.mjs', ['--live']);
+    assert.equal(result.code, 0, result.output);
+    const lock = readJson(root, 'bricks.lock.json') as {
+      siblings: Record<string, { mock_sha256: string | null; mock_verified: boolean; mock_strategy: string | null }>;
+      integration_verify: { sibling_mode: string };
+    };
+    assert.equal(lock.integration_verify.sibling_mode, 'live');
+    // No mock was exercised under --live, so no digest may be attested.
+    assert.equal(lock.siblings['fx-gateway']!.mock_sha256, null);
+    assert.equal(lock.siblings['fx-gateway']!.mock_verified, false);
+    assert.equal(lock.siblings['fx-gateway']!.mock_strategy, 'local-server', 'the declared strategy is still recorded');
+  });
+
+  it('--live and --mock together are refused', () => {
+    const { root, blueprint } = buildLedgerProject({ scenario: 'no-siblings' });
+    initAndFreeze(root, blueprint);
+    writeStandaloneScripts(root);
+    seedLock(root);
+    const lockBefore = readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+    const result = runScript(root, 'integrate.mjs', ['--live', '--mock']);
+    assert.equal(result.code, 1);
+    assert.match(result.output, /mutually exclusive/);
+    assert.equal(readFileSync(join(root, 'bricks.lock.json'), 'utf8'), lockBefore);
+  });
+});
