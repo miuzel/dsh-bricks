@@ -1,6 +1,6 @@
-# dsh-bricks Core（Phase 1 蓝图领域模型与离线校验切片）
+# dsh-bricks Core（蓝图领域模型、控制面引擎与确定性集成）
 
-`dsh-bricks` Phase 1 的第一个独立 TypeScript 切片：提供零 DSH 宿主依赖、零运行时第三方依赖、零副作用的蓝图（Blueprint）领域模型、自下而上分层与隔壁建筑（Sibling）边界校验引擎，以及 SemVer 2.0.0 版本范围求值器。
+`dsh-bricks` 的独立 TypeScript 核心：提供零 DSH 宿主依赖、零运行时第三方依赖的蓝图（Blueprint）领域模型、自下而上分层与隔壁建筑（Sibling）边界校验引擎、SemVer 2.0.0 版本范围求值器、控制面持久化（事件流/CAS/状态机），以及 Phase 4 的确定性集成引擎与脱离插件运行的顶层脚本。
 
 架构总览与完整设计见 [`DESIGN.md`](./DESIGN.md)（本切片对应 §2.2、§3 与 §9.2 中的纯模型与依赖约束部分）。
 
@@ -15,10 +15,16 @@
   - 计算确定性的自底向上层级分组、拓扑序（依赖先于消费方）及边分类（`internalEdges` / `crossLayerEdges` / `siblingEdges`）。
 - **SemVer 2.0.0 解析与范围求值**（`core/semver.ts`）：支持精确版本、比较符（`=`/`>`/`>=`/`<`/`<=`）、`^`、`~`、通配/X-range（`*`/`1.x`/`1.2.*`）、连字符范围（`1.2.3 - 2.3.4`）、空格与（AND）和 `||` 或（OR）组合，以及 npm 风格预发布门禁。
 - **离线示例与单元测试**（`examples/`、`core/tests/`）：可直接离线复现合法与非法蓝图诊断。
+- **确定性集成引擎**（`core/integrate.ts`，Phase 4）：
+  - `dist-extract` / `git-archive` 两种抽取模式，产物挂载到 `integration/` 并按「排序路径 + 规范化内容」计算确定性 `artifact_sha256`（跨机器、跨换行符一致）；
+  - Sibling Mock 生命周期编排：`local-server` 按 `start_cmd` 拉起、轮询 `healthcheck`、注入 `endpoint_env`、**按进程组回收**（`SIGTERM` → `SIGKILL`，含孙进程），`fixture` / `adapter-stub` 无需进程；
+  - `brick_integrate` 零副作用门禁：脏子仓库、`drifted`、非法状态、契约未冻结或哈希失配、Mock 校验失败、生产产物混入 Mock 假数据，任一不满足即在写盘前拒绝并给出明确原因；
+  - 生成 `bricks.lock.json`（`bricks` + `siblings/mock_sha256` 快照）并落盘 `.dsh-brick/reports/`。
+- **脱离插件的顶层 `scripts/`**（`core/scripts.ts` + `core/script-templates/`）：`brick_init` 生成的 `scripts/verify.mjs` 与 `scripts/integrate.mjs` **只依赖 Node.js 内置模块**，可直接在 CI 或未安装插件的克隆中运行契约校验与确定性集成。
 
 ### 明确非目标（不在此切片实现）
 - **不依赖 DSH 运行时**：不接入 DSH Host/Client 插件接口，不安装插件，不启动 HTTP/SSE 服务，不发布制品。
-- **零副作用、不执行蓝图命令**：`build_cmd`、`verify_cmd`、`start_cmd` 等字段仅作结构校验，绝不执行任何 shell 命令或读写目标业务仓库。
+- **模型/校验层不执行蓝图命令**：`core/model.ts`、`core/dag.ts` 等纯校验模块只做结构校验，绝不执行 shell 命令；`build_cmd` / `verify_cmd` / `start_cmd` 的执行只发生在 `core/integrate.ts` 的显式集成/Mock 编排路径中，且门禁失败时零副作用。
 - **不含控制面持久化与运行时编排**：CAS 乐观锁写入、生命周期状态机事务、越界写守卫、Host/UI 视图及 Sibling Mock Runner 均拆分在后续目标中实现。
 
 ## 环境要求与依赖安装
@@ -191,10 +197,19 @@ interface ValidationDiagnostic {
 │   ├── model.ts                      # 领域类型、常量、Schema 与身份唯一性校验
 │   ├── dag.ts                        # 分层/Sibling/契约关系校验与拓扑计算
 │   ├── semver.ts                     # SemVer 2.0.0 解析、比较与范围求值
+│   ├── integrate.ts                  # 确定性抽取、Sibling Mock 生命周期、集成门禁与 bricks.lock.json
+│   ├── scripts.ts                    # 顶层独立脚本生成器
+│   ├── script-templates/             # 独立脚本模板（runtime + verify/integrate/hooks 正文）
 │   └── tests/
 │       ├── model.test.ts             # Schema、路径、全局 ID 互斥与无副作用单测
 │       ├── dag.test.ts               # 分层、跨层、Sibling 边界、契约与拓扑单测
-│       └── semver.test.ts            # SemVer 解析、排序与范围求值单测
+│       ├── semver.test.ts            # SemVer 解析、排序与范围求值单测
+│       ├── integrate.test.ts         # 确定性哈希、路径安全、glob、抽取与 Mock 泄漏审计
+│       ├── integrate-gates.test.ts   # 集成门禁正反控（脏树/漂移/契约/Mock/泄漏，零副作用）
+│       ├── integrate-mock.test.ts    # Mock 生命周期、进程组回收与 verifyContracts
+│       ├── integrate-e2e.test.ts     # mini-ledger 端到端（临时目录、双抽取模式、确定性）
+│       ├── integrate-fixtures.ts     # 集成测试夹具（真实 git 子仓库、Mock server、项目构建）
+│       └── scripts.test.ts           # 独立脚本生成与「无插件运行时」执行验证
 └── examples/
     ├── run-validate.ts               # 离线校验 CLI 示例脚本
     ├── valid-acme-platform.json      # 合法多层/跨层/Sibling 示例蓝图

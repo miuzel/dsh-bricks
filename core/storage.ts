@@ -47,6 +47,7 @@ import { validateBlueprint } from './dag.ts';
 import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
 import type { Blueprint, BrickStatus, ContractStatus, Edge } from './model.ts';
 import { parseYaml, stringifyYaml, YamlParseError, type YamlValue } from './yaml.ts';
+import { writeStandaloneScripts } from './scripts.ts';
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -501,6 +502,10 @@ export function initStructure(options: InitStructureOptions): InitStructureResul
   }
 
   ensureGitignore(rootDir, createdFiles);
+
+  // Standalone verify/integrate scripts (DESIGN.md §8.1): generated once, then left alone — they are
+  // committed project assets a human may edit, not regenerated output.
+  createdFiles.push(...writeStandaloneScripts(rootDir));
 
   const configFile = pathIn(rootDir, BRICKS_PATHS.config);
   if (!existsSync(configFile)) {
