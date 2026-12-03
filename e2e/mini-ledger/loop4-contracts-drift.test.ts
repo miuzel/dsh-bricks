@@ -167,18 +167,18 @@ describe('loop 4 — Contract-Before-Dispatch', () => {
       assert.equal(typeof dispatched['directivePath'], 'string');
       assert.equal(exists(host.root, dispatched['directivePath'] as string), true);
 
-      // The directive carries the provider-side contract snapshot and the acceptance checklist, so
-      // the supervisor is not asked to guess its own interface or its exit criteria.
-      //
-      // NOTE (reported, not fixed here): `BricksService.getSupervisorContext` derives
-      // `consumedContracts` / `upstreamBrickIds` from inbound edges (`e.to === brickId`), but the
-      // blueprint draws internal edges from consumer (`from`) to provider (`to`). The consumer side
-      // of the injection is therefore empty for every internal edge, and a Sibling the brick calls
-      // (also `from: brick`) never appears either. See the attempt report; this assertion pins the
-      // provider half that *does* work rather than asserting a behaviour that is absent.
+      // The directive carries both halves of the contract boundary plus the acceptance checklist, so
+      // the supervisor is not asked to guess its own interface, its upstream interfaces, the Sibling
+      // mock wiring it must call, or its exit criteria.
       const directiveText = readText(host.root, dispatched['directivePath'] as string);
       assert.match(directiveText, /## Contracts you provide/);
       assert.match(directiveText, /ledger-cli\/report/);
+      // Consumer half, derived from outgoing edges (from = consumer, to = provider): the internal
+      // upstream contract and the Sibling contract with its mock path and `endpoint_env`.
+      assert.match(directiveText, /## Contracts you consume/);
+      assert.match(directiveText, /ledger-engine\/posting` from `ledger-engine`/);
+      assert.match(directiveText, /fx-gateway\/quote` from `fx-gateway`/);
+      assert.match(directiveText, /sibling fx-gateway, mock mocks\/fx-gateway, env FX_GATEWAY_URL/);
       assert.match(directiveText, /## Acceptance checklist/);
       assert.match(directiveText, /brick_report_brick/);
 

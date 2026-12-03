@@ -14,7 +14,7 @@ import { describe, it } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
+import { createHarness, blueprintFixture, layeredBlueprintFixture, writeSpec, type Harness } from './harness.ts';
 import { emitScopedWaterfall, emitSessionEvent, GLOBAL_SCOPE } from './mock-host.ts';
 import { REPORT_TOOL_NAME } from '../tools.ts';
 
@@ -179,6 +179,53 @@ describe('nested workspaces and supervisor orchestration', () => {
 
       const reminder = h.handle.service.evaluateDispatch('foundation');
       assert.equal(reminder.mockReminders.length, 0, 'no mock configured => no mock reminder');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  /**
+   * Edge direction regression guard (DESIGN.md §4: `from` = consumer, `to` = provider).
+   *
+   * The derivation used to read *incoming* edges, which made `consumedContracts` empty for every
+   * brick and reported each brick's consumers as its upstream. The fixture below is a three-layer
+   * chain plus a Sibling hop, so a correct implementation must fill both halves at `L2` (one internal
+   * hop + one cross-structure hop), at `L1` (one internal hop) and leave `L0` empty.
+   */
+  it('derives consumedContracts/upstreamBrickIds from outgoing edges across layers', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: layeredBlueprintFixture() });
+      // The fixture must be a legal blueprint, not just one that happens to parse: the layering
+      // invariant (`level(from) > level(to)`) is what makes the chain a real dependency direction.
+      const validation = (await h.call('brick_validate')) as { ok: boolean };
+      assert.equal(validation.ok, true);
+
+      // L2: consumes the L1 contract AND the Sibling contract, with the Sibling wiring attached.
+      const app = h.handle.service.getSupervisorContext('app');
+      assert.deepEqual(app.consumedContracts.map((c) => c.id), ['cpu/isa', 'billing/invoice']);
+      assert.deepEqual(app.consumedContracts.map((c) => c.from), ['cpu', 'billing']);
+      assert.deepEqual(app.upstreamBrickIds, ['cpu'], 'a Sibling is a consumer target, not an upstream brick');
+      assert.deepEqual(app.providedContracts.map((c) => c.id), ['app/cli']);
+      const invoice = app.consumedContracts.find((c) => c.id === 'billing/invoice')!;
+      assert.equal(invoice.siblingId, 'billing');
+      assert.equal(invoice.endpointEnv, 'BILLING_URL');
+      assert.equal(invoice.mockPath, 'mocks/billing');
+      assert.equal(app.consumedContracts.find((c) => c.id === 'cpu/isa')!.siblingId, null);
+
+      // L1: consumes exactly its own provider's contract; the old code emptied this list.
+      const cpu = h.handle.service.getSupervisorContext('cpu');
+      assert.deepEqual(cpu.consumedContracts.map((c) => c.id), ['board/bus']);
+      assert.deepEqual(cpu.upstreamBrickIds, ['board']);
+
+      // L0: the leaf consumes nothing and — the inversion in the old code — has no upstream.
+      const board = h.handle.service.getSupervisorContext('board');
+      assert.deepEqual(board.consumedContracts, []);
+      assert.deepEqual(board.upstreamBrickIds, []);
+
+      // Multi-hop does not flatten: L2 must not be told it consumes L0's contract.
+      assert.equal(app.consumedContracts.some((c) => c.id === 'board/bus'), false);
+      assert.equal(app.upstreamBrickIds.includes('board'), false);
     } finally {
       h.dispose();
     }

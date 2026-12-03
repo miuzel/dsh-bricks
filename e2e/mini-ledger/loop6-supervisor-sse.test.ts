@@ -106,21 +106,17 @@ describe('loop 6 — supervisor binding', () => {
   });
 
   /**
-   * Pins the CURRENT supervisor contract-context behaviour, including a known defect.
+   * Supervisor contract context follows the blueprint's real edge direction (DESIGN.md §4):
+   * `from` is the consumer, `to` is the provider. Both halves of the injection must therefore be
+   * derived from *outgoing* edges — the consumer side from `e.from === brickId` (the provider is the
+   * other end), ownership from `contract.provider`.
    *
-   * `BricksService.getSupervisorContext` derives both `consumedContracts` and `upstreamBrickIds`
-   * from **inbound** edges (`e.to === brickId`), while the blueprint draws internal edges from the
-   * consumer (`from`) to the provider (`to`) — see DESIGN.md §694. Consequences, verified below:
-   *
-   *   - `consumedContracts` is empty for every brick, so a supervisor is never told which upstream
-   *     interface it depends on (nor the Sibling `endpoint_env` / `mocks/` wiring it must call);
-   *   - `upstreamBrickIds` is inverted: `money-core` (L0) is told its *consumer* is its upstream.
-   *
-   * This test asserts the observed behaviour so a future fix shows up as an intentional change
-   * rather than silently flipping. It is reported to the supervisor, not patched here: fixing it
-   * changes `host/` behaviour, which this attempt is explicitly not allowed to touch.
+   * Regression guard for the inverted-derivation defect found by this suite (g-006 缺陷A), which
+   * reported `consumes: []` for every brick and told `money-core` (L0) that its own consumer was
+   * its upstream. The multi-hop shape is covered on purpose: `ledger-cli → ledger-engine → money-core`
+   * means the CLI consumes `posting` (direct) and must still not be told it consumes `money`.
    */
-  it('pins the supervisor contract context: providers are complete, consumers are (defectively) empty', async () => {
+  it('derives the supervisor contract context from outgoing edges (consumer -> provider)', async () => {
     const { host } = await boot();
     try {
       const expects: Record<string, string> = {
@@ -132,10 +128,35 @@ describe('loop 6 — supervisor binding', () => {
         const context = host.handle.service.getSupervisorContext(brickId);
         assert.deepEqual(context.providedContracts.map((c) => c.id), [contractId]);
       }
-      // KNOWN DEFECT: the consumer half is empty, including the FX sibling wiring.
-      assert.deepEqual(host.handle.service.getSupervisorContext('ledger-cli').consumedContracts, []);
-      // KNOWN DEFECT: `upstreamBrickIds` is the reverse of the real dependency direction.
-      assert.deepEqual(host.handle.service.getSupervisorContext('money-core').upstreamBrickIds, ['ledger-engine']);
+
+      // L0 leaf: provides, consumes nothing, and has no upstream brick. The old derivation told it
+      // that its consumer `ledger-engine` was upstream — the inversion this test exists to catch.
+      const money = host.handle.service.getSupervisorContext('money-core');
+      assert.deepEqual(money.consumedContracts, []);
+      assert.deepEqual(money.upstreamBrickIds, []);
+
+      // L1: consumes the L0 contract from the provider named by the edge's `to`.
+      const engine = host.handle.service.getSupervisorContext('ledger-engine');
+      assert.deepEqual(engine.consumedContracts.map((c) => c.id), ['money-core/money']);
+      assert.deepEqual(engine.consumedContracts.map((c) => c.from), ['money-core']);
+      assert.deepEqual(engine.upstreamBrickIds, ['money-core']);
+      // An internal upstream names no sibling and carries no mock wiring.
+      assert.equal(engine.consumedContracts[0]!.siblingId, null);
+      assert.equal(engine.consumedContracts[0]!.endpointEnv, null);
+
+      // L2: one internal hop plus the Sibling contract, with the Sibling's mock/env wiring attached.
+      const cli = host.handle.service.getSupervisorContext('ledger-cli');
+      assert.deepEqual(cli.consumedContracts.map((c) => c.id), ['ledger-engine/posting', 'fx-gateway/quote']);
+      assert.deepEqual(cli.consumedContracts.map((c) => c.from), ['ledger-engine', 'fx-gateway']);
+      assert.deepEqual(cli.upstreamBrickIds, ['ledger-engine']);
+      const fx = cli.consumedContracts.find((c) => c.id === 'fx-gateway/quote')!;
+      assert.equal(fx.siblingId, 'fx-gateway');
+      assert.equal(fx.endpointEnv, 'FX_GATEWAY_URL');
+      assert.match(String(fx.mockPath), /^mocks\/fx-gateway/);
+      // Multi-hop does not flatten: the CLI must not be told it consumes the L0 money contract.
+      assert.equal(cli.consumedContracts.some((c) => c.id === 'money-core/money'), false);
+      // ...and it must not be told it consumes its own provided contract.
+      assert.equal(cli.consumedContracts.some((c) => c.id === 'ledger-cli/report'), false);
     } finally {
       host.dispose();
     }
