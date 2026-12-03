@@ -1,0 +1,254 @@
+/**
+ * `client/types.ts` — the client-side view of the host contract.
+ *
+ * These types are **transcribed from the host**, never re-declared with new semantics:
+ * `GET /api/dsh-bricks/state` is `BricksService.getState()` (`host/service.ts`), and the domain
+ * entities are the core model. Importing the core model types directly (type-only, erased at build
+ * time) is deliberate: a hand-copied DTO would be a second truth that silently drifts the moment the
+ * engine adds a field.
+ *
+ * Why not import `host/service.ts` / `host/http.ts` for these? Those modules reach for `node:fs`,
+ * `node:path` and `child_process`; a browser bundle must never touch them. The core model is pure
+ * data, so a `import type` is erased by esbuild and leaves zero runtime dependency.
+ *
+ * @module client/types
+ */
+
+import type { Blueprint, Brick, Contract, Edge, Layer, Sibling } from '../core/model.ts';
+
+export type { Blueprint, Brick, Contract, Edge, Layer, Sibling };
+
+/** `BrickStatus` / `ContractStatus` / `SiblingProtocol`, as wire strings. */
+export type BrickStatus = Brick['status'];
+export type ContractStatus = Contract['status'];
+export type SiblingProtocol = Sibling['protocol'];
+export type EditMode = 'direct' | 'proposal-on-breaking' | 'proposal-always';
+
+/** One brick's runtime binding record (`.dsh-brick/runtime/bindings.json`). */
+export interface BindingRecord {
+  readonly workspace_id: string | null;
+  readonly supervisor_session_id: string | null;
+  readonly write_guard_unlocked_until: string | null;
+  readonly write_guard_unlocked_by: string | null;
+}
+
+export interface BindingsFile {
+  readonly master_session_id: string | null;
+  readonly bricks: Readonly<Record<string, BindingRecord>>;
+}
+
+/** A pending approval observed on a bound supervisor session. */
+export interface PendingApproval {
+  readonly id: string;
+  readonly brickId: string;
+  readonly sessionId: string;
+  readonly toolName?: string | null;
+  readonly callId?: string | null;
+  readonly reason?: string | null;
+  readonly askedAt: string;
+}
+
+/** A pending user question observed on a bound supervisor session. */
+export interface PendingQuestion {
+  readonly id: string;
+  readonly brickId: string;
+  readonly sessionId: string;
+  readonly askedAt: string;
+}
+
+/** Live supervisor activity aggregated from session events. */
+export interface SupervisorActivity {
+  readonly sessionId: string;
+  readonly brickId?: string | null;
+  readonly state: 'running' | 'idle' | 'unknown';
+  readonly lastEventAt?: string | null;
+  readonly summary?: string | null;
+}
+
+/** Blueprint diff preview attached to a proposal. */
+export interface BlueprintDiff {
+  readonly added?: readonly unknown[];
+  readonly removed?: readonly unknown[];
+  readonly changed?: readonly unknown[];
+  readonly [key: string]: unknown;
+}
+
+export interface ProposalPreview {
+  readonly diff: BlueprintDiff;
+  readonly driftedBrickIds: readonly string[];
+  readonly invalidatedSiblingMocks: readonly {
+    readonly siblingId: string;
+    readonly mockPath: string;
+    readonly contractIds: readonly string[];
+  }[];
+}
+
+/** A pending (or decided) blueprint-change proposal. */
+export interface Proposal {
+  readonly schema_version: 1;
+  readonly id: string;
+  readonly status: 'pending' | 'approved' | 'rejected';
+  readonly edit_mode: EditMode;
+  readonly base_revision: number;
+  readonly created_at: string;
+  readonly created_by: { readonly kind: string };
+  readonly updated_at: string;
+  readonly title: string;
+  readonly note?: string;
+  readonly blueprint: Blueprint;
+  readonly preview: ProposalPreview;
+  readonly decided_at?: string;
+  readonly decision_note?: string;
+  readonly applied_revision?: number;
+}
+
+export interface WriteGuardConfig {
+  readonly enabled: boolean;
+  readonly allow_paths: readonly string[];
+}
+
+export interface BricksConfig {
+  readonly schema_version: 1;
+  readonly edit_mode: EditMode;
+  readonly write_guard: WriteGuardConfig;
+  readonly supervisor: { readonly default_agent_preset: string | null; readonly auto_init_dsh_graph: boolean };
+  readonly registry: { readonly local_dir: string };
+  readonly integration: { readonly allow_workspace_link_on_release: boolean };
+}
+
+/** The exact body of `GET /api/dsh-bricks/state`. */
+export interface BricksState {
+  readonly initialized: boolean;
+  readonly rootDir: string;
+  readonly blueprint: Blueprint | null;
+  readonly config: BricksConfig | null;
+  readonly bindings: BindingsFile | null;
+  readonly proposals: readonly Proposal[];
+  readonly pendingApprovals: readonly PendingApproval[];
+  readonly pendingQuestions: readonly PendingQuestion[];
+  readonly activity: readonly SupervisorActivity[];
+  /**
+   * Contract id → is its on-disk spec drifted from the frozen hash?
+   *
+   * Additive host field (`BricksService.getState()`), computed read-only from files already on disk.
+   * Optional here so an older host that does not send it still type-checks; the UI treats absence as
+   * "no drift information" rather than "no drift".
+   */
+  readonly contractDrift?: Readonly<Record<string, boolean>> | undefined;
+}
+
+/** The error body every failed route returns (`host/errors.ts`). */
+export interface BricksErrorBody {
+  readonly ok: false;
+  readonly code: string;
+  readonly message: string;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
+/** One SSE frame after parsing: `event:` name + JSON `data:`. */
+export interface BricksEvent {
+  readonly type: string;
+  readonly at?: string;
+  readonly revision?: number;
+  readonly brickId?: string | null;
+  readonly payload?: Readonly<Record<string, unknown>>;
+}
+
+/** A verification report (`POST /verify`). */
+export interface VerifyReport {
+  readonly ok: boolean;
+  readonly mode: 'mock' | 'live';
+  readonly blueprintRevision: number;
+  readonly summary: string;
+  readonly contracts: readonly {
+    readonly contractId: string;
+    readonly provider: string;
+    readonly ok: boolean;
+    readonly specHashOk: boolean;
+    readonly exitCode: number | null;
+    readonly reason?: string | null;
+  }[];
+  readonly mocks: readonly {
+    readonly siblingId: string;
+    readonly ok: boolean;
+    readonly strategy?: string | null;
+    readonly exitCode?: number | null;
+    readonly reason?: string | null;
+  }[];
+}
+
+/** One brick's entry in `bricks.lock.json`. */
+export interface BrickLockEntry {
+  readonly kind: string;
+  readonly version: string;
+  readonly commit: string | null;
+  readonly mount_to?: string;
+  readonly artifact_sha256?: string;
+  readonly contracts?: Readonly<Record<string, { readonly version: string; readonly spec_hash?: string }>>;
+}
+
+/** One sibling's entry in `bricks.lock.json`. */
+export interface SiblingLockEntry {
+  readonly kind: string;
+  readonly protocol: string;
+  readonly endpoint_env?: string | null;
+  readonly mock_strategy?: string | null;
+  readonly mock_sha256?: string | null;
+  readonly contracts?: Readonly<Record<string, { readonly version: string; readonly spec_hash?: string }>>;
+}
+
+/** `bricks.lock.json` snapshot. */
+export interface BricksLock {
+  readonly schema_version: 1;
+  readonly generated_at: string;
+  readonly blueprint_revision: number;
+  readonly structure_version: string;
+  readonly release: boolean;
+  readonly bricks: Readonly<Record<string, BrickLockEntry>>;
+  readonly siblings: Readonly<Record<string, SiblingLockEntry>>;
+  readonly integration_verify?: {
+    readonly command?: string | null;
+    readonly sibling_mode?: string;
+    readonly exit_code?: number | null;
+    readonly verified_at?: string;
+  };
+}
+
+/** `POST /integrate` result. */
+export interface IntegrateResult {
+  readonly ok: boolean;
+  readonly release?: boolean;
+  readonly siblingMode?: 'mock' | 'live';
+  readonly bricks?: readonly { readonly brickId: string; readonly mode?: string; readonly mountTo?: string }[];
+  readonly failures?: readonly { readonly code: string; readonly subject: string; readonly message: string }[];
+  readonly lock?: BricksLock | null;
+}
+
+/** `POST /bricks/:id/write-guard` result. */
+export interface WriteGuardResult {
+  readonly brickId?: string;
+  readonly enabled?: boolean;
+  readonly unlockedUntil?: string | null;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * The lock-vs-working-copy comparison the Integration panel renders.
+ *
+ * Computed on the client from `bricks.lock.json` (carried in the last integrate result) plus the
+ * live blueprint, because the host exposes no dedicated lock-diff route — see
+ * {@link computeLockComparison} for why that is honest rather than a gap being papered over.
+ */
+export interface LockComparisonRow {
+  readonly id: string;
+  readonly title: string;
+  readonly version: string;
+  readonly lockedVersion: string | null;
+  readonly status: 'in-sync' | 'version-drift' | 'stale' | 'unlocked';
+}
+
+/** A layout.json-shaped view order (local UI only; never bumps `revision`). */
+export interface LayerLayout {
+  readonly layerId: string;
+  readonly brickIds: readonly string[];
+}
