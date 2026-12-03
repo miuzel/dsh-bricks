@@ -21,6 +21,7 @@
   "include": [
     "core/**/*.ts",
     "host/**/*.ts",
+    "e2e/**/*.ts",
     "examples/**/*.ts"
   ]
 }

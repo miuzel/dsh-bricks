@@ -41,7 +41,8 @@
     "test:host": "node --test host/tests/*.test.ts",
     "test:client": "node --import ./client/tests/tsx-loader.mjs --test client/tests/*.test.ts",
     "test:all": "node --test core/tests/*.test.ts host/tests/*.test.ts",
-    "test:everything": "node --test core/tests/*.test.ts host/tests/*.test.ts && node --import ./client/tests/tsx-loader.mjs --test client/tests/*.test.ts",
+    "test:e2e": "node --test e2e/mini-ledger/*.test.ts",
+    "test:everything": "node --test core/tests/*.test.ts host/tests/*.test.ts && node --import ./client/tests/tsx-loader.mjs --test client/tests/*.test.ts && node --test e2e/mini-ledger/*.test.ts",
     "example": "node examples/run-validate.ts",
     "example:invalid": "node examples/run-validate.ts examples/invalid-blueprint.json"
   },
