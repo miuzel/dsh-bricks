@@ -19,10 +19,43 @@
 
 export type Locale = 'zh' | 'en';
 
-/** Minimal shape of DSH's locale service (`ctx.get('locale')`). */
+/**
+ * The immutable locale state the real service publishes.
+ *
+ * Copied shape-for-shape from `@deepseek-ai/dsh-client-locale`'s `LocaleSnapshot` (`src/client/index.ts`
+ * 0.2.3-alpha.3). **The active language lives in `active`** — there is no `current` / `locale` property
+ * anywhere on `LocaleRuntime`, which is exactly the bug the B1 review caught: reading the wrong fields
+ * made every English session render Chinese.
+ */
+export interface LocaleSnapshotLike {
+  readonly active: string;
+  readonly locales?: readonly { readonly id: string; readonly label: string }[];
+  /** Monotonic change counter (locale switch *or* dictionary registration). */
+  readonly revision?: number;
+}
+
+/**
+ * Minimal shape of DSH's locale service (`ctx.get('locale')`), transcribed from the real
+ * `LocaleRuntime`:
+ *
+ * - `getLocale()` → `LocaleSnapshot` (the documented read entry);
+ * - `getSnapshot()` / `subscribe()` → the LocaleFace pair (`uSES`-compatible; registrations also bump
+ *   `revision`, so already-mounted outlets pick up late dictionaries);
+ * - `bind(ns)` → a translate function that reads `snapshot.active` **at call time**;
+ * - `register(ns, { zh, en })` → all locales in one call (duplicate namespace+locale throws).
+ *
+ * `preference` / `locale` / `active` are kept as read-only fallbacks for older or stubbed services;
+ * they are *not* part of the shipped shape, and {@link languageOf} treats them as last resorts.
+ */
 export interface LocaleServiceLike {
-  readonly current?: string;
+  getLocale?(): LocaleSnapshotLike;
+  getSnapshot?(): LocaleSnapshotLike;
+  /** @deprecated Compatibility fallbacks for pre-snapshot services; not present on `LocaleRuntime`. */
+  readonly preference?: string;
+  /** @deprecated See {@link LocaleServiceLike.preference}. */
   readonly locale?: string;
+  /** @deprecated See {@link LocaleServiceLike.preference}. */
+  readonly active?: string;
   bind(namespace: string): {
     (key: string, params?: Readonly<Record<string, string | number>>): string;
     readonly language?: string;
@@ -395,12 +428,33 @@ export function normalizeLocale(raw: unknown): Locale {
   return raw.toLowerCase().startsWith('en') ? 'en' : 'zh';
 }
 
-/** Read the active language out of a locale service without assuming its exact field name. */
+/**
+ * Read the active language out of a locale service, in the real service's own precedence order:
+ *
+ * `getLocale()?.active ?? getSnapshot()?.active ?? preference ?? locale ?? active`
+ *
+ * The first two arms read the shipped `LocaleRuntime` (`getLocale` and the LocaleFace `getSnapshot`
+ * return the *same* frozen snapshot); the rest are compatibility fallbacks for stubs that expose only a
+ * bare string. Every arm is inside one try/catch: a half-initialized service whose getter throws
+ * degrades to `zh` rather than failing the client apply.
+ */
 export function languageOf(service: LocaleServiceLike | null): Locale {
   if (service === null) return 'zh';
   try {
-    if (typeof service.current === 'string') return normalizeLocale(service.current);
+    const snapshot = typeof service.getLocale === 'function'
+      ? service.getLocale()
+      : typeof service.getSnapshot === 'function'
+        ? service.getSnapshot()
+        : undefined;
+    const active = snapshot?.active;
+    if (typeof active === 'string' && active !== '') return normalizeLocale(active);
+  } catch {
+    // A throwing `getLocale()` must not stop the fallbacks below from being tried.
+  }
+  try {
+    if (typeof service.preference === 'string') return normalizeLocale(service.preference);
     if (typeof service.locale === 'string') return normalizeLocale(service.locale);
+    if (typeof service.active === 'string') return normalizeLocale(service.active);
   } catch {
     // A throwing getter on a half-initialized service must not break translation.
   }
@@ -415,8 +469,16 @@ export interface I18nBinding {
 /**
  * Create a translator bound to the locale service (or to a local dictionary when it is absent).
  *
- * `translate` is re-created on every locale change by {@link registerI18n}'s caller; a `Thunk`
- * (`() => translate(key)`) is what components receive, so the *latest* function is always used.
+ * Two layers matter, and they are deliberately different:
+ *
+ * - `service.bind(ns)` reads `snapshot.active` **at call time**, so once the dictionaries are registered
+ *   the very same function switches language by itself (that is the host's documented currency).
+ * - The local-dictionary fallback is a *snapshot*: it captures `locale` when this function runs. So the
+ *   path that matters when a key is missing from the service (or the service is absent/throws) is only as
+ *   fresh as the last {@link createI18nRuntime.refresh} — which is why the runtime must be refreshed (and
+ *   components re-rendered) on every `subscribe` notification. `createI18nRuntime` also registers the
+ *   dictionaries *before* binding, so the service itself normally carries the current language and the
+ *   fallback is the safety net rather than the primary path.
  */
 export function createI18n(service: LocaleServiceLike | null): I18nBinding {
   const locale = languageOf(service);
@@ -424,12 +486,19 @@ export function createI18n(service: LocaleServiceLike | null): I18nBinding {
   try {
     const bound = service.bind(I18N_NAMESPACE);
     if (typeof bound === 'function') {
+      const local = createTranslatorFor(locale);
       const translate: TranslateFn = (key, params) => {
         // The bound function applies its own dictionary; if it returns the key unchanged the
         // namespace is not registered (yet), so fall through to the local dictionary.
-        const value = (bound as (k: string, p?: unknown) => unknown)(key, params);
+        let value: unknown;
+        try {
+          value = (bound as (k: string, p?: unknown) => unknown)(key, params);
+        } catch {
+          // A throwing bound function must not blank the view; the snapshot dictionary still answers.
+          return local(key, params);
+        }
         if (typeof value === 'string' && value !== key) return formatMessage(value, params);
-        return createTranslatorFor(locale)(key, params);
+        return local(key, params);
       };
       return { translate, locale };
     }
@@ -449,35 +518,66 @@ export interface I18nRuntime {
   readonly locale: Locale;
   /** Re-bind after the locale service changes language; returns the new locale. */
   refresh(): Locale;
+  /**
+   * Follow the locale service: `fn` runs after every snapshot change (locale switch *or* dictionary
+   * registration). Returns an unsubscribe; never throws, and is a no-op when the service has no
+   * `subscribe` (a stub) — in that case the caller's `refresh`/broadcast path is the only trigger.
+   */
+  subscribe(fn: () => void): () => void;
 }
 
 export function createI18nRuntime(
   resolveService: () => LocaleServiceLike | null,
   onChange?: () => void,
 ): I18nRuntime {
-  let binding = createI18n(resolveService());
+  // Two corrections before the first binding is built, both load-bearing:
+  //
+  // 1. Register our dictionaries **first**. `createI18n` inspects the bound function's result to decide
+  //    whether the namespace is live; registering afterwards makes the very first call answer from the
+  //    local fallback and — worse — pins the binding to whatever language existed at creation.
+  // 2. Then bind, so `binding.locale` is read from a service that can actually translate.
+  const initial = resolveService();
+  if (initial !== null && typeof initial.register === 'function') {
+    try {
+      initial.register(I18N_NAMESPACE, { zh, en });
+    } catch {
+      // already registered on this service instance — the *expected* outcome on a re-apply
+    }
+  }
+  let binding = createI18n(initial);
   const runtime: I18nRuntime = {
     t: (key, params) => binding.translate(key, params),
     get locale() {
-      return binding.locale;
+      // `binding.locale` is a snapshot taken at bind time. The bound translator itself follows
+      // `snapshot.active` at call time, so re-reading here keeps `locale` from going stale between
+      // refreshes (a component that re-renders on `subscribe` reads this getter).
+      try {
+        return languageOf(resolveService());
+      } catch {
+        return binding.locale;
+      }
     },
     refresh() {
       binding = createI18n(resolveService());
       runtime.t = (key, params) => binding.translate(key, params);
-      onChange?.();
+      try {
+        onChange?.();
+      } catch {
+        // A throwing listener is the listener's problem; the language itself did switch.
+      }
       return binding.locale;
     },
+    subscribe(fn) {
+      const service = resolveService();
+      if (service === null || typeof service.subscribe !== 'function') return () => {};
+      try {
+        const dispose = service.subscribe(fn);
+        return typeof dispose === 'function' ? (dispose as () => void) : () => {};
+      } catch {
+        return () => {};
+      }
+    },
   };
-  // Register the dictionaries on the service when it supports it. A duplicate registration throws
-  // ("already has locale") — that is the *expected* outcome on a re-apply, so it is swallowed.
-  const service = resolveService();
-  if (service !== null && typeof service.register === 'function') {
-    try {
-      service.register(I18N_NAMESPACE, { zh, en });
-    } catch {
-      // already registered on this service instance
-    }
-  }
   return runtime;
 }
 

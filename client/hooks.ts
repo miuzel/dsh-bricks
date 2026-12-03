@@ -10,7 +10,7 @@
 
 import * as React from 'react';
 import type { BricksStore, StoreState } from './store.ts';
-import type { Locale, TranslateFn } from './i18n.ts';
+import type { I18nRuntime, Locale, TranslateFn } from './i18n.ts';
 import { normalizeLocale } from './i18n.ts';
 
 /** Subscribe a component to the store. */
@@ -109,36 +109,115 @@ export function probeUiWorkspace(ctx: unknown): UiWorkspaceLike | null {
 }
 
 /**
+ * The i18n runtime handle a mounted component needs to follow the active language.
+ *
+ * Structural on purpose: {@link I18nRuntime} satisfies it, and so does a test double, without the
+ * component caring which one it was handed.
+ */
+export interface LocaleSourceLike {
+  readonly t: TranslateFn;
+  readonly locale: Locale;
+  subscribe?(fn: () => void): () => void;
+}
+
+/** Is there a browser `window` to hang the plugin's own locale broadcast on? (Absent in tests/SSR.) */
+const reachable = (): boolean => typeof window !== 'undefined';
+
+/**
  * A translator that follows the active language.
  *
- * The host re-evaluates slot *labels* after a locale change, but already-mounted components are not
- * remounted. `useLocaleRevision` (below) re-renders them; this hook exposes the current `t`.
+ * The host re-evaluates slot *labels* after a locale change, but already-mounted components are **not**
+ * remounted — that was review finding B2. This hook subscribes the component to the same source
+ * {@link useLocaleRevision} reads, so the returned `t` is re-read after every locale change. Passing an
+ * explicit `source` is what makes the binding testable without a live service.
  */
-export function useTranslator(runtime: { readonly t: TranslateFn; readonly locale: Locale }, revision?: number): TranslateFn {
-  // `revision` participates only as a render dependency; `runtime.t` is a live getter.
+export function useTranslator(source: LocaleSourceLike | undefined, fallback: TranslateFn): TranslateFn {
+  const revision = useLocaleRevision(source);
+  // The revision is a render dependency: it is what forces this component to be re-invoked so the
+  // live getter is read again. Reading `source.t` fresh is the whole point.
   void revision;
-  void runtime.locale;
-  return runtime.t;
+  return source?.t ?? fallback;
 }
 
 /**
- * Force a re-render whenever the locale changes.
+ * The exact subscription wiring {@link useLocaleRevision} hands to `useSyncExternalStore`.
  *
- * Uses the plugin's own broadcast (`window.dispatchEvent('dsh-bricks:locale-changed')`) — the same
- * pattern dsh-graph verified — because the locale service's own subscription is owned by the runtime.
- * A missing `window` (tests, SSR) degrades to no-op.
+ * Extracted from the hook so the B2 regression can be asserted **without a DOM**: the suite has no
+ * renderer that runs effects (`react-dom/server` renders none, and jsdom is not a dependency), so a
+ * "render twice and compare strings" test re-reads the live `t` on every call and would pass even with
+ * the subscription removed. This factory is where "does a mounted component actually learn that the
+ * language changed?" is decided, so this is the level to assert it at.
+ *
+ * Contract, in this order:
+ *
+ * 1. subscribe the locale service (`LocaleRuntime.subscribe`) — the path a real `setLocale` takes;
+ * 2. also honour the plugin's own `dsh-bricks:locale-changed` broadcast when a `window` exists, so a
+ *    stubbed service without `subscribe` still repaints;
+ * 3. every notification bumps the shared counter **and then** calls React's listener;
+ * 4. the returned disposer releases both, and is safe to call twice.
  */
-export function useLocaleRevision(): number {
-  const [revision, setRevision] = React.useState(0);
-  React.useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
-    const onChange = (): void => setRevision((value) => value + 1);
-    window.addEventListener('dsh-bricks:locale-changed', onChange);
-    return () => {
-      window.removeEventListener('dsh-bricks:locale-changed', onChange);
+export function createLocaleSubscription(
+  counter: { current: number },
+  source?: LocaleSourceLike | null,
+  target: Pick<Window, 'addEventListener' | 'removeEventListener'> | null =
+    reachable() ? (window as Pick<Window, 'addEventListener' | 'removeEventListener'>) : null,
+): (listener: () => void) => () => void {
+  return (listener: () => void): (() => void) => {
+    const bump = (): void => {
+      counter.current += 1;
+      listener();
     };
-  }, []);
-  return revision;
+    const disposers: (() => void)[] = [];
+    if (source !== null && source !== undefined && typeof source.subscribe === 'function') {
+      try {
+        const dispose = source.subscribe(bump);
+        if (typeof dispose === 'function') disposers.push(dispose);
+      } catch {
+        // A throwing subscribe degrades to the window broadcast below.
+      }
+    }
+    if (target !== null && typeof target.addEventListener === 'function') {
+      target.addEventListener('dsh-bricks:locale-changed', bump);
+      disposers.push(() => target.removeEventListener('dsh-bricks:locale-changed', bump));
+    }
+    return () => {
+      for (const dispose of disposers.splice(0)) {
+        try {
+          dispose();
+        } catch {
+          // A failed disposer has nothing left to release.
+        }
+      }
+    };
+  };
+}
+
+/**
+ * Re-render a mounted component whenever the active locale changes.
+ *
+ * Subscribes the **real** `locale` service (`LocaleRuntime.subscribe`, the LocaleFace pair the host
+ * installs for continuous render refresh) rather than only a plugin-local broadcast: the browser's own
+ * Language row calls `setLocale`, which reaches components only through that subscription. The plugin
+ * broadcast (`dsh-bricks:locale-changed`) is *also* observed, because a stubbed service without
+ * `subscribe` still has to repaint.
+ *
+ * Returns the revision counter. A renderer without effects (react-dom/server, SSR) and a host without
+ * `window` degrade to a constant — never an error.
+ */
+export function useLocaleRevision(source?: LocaleSourceLike | null): number {
+  // The counter lives in a ref, not in state: `getSnapshot` must return the value *currently* observed,
+  // and a state setter would only expose it one render later (the classic uSES cache-mismatch loop).
+  const counter = React.useRef(0);
+  const subscribe = React.useCallback(
+    (listener: () => void): (() => void) => createLocaleSubscription(counter, source)(listener),
+    [source],
+  );
+  return React.useSyncExternalStore(
+    subscribe,
+    () => counter.current,
+    // No service during a server render: one stable value, so the snapshot never "changes" spuriously.
+    () => 0,
+  );
 }
 
 /**

@@ -118,13 +118,16 @@ describe('criterion 2 — layered bands and the Siblings Wing', () => {
 });
 
 describe('criterion 2 — internal edges and cross-boundary dashed edges', () => {
-  it('renders the connectable/edge plumbing declaration for every blueprint edge', () => {
+  it('declares the edge layer seat and one consume port per brick (routing is asserted in edge-routing.test.ts)', () => {
     // The SVG layer needs measured boxes, which a server render has none of; the *routing* rules are
     // unit-tested in edge-routing.test.ts. Here we assert the canvas declares the edge layer's seat and
     // that legal drag targets are the strict-lower set.
     const markup = renderCanvas();
     assert.match(markup, /data-testid="canvas-bands"/);
     assert.match(markup, /data-testid="port-out-api-gateway"/, 'each brick exposes a consume port');
+    // "For every blueprint edge" needs an assertion of its own: the cross-boundary edge targets the
+    // sibling, and the internal edge targets a brick — both are exercised by the routing suite.
+    assert.equal(countTestId(markup, 'port-out-api-gateway'), 1);
   });
 });
 

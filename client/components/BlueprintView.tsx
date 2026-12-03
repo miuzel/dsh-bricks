@@ -27,13 +27,27 @@ import { InspectorDrawer, type Selection } from './InspectorDrawer.tsx';
 import { IntegrationPanel } from './IntegrationPanel.tsx';
 import { HeaderBadge } from './HeaderBadge.tsx';
 import { badgeCounts, indexBlueprint, type NodeRef } from '../canvas-model.ts';
-import { useEvents, useStore, navigateToSupervisor, type UiWorkspaceLike, type NavigationResult } from '../hooks.ts';
+import {
+  navigateToSupervisor,
+  useEvents,
+  useLocaleRevision,
+  useStore,
+  type LocaleSourceLike,
+  type NavigationResult,
+  type UiWorkspaceLike,
+} from '../hooks.ts';
 import { computeTidyOrder } from '../canvas-model.ts';
 
 export interface BlueprintViewProps {
   readonly store: BricksStore;
   readonly api: BricksApi;
   readonly t: TranslateFn;
+  /**
+   * The live i18n runtime. The host injects `t` as a *function prop* and never re-renders an
+   * already-mounted view, so the view must subscribe the locale service itself (review finding B2).
+   * Optional: a caller that renders with a fixed translator simply gets that translator back.
+   */
+  readonly i18n?: LocaleSourceLike | null;
   readonly uiWorkspace?: UiWorkspaceLike | null;
   /** `conversation` (full view) or `sidebar` (narrow tab) — only affects chrome width, not features. */
   readonly host?: 'conversation' | 'sidebar' | string;
@@ -42,9 +56,13 @@ export interface BlueprintViewProps {
 }
 
 export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
-  const { store, api, t } = props;
+  const { store, api } = props;
   const state = useStore(store);
   useEvents(store, true);
+  // Every child below receives this `t`, so re-rendering *this* component is what re-translates the
+  // whole mounted tree. The revision is a render dependency; `i18n.t` is a live getter.
+  useLocaleRevision(props.i18n ?? null);
+  const t = props.i18n?.t ?? props.t;
 
   const [tab, setTab] = React.useState<'canvas' | 'integration'>('canvas');
   const [selection, setSelection] = React.useState<Selection>(null);

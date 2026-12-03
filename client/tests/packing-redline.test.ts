@@ -171,6 +171,36 @@ describe('criterion 1 — packing red-lines', () => {
 });
 
 describe('mount contract', () => {
+  it('keeps SSE_EVENT_TYPES in sync with the host\'s emitted event union (the comment claims this)', () => {
+    // `client/api.ts` documents that this list is "kept in sync by the packing-redline test". Before this
+    // assertion existed that was only a promise; a host that added an event type would silently stop
+    // refreshing the view. Both sides are read from source: the host's union is the truth, the client's
+    // list is what it subscribes to.
+    const host = readFileSync(join(ROOT, 'host', 'service.ts'), 'utf8');
+    const unionBlock = /export interface BricksServiceEvent \{[\s\S]*?readonly type:([\s\S]*?);\n/.exec(host);
+    assert.ok(unionBlock !== null, 'host/service.ts must still declare the BricksServiceEvent type union');
+    const hostTypes = [...unionBlock[1]!.matchAll(/'([^']+)'/g)].map((match) => match[1]!).sort();
+    assert.ok(hostTypes.length > 0, 'the union must not be empty');
+
+    const client = readFileSync(join(ROOT, 'client', 'api.ts'), 'utf8');
+    const listBlock = /export const SSE_EVENT_TYPES = \[([\s\S]*?)\] as const;/.exec(client);
+    assert.ok(listBlock !== null, 'client/api.ts must still export SSE_EVENT_TYPES');
+    const clientTypes = [...listBlock[1]!.matchAll(/'([^']+)'/g)].map((match) => match[1]!);
+    // The two protocol frames are client-only: the host sends them by literal in the SSE handler.
+    const protocol = new Set(['hello', 'retry']);
+    const domain = clientTypes.filter((type) => !protocol.has(type)).sort();
+
+    assert.deepEqual(
+      domain,
+      hostTypes,
+      'every host event type must be subscribed to, and no subscription may name a type the host never sends',
+    );
+    // Guard the reverse direction explicitly: a protocol frame the host does not send must not be invented.
+    const hostSendsProtocol = ['hello', 'retry'].filter((frame) =>
+      new RegExp(`send\\('${frame}'`).test(readFileSync(join(ROOT, 'host', 'http.ts'), 'utf8')));
+    assert.deepEqual(hostSendsProtocol.sort(), ['hello', 'retry'], 'hello/retry must really be sent by host/http.ts');
+  });
+
   it('hard-injects only slots + sessions, probing every optional capability', async () => {
     const mod = loadBundleWithFakeRequire();
     assert.deepEqual([...mod.inject].sort(), ['sessions', 'slots'], 'locale/uiWorkspace/sidebarRightTabs must never be hard injects');

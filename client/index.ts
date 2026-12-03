@@ -29,10 +29,16 @@
 import * as React from 'react';
 import { BricksApi } from './api.ts';
 import { BricksStore, createStore } from './store.ts';
-import { createI18nRuntime, I18N_NAMESPACE, type I18nRuntime, type LocaleServiceLike } from './i18n.ts';
+import {
+  createI18nRuntime,
+  I18N_NAMESPACE,
+  type I18nRuntime,
+  type LocaleServiceLike,
+  type TranslateFn,
+} from './i18n.ts';
 import { BlueprintView } from './components/BlueprintView.tsx';
 import { HeaderBadge, SessionRowMarker } from './components/HeaderBadge.tsx';
-import { probeUiWorkspace, useStore, type UiWorkspaceLike } from './hooks.ts';
+import { probeUiWorkspace, useLocaleRevision, useStore, type LocaleSourceLike, type UiWorkspaceLike } from './hooks.ts';
 import { badgeCounts } from './canvas-model.ts';
 
 export const PLUGIN_NAME = 'dsh-bricks';
@@ -119,6 +125,7 @@ export function resolveWorkspaceFrom(ctx: ClientContextLike, override?: () => st
   return null;
 }
 
+
 export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlugin {
   return {
     name: PLUGIN_NAME,
@@ -138,6 +145,9 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
         }
       };
       const runtime: I18nRuntime = createI18nRuntime(() => localeRef.service, broadcast);
+      // Every mounted surface receives `runtime`, not the bare `t`: the host re-evaluates slot *labels*
+      // on a locale change but never re-renders an already-mounted component, so the component itself
+      // subscribes `runtime.subscribe` (→ `locale.subscribe`) and re-reads `runtime.t` (review B2).
       ctx.inject?.(['locale'], (scope) => {
         const service = probeLocale(scope);
         if (service === null) return undefined;
@@ -146,7 +156,8 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
         // Subscribe only when the service exposes it; a duplicate subscription would double-broadcast.
         if (typeof service.subscribe === 'function') {
           try {
-            return service.subscribe(() => runtime.refresh());
+            const dispose = service.subscribe(() => runtime.refresh());
+            return typeof dispose === 'function' ? (dispose as () => void) : undefined;
           } catch {
             return undefined;
           }
@@ -177,6 +188,7 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
               store,
               api,
               t,
+              i18n: runtime,
               host: typeof props['host'] === 'string' ? (props['host'] as string) : 'conversation',
               uiWorkspace: probeUiWorkspace(ctx),
             }),
@@ -187,7 +199,7 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
       ctx.slots.inject('conversation.session.header.actions', () =>
         ctx.slots.register(
           { name: 'conversation.session.header.actions', id: HEADER_SLOT_ID, order: -8, locale: I18N_NAMESPACE },
-          () => React.createElement(HeaderBadgeConnector, { store, t }),
+          () => React.createElement(HeaderBadgeConnector, { store, t, i18n: runtime }),
         ),
       );
 
@@ -196,7 +208,7 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
         ctx.slots.inject(`sidebar.session.row.${position}`, () =>
           ctx.slots.register(
             { name: `sidebar.session.row.${position}`, id: `${PLUGIN_NAME}-row-${position}`, locale: I18N_NAMESPACE },
-            (props) => React.createElement(SessionRowConnector, { store, t, position, props }),
+            (props) => React.createElement(SessionRowConnector, { store, t, position, props, i18n: runtime }),
           ),
         );
       }
@@ -245,6 +257,7 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
                     store,
                     api,
                     t,
+                    i18n: runtime,
                     host: 'sidebar',
                     uiWorkspace: probeUiWorkspace(scope),
                     ...(typeof props['sessionId'] === 'string' ? { sessionId: props['sessionId'] as string } : {}),
@@ -253,15 +266,7 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
             own(sidebarSlots.inject('sidebar.right.pane.tab.title', () =>
               sidebarSlots.register(
                 { name: 'sidebar.right.pane.tab.title', key: SIDEBAR_TAB_ID },
-                () =>
-                  React.createElement(
-                    React.Fragment,
-                    null,
-                    React.createElement(BricksTabIcon, { size: 16 }),
-                    React.createElement('span', {
-                      style: { paddingRight: 30, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-                    }, t('sidebar.tab.title')),
-                  ),
+                () => React.createElement(SidebarTabTitle, { t, i18n: runtime }),
               )));
           } catch {
             // id/kind collision or a registry explosion: the sidebar simply has no tab. Never fatal.
@@ -295,10 +300,34 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
   };
 }
 
+/**
+ * The right-sidebar tab title.
+ *
+ * Its own component (rather than an inline `Fragment`) because a locale switch has to re-render it: the
+ * host hands the title seat a render callback it does **not** call again, so the title owns a locale
+ * subscription like every other mounted surface.
+ */
+function SidebarTabTitle(props: {
+  readonly t: TranslateFn;
+  readonly i18n?: LocaleSourceLike | null;
+}): React.ReactElement {
+  useLocaleRevision(props.i18n ?? null);
+  const t = props.i18n?.t ?? props.t;
+  return React.createElement(
+    React.Fragment,
+    null,
+    React.createElement(BricksTabIcon, { size: 16 }),
+    React.createElement('span', {
+      style: { paddingRight: 30, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+    }, t('sidebar.tab.title')),
+  );
+}
+
 /** Header badge wired to the shared store (the view owns the stream; the badge only reads). */
 function HeaderBadgeConnector(props: {
   readonly store: BricksStore;
-  readonly t: (key: string, params?: Readonly<Record<string, string | number>>) => string;
+  readonly t: TranslateFn;
+  readonly i18n?: LocaleSourceLike | null;
 }): React.ReactElement | null {
   const state = useStore(props.store);
   const counts = badgeCounts({
@@ -307,13 +336,14 @@ function HeaderBadgeConnector(props: {
     pendingApprovals: state.data?.pendingApprovals ?? [],
     pendingQuestions: state.data?.pendingQuestions ?? [],
   });
-  return React.createElement(HeaderBadge, { counts, role: null, t: props.t });
+  return React.createElement(HeaderBadge, { counts, role: null, t: props.t, i18n: props.i18n ?? null });
 }
 
 /** Session-row marker wired to the shared store. */
 function SessionRowConnector(props: {
   readonly store: BricksStore;
-  readonly t: (key: string, params?: Readonly<Record<string, string | number>>) => string;
+  readonly t: TranslateFn;
+  readonly i18n?: LocaleSourceLike | null;
   readonly position: 'leading' | 'trailing';
   readonly props: Record<string, unknown>;
 }): React.ReactElement | null {
@@ -331,6 +361,7 @@ function SessionRowConnector(props: {
     role,
     approvals,
     t: props.t,
+    i18n: props.i18n ?? null,
   });
 }
 
@@ -355,4 +386,3 @@ function probeLocale(scope: unknown): LocaleServiceLike | null {
   }
   return null;
 }
-

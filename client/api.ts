@@ -305,7 +305,13 @@ export class BricksApi {
   }
 }
 
-/** Every `event:` name `host/http.ts` can push (kept in sync by the packing-redline test). */
+/**
+ * Every `event:` name `host/http.ts` can push.
+ *
+ * Machine-checked against `BricksServiceEvent['type']` in `host/service.ts` by the "SSE_EVENT_TYPES in
+ * sync" case in `packing-redline.test.ts` — that assertion, not this comment, is what keeps the two
+ * halves honest. `hello` / `retry` are protocol frames the host sends by literal, not domain events.
+ */
 export const SSE_EVENT_TYPES = [
   'state/changed',
   'blueprint/changed',

@@ -21,17 +21,22 @@ import type { BadgeCounts } from '../canvas-model.ts';
 import type { TranslateFn } from '../i18n.ts';
 import { Chip } from '../ui.tsx';
 import { FONT, SPACE, TOKENS } from '../theme.ts';
+import { useLocaleRevision, type LocaleSourceLike } from '../hooks.ts';
 
 export interface HeaderBadgeProps {
   readonly counts: BadgeCounts;
   readonly role: 'master' | 'brick' | null;
   readonly t: TranslateFn;
+  /** Live i18n runtime; the badge is mounted in *another plugin's* chrome and must follow the language. */
+  readonly i18n?: LocaleSourceLike | null;
   readonly onApproveJump?: () => void;
   readonly onOpenView?: () => void;
 }
 
 export function HeaderBadge(props: HeaderBadgeProps): React.ReactElement | null {
-  const { counts, t } = props;
+  useLocaleRevision(props.i18n ?? null);
+  const { counts } = props;
+  const t = props.i18n?.t ?? props.t;
   const empty = counts.approvals === 0 && counts.proposals === 0 && counts.drifted === 0 && props.role === null;
   if (empty) return null;
   return React.createElement(
@@ -84,13 +89,16 @@ export function SessionRowMarker(props: {
   readonly role: 'master' | 'brick' | null;
   readonly approvals: number;
   readonly t: TranslateFn;
+  readonly i18n?: LocaleSourceLike | null;
 }): React.ReactElement | null {
+  useLocaleRevision(props.i18n ?? null);
   if (props.position !== 'leading' && props.position !== 'trailing') return null;
   if (props.role === null && props.approvals === 0) return null;
+  const t = props.i18n?.t ?? props.t;
   const dot = React.createElement('span', {
     'data-testid': `session-row-${props.position}`,
     'data-role': props.role ?? 'none',
-    title: props.role === null ? undefined : props.t(props.role === 'master' ? 'header.master' : 'header.brick'),
+    title: props.role === null ? undefined : t(props.role === 'master' ? 'header.master' : 'header.brick'),
     style: {
       display: 'inline-block',
       width: 6,
