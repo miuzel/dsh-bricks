@@ -375,12 +375,19 @@ if (summary.total !== 16.00) fail('ledger-engine summarize expected 16.00, got '
 if (summary.count !== 3) fail('ledger-engine count expected 3, got ' + summary.count);
 
 const fxUrl = process.env.FX_GATEWAY_URL;
-if (fxUrl) {
+// When this structure declares a Sibling WITH a local-server mock, sibling_mode 'mock' means the
+// engine must have started that mock AROUND this command and injected its address. A missing
+// endpoint is then a hard failure - this pins the mock-lifecycle fix (the defect was that mock mode
+// never started the mock here, so the FX half was always silently skipped).
+let fx = 'skipped';
+if (EXPECTS_FX) {
+  if (!fxUrl) fail('FX_GATEWAY_URL was not injected into integration.verify_cmd (mock mode must start the Sibling mock)');
   const { quote } = await import('./integration/vendor/ledger-cli/index.mjs');
   const rate = await quote('USD', 'EUR');
   if (rate !== 0.92) fail('ledger-cli fx quote expected 0.92, got ' + rate);
+  fx = 'checked ' + rate;
 }
-console.log('integration ok: total=' + summary.total + ' fx=' + (fxUrl ? 'checked' : 'skipped'));
+console.log('integration ok: total=' + summary.total + ' fx=' + fx);
 `;
 
 /** Every file that belongs in the Master Repo top level (not the per-brick sub-repos). */
@@ -391,7 +398,12 @@ export function ledgerMasterFiles(
   const files: Record<string, string> = {};
   for (const [rel, content] of Object.entries(ledgerSpecFiles(blueprint))) files[rel] = content;
   files['contract-verify.mjs'] = CONTRACT_VERIFY_SOURCE;
-  if (options.integrationVerify !== false) files['verify-integration.mjs'] = INTEGRATION_VERIFY_SOURCE;
+  if (options.integrationVerify !== false) {
+    // Zero-Sibling / mock-less-Sibling structures genuinely have no endpoint_env to inject, so
+    // they assert the negative half instead of demanding an address nothing could have supplied.
+    const expectsFx = blueprint.siblings.some((s) => s.mock !== undefined);
+    files['verify-integration.mjs'] = INTEGRATION_VERIFY_SOURCE.replaceAll('EXPECTS_FX', expectsFx ? 'true' : 'false');
+  }
   return files;
 }
 

@@ -1441,6 +1441,12 @@ export interface IntegrateResult {
   readonly lockPath: string | null;
   readonly verify: VerifyReport | null;
   readonly mockLeakFindings: readonly MockLeakFinding[];
+  /**
+   * Mocks started **around `integration.verify_cmd`** (separate from the ones `verifyContracts()`
+   * starts for the gate). `[]` when no Sibling declares a mock or in `live` mode — "not
+   * applicable", never a fabricated record.
+   */
+  readonly integrationMocks: readonly MockProcessInfo[];
   readonly integrationVerifyExitCode: number | null;
   readonly summary: string;
   readonly reportPath: string | null;
@@ -1625,6 +1631,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     lockPath: null,
     verify: null,
     mockLeakFindings: [] as readonly MockLeakFinding[],
+    integrationMocks: [] as readonly MockProcessInfo[],
     integrationVerifyExitCode: null,
     reportPath: null,
   } satisfies Partial<IntegrateResult>;
@@ -1817,9 +1824,40 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
 
   // ---- integration.verify_cmd inside integration/ ---------------------------------
   let integrationVerifyExitCode: number | null = null;
+  const integrationMocks: MockProcessInfo[] = [];
   const verifyCmd = blueprint.integration?.verify_cmd;
   if (options.runIntegrationVerify !== false && verifyCmd && verifyCmd.length > 0) {
-    const run = await runIntegrationVerifyCommand({ rootDir, blueprint, command: verifyCmd, siblingMode, now: nowMs });
+    let run: IntegrationVerifyRun;
+    try {
+      run = await runIntegrationVerifyCommand({
+        rootDir,
+        blueprint,
+        command: verifyCmd,
+        siblingMode,
+        now: nowMs,
+        ...(options.readyTimeoutMs !== undefined ? { readyTimeoutMs: options.readyTimeoutMs } : {}),
+        reportMocks: (started) => {
+          integrationMocks.push(...started);
+        },
+      });
+    } catch (err) {
+      // A Sibling mock that never became healthy (or a mock dir that vanished between the gate and
+      // here) refuses the integration as a first-class failure instead of escaping as a crash. The
+      // mocks already started were reaped by `runIntegrationVerifyCommand`'s `finally`.
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ...base,
+        verify,
+        ok: false,
+        bricks: outcomes,
+        failures: [
+          fail('MOCK_NOT_VERIFIED', 'integration.verify_cmd', `could not prepare the integration environment: ${message}`),
+        ],
+        integrationMocks,
+        integrationVerifyExitCode,
+        summary: 'integration refused: integration.verify_cmd could not run',
+      };
+    }
     integrationVerifyExitCode = run.exitCode;
     if (run.exitCode !== 0) {
       return {
@@ -1834,6 +1872,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
             `"${verifyCmd}" exited ${run.exitCode}${run.stderr.trim() ? `: ${run.stderr.trim().split('\n').slice(-3).join(' | ')}` : ''}`,
           ),
         ],
+        integrationMocks,
         integrationVerifyExitCode,
         summary: 'integration refused: integration.verify_cmd failed',
       };
@@ -1874,6 +1913,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     lockPath,
     verify,
     mockLeakFindings: [],
+    integrationMocks,
     integrationVerifyExitCode,
     summary: `integrated ${outcomes.length} brick(s) (${siblingMode} mode${release ? ', release' : ''}); lock written to ${lockPath}`,
     reportPath,
@@ -1931,18 +1971,71 @@ interface IntegrationVerifyRun {
  * real test harness usually lives in `tests/` next to the root `package.json`). Rather than guess,
  * we run it at the root when `integration/` has no `package.json`, and inside `integration/` when
  * it does — the two layouts that actually occur.
+ *
+ * ## Sibling mocks are started *around this command*
+ *
+ * Under `sibling_mode: 'mock'` (DESIGN.md §8.3.1 / §717) the assembled product is exercised with
+ * the Sibling mocks standing in for the real systems — that is the entire point of the mode, and
+ * it is not a side effect of the contract gate. `verifyContracts()` starts mocks for its own
+ * contract checks and reaps them before this function runs, so relying on it would leave this
+ * child process with no `endpoint_env` at all (the original defect: a consumer brick that can only
+ * address a Sibling through `endpoint_env` had nowhere to send its request, so a genuinely
+ * end-to-end check was impossible and the suite had to skip it).
+ *
+ * The lifecycle is therefore owned here and mirrors the contract path exactly: start → healthcheck
+ * (inside `startSiblingMock`) → merge `handle.env` into the child's environment → run → reap. The
+ * `finally` reaps on **every** exit path, including a failed or throwing `verify_cmd`, so a red
+ * integration never leaks a listening mock into the next run.
+ *
+ * Mocks stay strictly opt-in per Sibling: a Sibling declaring no `mock` contributes nothing, a
+ * Structure with no Siblings never spawns anything, and `live` mode deliberately starts none.
  */
 async function runIntegrationVerifyCommand(input: {
   readonly rootDir: string;
   readonly blueprint: Blueprint;
   readonly command: string;
   readonly siblingMode: VerifyMode;
+  readonly readyTimeoutMs?: number | undefined;
   readonly now: () => number;
+  /** Called once in `finally` with the mocks that were started, on every exit path. */
+  readonly reportMocks?: ((mocks: readonly MockProcessInfo[]) => void) | undefined;
 }): Promise<IntegrationVerifyRun> {
   const integrationDir = pathIn(input.rootDir, input.blueprint.integration?.entry ?? BRICKS_PATHS.integration);
   const cwd = existsSync(join(integrationDir, 'package.json')) ? integrationDir : input.rootDir;
-  const result = runCommand(input.command, { cwd, now: input.now });
-  return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+  const handles: MockHandle[] = [];
+  // Filled in the `finally` from `handle.info()`, which re-probes the OS (`kill(pid, 0)`): a mock
+  // that survived its own close shows up as `alive: true` rather than being quietly forgotten.
+  const mocks: MockProcessInfo[] = [];
+  try {
+    if (input.siblingMode === 'mock') {
+      for (const sibling of input.blueprint.siblings) {
+        if (sibling.mock === undefined) continue; // mock-less sibling: nothing to start (by design)
+        const handle = await startSiblingMock({
+          rootDir: input.rootDir,
+          sibling,
+          now: input.now,
+          ...(input.readyTimeoutMs !== undefined ? { readyTimeoutMs: input.readyTimeoutMs } : {}),
+        });
+        handles.push(handle);
+      }
+    }
+
+    const env: Record<string, string> = {};
+    for (const handle of handles) Object.assign(env, handle.env);
+
+    const result = runCommand(input.command, { cwd, env, now: input.now });
+    return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+  } finally {
+    // Reverse start order: the last mock started is the first reaped.
+    for (const handle of [...handles].reverse()) {
+      // Recorded *before* the close on purpose: `close()` is bound to the success path, so the
+      // pre-close info() is the only place the mock's pid/endpoint survive a failed reap for the
+      // caller to inspect. `close()` still runs unconditionally.
+      mocks.push(handle.info());
+      await handle.close();
+    }
+    input.reportMocks?.(mocks);
+  }
 }
 
 function buildLockSnapshot(input: {

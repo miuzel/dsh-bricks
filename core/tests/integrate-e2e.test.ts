@@ -139,6 +139,38 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     assert.equal(alive, false, 'the FX mock must not outlive the verification');
   });
 
+  it('starts the Sibling mock around integration.verify_cmd (not only around contract verification)', async () => {
+    const { root } = prepare();
+    const result = await integrate({ rootDir: root });
+    assert.equal(result.ok, true, JSON.stringify(result.failures));
+
+    // The verify command's FX half is mandatory in this fixture, so exit 0 already proves the
+    // endpoint was injected. The records below say WHO supplied it and whether it was reaped.
+    assert.equal(result.integrationMocks.length, 1);
+    const mock = result.integrationMocks[0]!;
+    assert.equal(mock.siblingId, 'fx-gateway');
+    assert.equal(mock.endpointEnv, 'FX_GATEWAY_URL');
+    assert.match(String(mock.endpointUrl), /^http:\/\/127\.0\.0\.1:\d+\/health$/);
+    assert.ok(mock.pid !== null);
+
+    // Reaped on the success path: asserted against the OS, not against the engine's bookkeeping.
+    let alive = true;
+    try {
+      process.kill(mock.pid!, 0);
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, `integration mock pid ${mock.pid} outlived the integration`);
+  });
+
+  it('reports no integration mocks when the Sibling declares none', async () => {
+    // A mock-less Sibling must not acquire a process just because the mode is 'mock'.
+    const { root } = prepare({ scenario: 'mockless' });
+    const result = await integrate({ rootDir: root });
+    assert.equal(result.ok, true, JSON.stringify(result.failures));
+    assert.deepEqual(result.integrationMocks, []);
+  });
+
   it('a formal release integrates the same way and records release:true', async () => {
     const { root } = prepare();
     const result = await integrate({ rootDir: root, release: true });

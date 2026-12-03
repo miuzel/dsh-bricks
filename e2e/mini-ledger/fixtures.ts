@@ -603,41 +603,58 @@ if (!rejected) fail('post() accepted an UNBALANCED transaction');
 
 // --- L2 ledger-cli: the Sibling is addressed ONLY through endpoint_env ----------------------
 //
-// REPORTED GAP (not worked around here): brick_integrate accepts sibling_mode: 'mock' but never
-// starts the mock around this command - startSiblingMock() is only called by verifyContracts().
-// So under the documented mock mode this process receives NO FX_GATEWAY_URL, and a genuinely
-// end-to-end FX assertion is impossible today. The honest checks are therefore:
-//   * when the endpoint IS injected (live mode, or a future mock-lifecycle fix) → assert real rates;
-//   * always → assert the wiring is env-based, i.e. the artifact has no hard-coded mock URL.
+// This is the assertion that pins the fix for the "mock mode never runs the mock" defect: under
+// sibling_mode 'mock' the engine must start the FX mock AROUND integration.verify_cmd and
+// inject its address as FX_GATEWAY_URL. So an absent endpoint is now a hard failure, not a skip.
+// The rates below are the mock's own published figures, so a green run proves the mounted
+// ledger-cli really called a live local server and the consolidation really used its rates.
+//
+// EXPECTS_FX is substituted per structure at generation time: the internal-only scenario declares
+// no Sibling at all, and a Structure with no Sibling has no endpoint_env to inject. That case still
+// asserts the negative half - no endpoint, and the CLI refuses to invent a rate.
 const cli = await import('./integration/vendor/ledger-cli/index.mjs');
 const fxUrl = process.env.FX_GATEWAY_URL;
 
-let fxChecked = 'skipped';
+if (EXPECTS_FX && (!fxUrl || fxUrl.trim() === '')) {
+  fail('FX_GATEWAY_URL was not injected into integration.verify_cmd (mock mode must start the Sibling mock)');
+}
+if (!EXPECTS_FX && fxUrl) fail('a Sibling endpoint was injected into a structure that declares no Sibling');
+
+// With no Sibling the CLI must fail loudly rather than silently invent a rate.
+if (!EXPECTS_FX) {
+  let refused = false;
+  try {
+    cli.fxEndpoint();
+  } catch {
+    refused = true;
+  }
+  if (!refused) fail('ledger-cli resolved an FX endpoint with no FX_GATEWAY_URL');
+}
+
 const transactions = [
   { amount: '100.00', currency: 'USD' },
   { amount: '50.00', currency: 'EUR' },
   { amount: '20.00', currency: 'GBP' },
 ];
 
-if (fxUrl && fxUrl.trim() !== '') {
-  const rates = await cli.ratesTo('USD', ['EUR', 'GBP']);
+let fxSummary = null;
+let rates = {};
+if (EXPECTS_FX) {
+  // Real FX consolidation through the mock: the rates come back over HTTP, not from a fixture.
+  rates = await cli.ratesTo('USD', ['EUR', 'GBP']);
   if (rates['EUR->USD'] !== 1.09) fail('EUR->USD rate mismatch: ' + rates['EUR->USD']);
   if (rates['GBP->USD'] !== 1.27) fail('GBP->USD rate mismatch: ' + rates['GBP->USD']);
-  const summary = engine.summarizeIn(transactions, 'USD', rates);
+  fxSummary = engine.summarizeIn(transactions, 'USD', rates);
   // 100.00 + 50.00*1.09 (=54.50) + 20.00*1.27 (=25.40) = 179.90
-  if (summary.minor !== 17990) fail('consolidated total expected 17990 minor units, got ' + summary.minor);
-  if (summary.major !== 179.9) fail('consolidated major total expected 179.9, got ' + summary.major);
-  fxChecked = 'checked';
-}
+  if (fxSummary.minor !== 17990) fail('consolidated total expected 17990 minor units, got ' + fxSummary.minor);
+  if (fxSummary.major !== 179.9) fail('consolidated major total expected 179.9, got ' + fxSummary.major);
 
-// Without an endpoint the CLI must fail loudly rather than silently invent a rate.
-let refused = false;
-try {
-  cli.fxEndpoint();
-} catch {
-  refused = true;
+  // The wiring stays env-based: the address the artifact resolved IS the injected one, so no
+  // hard-coded mock URL is being used.
+  if (cli.fxEndpoint() !== fxUrl.replace(/\\/health$/, '')) {
+    fail('ledger-cli resolved an endpoint other than the injected FX_GATEWAY_URL: ' + cli.fxEndpoint());
+  }
 }
-if (!refused && fxChecked === 'skipped') fail('ledger-cli resolved an FX endpoint with no FX_GATEWAY_URL');
 
 // --- single-currency consolidation is still a real end-to-end check here --------------------
 const single = engine.summarizeIn(
@@ -653,7 +670,22 @@ if (single.minor !== 12550) fail('single-currency total expected 12550, got ' + 
 // --- production artifacts must not be able to reach a mock ---------------------------------
 if (typeof cli.fxEndpoint !== 'function') fail('ledger-cli does not expose fxEndpoint()');
 
-console.log('integration ok: total=' + single.major + ' ' + single.currency + '; fx=' + fxChecked);
+// Leave a durable trace of the FX work for the E2E assertions: the rates actually fetched over
+// HTTP and the consolidation computed from them. Written OUTSIDE integration/ on purpose — that
+// tree is the shipped mount and must stay free of any local endpoint, so the leak audit would
+// rightly reject a beacon placed there.
+import { writeFileSync } from 'node:fs';
+if (EXPECTS_FX) {
+  writeFileSync(
+    'fx-beacon.json',
+    JSON.stringify({ fxUrl: fxUrl, rates: rates, minor: fxSummary.minor, major: fxSummary.major }, null, 2) + '\\n',
+  );
+}
+
+console.log(
+  'integration ok: total=' + single.major + ' ' + single.currency +
+  '; fx=' + (fxSummary ? fxSummary.major + ' USD' : 'n/a (no sibling)'),
+);
 process.exit(0);
 `;
 
@@ -668,7 +700,13 @@ export function masterFiles(blueprint: Blueprint, options: MasterFileOptions = {
   const files: Record<string, string> = specFiles(blueprint);
   if (options.specOverrides !== undefined) Object.assign(files, options.specOverrides);
   files['contract-verify.mjs'] = CONTRACT_VERIFY_SOURCE;
-  if (options.integrationVerify !== false) files['verify-integration.mjs'] = INTEGRATION_VERIFY_SOURCE;
+  if (options.integrationVerify !== false) {
+    // The verifier knows whether this structure owes an FX check, so the internal-only scenario
+    // asserts the negative half (no endpoint, CLI refuses) instead of demanding an endpoint that
+    // nothing could possibly have injected.
+    const expectsFx = blueprint.siblings.some((sibling) => sibling.id === SIBLING_FX && sibling.mock !== undefined);
+    files['verify-integration.mjs'] = INTEGRATION_VERIFY_SOURCE.replaceAll('EXPECTS_FX', expectsFx ? 'true' : 'false');
+  }
   // Mock files follow the BLUEPRINT, not an independent flag: a structure that declares no Sibling
   // must not be handed a `mocks/` tree, or the "zero-Sibling is genuinely optional" case would be
   // tested against a fixture that silently reintroduced one.
