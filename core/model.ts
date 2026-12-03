@@ -129,6 +129,14 @@ export interface BrickSource {
   readonly registry: BrickSourceRegistry;
   readonly ref: string;
   readonly integrity?: string;
+  /**
+   * Provenance written by `brick_import_brick` (DESIGN.md §8.2), optional so a hand-written node
+   * stays valid: the contract spec paths this import brought in. Packing an imported brick again
+   * uses it to leave contracts that pre-existed the import out of the new package.
+   */
+  readonly imported_contract_specs?: readonly string[];
+  /** `payload/` content digest recorded at import time. */
+  readonly payload_sha256?: string;
 }
 
 export interface BrickDelivery {
@@ -344,6 +352,22 @@ function readOptionalString(
     return undefined;
   }
   return val;
+}
+
+/** Optional list of non-empty strings; a wrong shape is a diagnostic, not a silent drop. */
+function readOptionalStringArray(
+  obj: Record<string, unknown>,
+  key: string,
+  path: string,
+  diagnostics: ValidationDiagnostic[],
+): string[] | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (!Array.isArray(val) || val.some((item) => typeof item !== 'string' || item.trim().length === 0)) {
+    addError(diagnostics, 'INVALID_FIELD_TYPE', path, `Optional field "${key}" must be an array of non-empty strings.`);
+    return undefined;
+  }
+  return [...(val as string[])];
 }
 
 function readRequiredEnum<T extends string>(
@@ -792,11 +816,25 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
             `${itemPath}.source.integrity`,
             diagnostics,
           );
+          const importedSpecs = readOptionalStringArray(
+            rawSource,
+            'imported_contract_specs',
+            `${itemPath}.source.imported_contract_specs`,
+            diagnostics,
+          );
+          const payloadSha = readOptionalString(
+            rawSource,
+            'payload_sha256',
+            `${itemPath}.source.payload_sha256`,
+            diagnostics,
+          );
           if (registry && ref) {
             source = {
               registry,
               ref,
               ...(integrity !== undefined ? { integrity } : {}),
+              ...(importedSpecs !== undefined ? { imported_contract_specs: importedSpecs } : {}),
+              ...(payloadSha !== undefined ? { payload_sha256: payloadSha } : {}),
             };
           }
         }

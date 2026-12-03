@@ -32,11 +32,11 @@ Contracts (frozen): money-core/money, ledger-engine/posting, ledger-cli/report, 
 `mocks/` from the blueprint rather than from a flag — so a structure with no Sibling genuinely has
 no `mocks/` directory. That is the "Sibling and Mock are optional" comparison case.
 
-## Coverage map (goal's 8 loops → files)
+## Coverage map (goal loops → files)
 
 | # | Closed loop | File | Notes on the negative controls |
 |---|---|---|---|
-| ① | `brick_init` + `brick_claim_master` | `loop1-init-claim.test.ts` | tool surface is exactly 19; no User-Only tool anywhere |
+| ① | `brick_init` + `brick_claim_master` | `loop1-init-claim.test.ts` | tool surface is exactly the documented catalogue (22 since Phase 4); no User-Only tool anywhere |
 | ② | Layering / boundary hard interception | `loop2-layering.test.ts` | same-layer, upward, sibling-as-source, self-loop, undeclared endpoint, illegal cross-layer move, stale CAS — each asserted for **zero side effects** (byte-identical blueprint + unchanged event log) |
 | ③ | CAS + User-Only approval | `loop3-cas-user-only.test.ts` | tool-path vs HTTP-path concurrency; approval exists only as an HTTP route |
 | ④ | Contract-before-dispatch / drift | `loop4-contracts-drift.test.ts` | dispatch refused while draft (no directive, no wake-up); breaking spec change → `drifted` + Mock invalidation |
@@ -45,6 +45,7 @@ no `mocks/` directory. That is the "Sibling and Mock are optional" comparison ca
 | ⑦ | Sibling Mock self-containment | `loop7-mock-lifecycle.test.ts` | real process asserted dead via `kill(pid,0)`; failing conformance and crashing `start_cmd` both go red |
 | ⑧ | Deterministic integration | `loop8-integration.test.ts` | dirty / drifted / hash-mismatch / mock-leak refusals write nothing; determinism compared across two runs; top-level `scripts/` run with plain Node |
 
+| ⑨ | Cross-project reuse (pack → publish → import) | `loop9-cross-project.test.ts` | a publish **request** pushes nothing; non-user approvers refused at service **and** engine; tampered tarball refused with zero side effects; imported node cannot be rewritten **or** deleted through either caller; consumer `brick_integrate` proves the imported payload is usable code |
 Each loop also carries its **positive** half, so a suite that "passes" by refusing everything cannot
 be green.
 
@@ -66,6 +67,21 @@ test was rewritten so the target rule is the only one that can reject.
 | mock-leak audit neutered | red (1) |
 | drift propagation disabled | red (1) |
 | CAS — **both** layers removed | red (3) |
+
+Phase-4 route (g-007) — the same method, each mutation verified to turn the suite red:
+
+| Mutation | Suite | Result |
+|---|---|---|
+| `SHA256SUMS` per-member digest comparison disabled | core | red (1) — initially **green**, which exposed a missing test (no control tampered a payload while leaving the sums file intact); the case was added and re-verified |
+| "member not covered by `SHA256SUMS`" check disabled | core | red (1) |
+| `assertUserActor` removed from engine `approvePublish` | core+host+e2e | red (1) |
+| `assertUserActor` removed from service `approvePublishRequest` | host | red (1) — also initially **green**; the service gate now has its own test that distinguishes it from the engine gate |
+| `assertImportReadOnly` removed from `applyChange` | host+e2e | red (2) |
+| archive member-path safety check disabled | core | red (1) |
+| archive member sort removed | core | red (1) |
+
+The two "initially green" rows are the point of running them: each mutation found a hole in the
+tests, not in the code, and each hole is now closed by an added assertion.
 
 The CAS row is deliberate: CAS is enforced twice (once in `submitBlueprintChange`, once under the
 lock in `writeBlueprint`). Removing only one layer still refuses the write, which is
@@ -93,6 +109,16 @@ This suite reports defects it cannot fix within its own scope; they are fixed in
    `startSiblingMock` is only called by `verifyContracts`, so the integration test receives no
    `FX_GATEWAY_URL`. DESIGN §8.3.1 / §717 say it should. The verifier therefore asserts the FX path
    *when* the env is present and always asserts the env-based wiring, instead of pretending.
+3. **`parseBrick` silently dropped `source`** (`host/tools.ts`).
+   **Fixed in g-007** (defect found while building loop ⑨). `brick_upsert_brick` re-parsed the
+   brick from model-supplied JSON, and the parser had no `source` case, so *any* round-trip of an
+   `external-published` node erased its pinned `registry`/`ref`/`integrity` — i.e. "rename the
+   imported brick" silently unpinned the dependency. This was pre-existing (it would have hit any
+   caller, not just the new import flow), so it is reported here as a found-and-fixed defect rather
+   than folded silently into the feature. Regression guard:
+   `loop9-cross-project.test.ts › … consumes it read-only from a second` (the positive control that
+   a title edit is still allowed would have failed with the old parser) and
+   `host/tests/pack.test.ts › imports a published brick and refuses to rewrite its pinned source`.
 
 ## Determinism & hermeticity notes
 
@@ -100,6 +126,9 @@ This suite reports defects it cannot fix within its own scope; they are fixed in
   commit shas are a pure function of content.
 - The Mock binds an ephemeral port chosen by the kernel; readiness is decided by its declared
   `healthcheck`, never by assuming a fixed port.
+- Every phase-4 test uses a registry directory **inside** its own temp root, and
+  `assertIsolatedRegistry` refuses any path under the real `~/.dsh-bricks`; a test can therefore not
+  publish into the developer's machine-wide registry by accident.
 - Temp roots are created under the OS temp dir and removed in `after()`. The standalone-script test
   executes `node scripts/*.mjs` with `NODE_PATH` cleared, so it proves independence from the plugin
   rather than from the cwd.

@@ -62,7 +62,9 @@ import {
 import { evaluateContractDispatch, type ContractDispatchReport } from '../core/machine.ts';
 import { diffBlueprints, type BlueprintDiff } from '../core/diff.ts';
 import {
+  assertImportReadOnly,
   assertUserActor,
+  approvePublish,
   BricksError,
   appendNextEvent,
   computeSpecHash,
@@ -74,8 +76,15 @@ import {
   toggleBrickWriteGuard,
   verifyContracts,
   integrate,
+  importBrick,
+  listRegistry,
+  packBrick,
+  resolveRegistryRoot,
   type ExternalSyncReport,
+  type ImportResult,
   type IntegrateResult,
+  type PackResult,
+  type PublishResult,
   type VerifyMode,
   type VerifyReport,
 } from '../core/index.ts';
@@ -210,6 +219,42 @@ export interface ChangeOptions {
 // Actor helpers
 // ---------------------------------------------------------------------------
 
+/** Directory (under `.dsh-brick/packages/`) holding artifacts staged for an approval. */
+export const PUBLISH_REQUESTS_DIR = 'requests';
+
+/** A request to publish one brick version, awaiting a human decision (User-Only gate). */
+export interface PublishRequest {
+  readonly id: string;
+  readonly brick_id: string;
+  readonly version: string;
+  readonly registry: 'local-registry';
+  /** Digest of the exact artifact the human is approving. */
+  readonly artifact_sha256: string;
+  readonly size_bytes: number;
+  readonly contracts: readonly string[];
+  readonly requested_at: string;
+  readonly status: 'pending' | 'approved' | 'rejected';
+  readonly decided_at?: string;
+  readonly decided_by?: string;
+  readonly decision_note?: string;
+}
+
+export interface ImportBrickOptions {
+  readonly brickId: string;
+  readonly layer: string;
+  readonly actor: Actor;
+  readonly version?: string | undefined;
+  readonly integrity?: string | undefined;
+  readonly initialStatus?: 'proposed' | 'active' | 'published' | undefined;
+  readonly localDir?: string | undefined;
+}
+
+/** What the import picker shows: every `<brick-id>` with its published versions. */
+export interface RegistryListing {
+  readonly registryRoot: string;
+  readonly bricks: readonly { readonly brickId: string; readonly versions: readonly string[] }[];
+}
+
 export const MASTER_ACTOR: Actor = { kind: 'master' };
 export const USER_ACTOR: Actor = { kind: 'user' };
 
@@ -237,6 +282,8 @@ export class BricksService {
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly activity = new Map<string, SupervisorActivity>();
+  /** Pending/decided publish requests (session-scoped: a restart forgets them, as it should). */
+  private readonly publishRequests = new Map<string, PublishRequest>();
 
   constructor(options: BricksServiceOptions) {
     this.rootDir = options.rootDir;
@@ -475,6 +522,10 @@ export class BricksService {
   ): { readonly outcome: BlueprintChangeOutcome; readonly revision: number } {
     const current = this.readBlueprint();
     const next = mutate(current);
+    // Hard constraint (§8.2): an imported `external-published` node is a reference to somebody
+    // else's published artifact. Enforced here — not in the tool bodies — so the Agent tool and the
+    // User-Only HTTP route share one rule and neither can drift past it.
+    assertImportReadOnly(current, next);
     const outcome = submitBlueprintChange({
       rootDir: this.rootDir,
       next,
@@ -828,6 +879,164 @@ export class BricksService {
     });
     this.emit('state/changed', { op: 'integrate', ok: result.ok });
     return result;
+  }
+
+  // -- cross-project reuse (DESIGN.md §8.2) ---------------------------------
+
+  /**
+   * Pack one brick into a `.brick.tgz` (no lifecycle change, no registry write).
+   *
+   * Safe for an Agent to call: a package is a local artifact. Publishing — the step that makes a
+   * version visible to every other project on this machine — is the gated one below.
+   */
+  packBrick(brickId: string, options: { readonly build?: boolean | undefined } = {}): PackResult {
+    this.assertInitialized();
+    const result = packBrick({
+      rootDir: this.rootDir,
+      brickId,
+      ...(options.build !== undefined ? { build: options.build } : {}),
+      now: this.now(),
+    });
+    this.emit('state/changed', { op: 'pack_brick', brickId, artifact: result.artifactRelPath, sha256: result.artifactSha256 }, brickId);
+    return result;
+  }
+
+  /**
+   * Register a **pending** publish request and return its id (the Agent's only publishing move).
+   *
+   * This function deliberately cannot push. It records what the Agent wants published, and the push
+   * happens only when a human approves through {@link approvePublishRequest}, which is reachable
+   * from the User-Only HTTP route alone (hard constraint #6: an Agent must not be able to publish
+   * on its own, and "Agent tool exists but asks nicely first" would not be a gate).
+   *
+   * Registering a request for a brick that cannot be packed fails **now**, not at approval time:
+   * the Agent gets the real reason (unfrozen contract, dirty sub-repo, wrong status) while it still
+   * has the context to fix it, and the human is never asked to approve something impossible.
+   */
+  requestPublish(
+    brickId: string,
+    options: { readonly registry?: 'local-registry' | undefined; readonly build?: boolean | undefined } = {},
+  ): PublishRequest {
+    this.assertInitialized();
+    const brick = this.readBlueprint().bricks.find((b) => b.id === brickId);
+    if (!brick) throw new BricksError('INVALID_INPUT', `Unknown brick "${brickId}".`, { brickId });
+    // Package now, into the request scratch directory: this both proves the brick can actually be
+    // published (frozen contracts, clean sub-repo, legal status) and gives the human the exact
+    // artifact hash they are approving. The approval re-packs into the same deterministic bytes.
+    const preview = packBrick({
+      rootDir: this.rootDir,
+      brickId,
+      build: options.build === true,
+      outDir: join(BRICKS_PATHS.control, 'packages', PUBLISH_REQUESTS_DIR),
+      now: this.now(),
+    });
+    const request: PublishRequest = {
+      id: `pub-${String(this.publishRequests.size + 1).padStart(4, '0')}`,
+      brick_id: brickId,
+      version: preview.version,
+      registry: options.registry ?? 'local-registry',
+      artifact_sha256: preview.artifactSha256,
+
+      size_bytes: preview.sizeBytes,
+      contracts: preview.contracts.map((c) => c.id),
+      requested_at: this.now().toISOString(),
+      status: 'pending',
+    };
+    this.publishRequests.set(request.id, request);
+    this.emit('state/changed', { op: 'publish_requested', requestId: request.id, brickId, version: request.version }, brickId);
+    return request;
+  }
+
+  listPublishRequests(): readonly PublishRequest[] {
+    return [...this.publishRequests.values()];
+  }
+
+  getPublishRequest(id: string): PublishRequest {
+    const request = this.publishRequests.get(id);
+    if (request === undefined) {
+      throw new BricksError('INVALID_INPUT', `Unknown publish request "${id}".`, { requestId: id });
+    }
+    return request;
+  }
+
+  /**
+   * **User-Only**: approve a pending publish request and perform the push.
+   *
+   * The actor gate is checked here *and* again in the engine (`approvePublish` → `assertUserActor`):
+   * the service is the only caller of the push, so a bypass would have to be added in one of these
+   * two places, and both are covered by the negative test `an agent cannot publish without a human`.
+   */
+  approvePublishRequest(id: string, actor: Actor): PublishResult {
+    assertUserActor(actor, 'publish_brick');
+    const request = this.getPublishRequest(id);
+    if (request.status !== 'pending') {
+      throw new BricksError('INVALID_INPUT', `Publish request "${id}" is ${request.status}.`, {
+        requestId: id,
+        status: request.status,
+      });
+    }
+    const result = approvePublish({
+      rootDir: this.rootDir,
+      brickId: request.brick_id,
+      registry: request.registry,
+      actor,
+      now: this.now(),
+    });
+    this.publishRequests.set(id, { ...request, status: 'approved', decided_at: this.now().toISOString(), decided_by: actor.kind });
+    this.emit('state/changed', { op: 'publish_approved', requestId: id, brickId: request.brick_id, ref: result.ref }, request.brick_id);
+    this.emit('blueprint/changed', { op: 'publish_brick', ref: result.ref, revision: result.revision }, request.brick_id);
+    return result;
+  }
+
+  /** **User-Only**: reject a pending publish request without pushing anything. */
+  rejectPublishRequest(id: string, actor: Actor, comment?: string): PublishRequest {
+    assertUserActor(actor, 'publish_brick');
+    const request = this.getPublishRequest(id);
+    if (request.status !== 'pending') {
+      throw new BricksError('INVALID_INPUT', `Publish request "${id}" is ${request.status}.`, {
+        requestId: id,
+        status: request.status,
+      });
+    }
+    const rejected: PublishRequest = {
+      ...request,
+      status: 'rejected',
+      decided_at: this.now().toISOString(),
+      decided_by: actor.kind,
+      ...(comment !== undefined ? { decision_note: comment } : {}),
+    };
+    this.publishRequests.set(id, rejected);
+    this.emit('state/changed', { op: 'publish_rejected', requestId: id, brickId: request.brick_id }, request.brick_id);
+    return rejected;
+  }
+
+  /**
+   * Import `<brick-id>@<version>` from the registry as a read-only `external-published` node.
+   *
+   * Not gated: importing *consumes* somebody else's published artifact and only ever adds to this
+   * Structure. The dangerous direction is publishing, which is gated above.
+   */
+  importBrick(options: ImportBrickOptions): ImportResult {
+    this.assertInitialized();
+    const result = importBrick({
+      rootDir: this.rootDir,
+      brickId: options.brickId,
+      layer: options.layer,
+      actor: options.actor,
+      ...(options.version !== undefined ? { version: options.version } : {}),
+      ...(options.integrity !== undefined ? { integrity: options.integrity } : {}),
+      ...(options.initialStatus !== undefined ? { initialStatus: options.initialStatus } : {}),
+      ...(options.localDir !== undefined ? { localDir: options.localDir } : {}),
+      now: this.now(),
+    });
+    this.emit('blueprint/changed', { op: 'import_brick', ref: result.ref, revision: result.revision }, result.brickId);
+    return result;
+  }
+
+  /** Registry listing for the import picker / a human browsing what is installed. */
+  listRegistry(): RegistryListing {
+    this.assertInitialized();
+    return listRegistry(resolveRegistryRoot(this.rootDir));
   }
 
   syncExternal(apply: boolean): ExternalSyncReport {

@@ -58,6 +58,31 @@ npm run typecheck
 npm test
 ```
 
+## 跨项目复用：`.brick.tgz` 打包、发布与导入（Phase 4）
+
+`core/pack.ts`（+ 确定性归档编解码 `core/archive.ts`）实现 DESIGN.md §8.2 的闭环，全部只用 Node 内置模块：
+
+- **`brick_pack`** → 生成确定性 `.brick.tgz`：`brick.yaml`、`contracts/`、`payload/`、`BRICK_GUIDE.md`、`SHA256SUMS`。
+  同样输入两次打包**逐字节相同**（成员按 POSIX 路径排序、mtime/uid/gid 归零、gzip 头无时间戳与文件名），
+  因此已发布的 `integrity` 不会因为重打包而无故变化。`SHA256SUMS` 覆盖除自身外的每一个成员，其摘要
+  与 `computeSpecHash`（去 BOM、CRLF→LF）**同一套归一化**，所以包内契约摘要就是蓝图里的 `spec_hash`。
+- **`brick_publish`** → **只登记待确认发布请求**，不推送任何字节。正式推送只能由 User-Only HTTP 路由
+  `POST /api/dsh-bricks/bricks/:id/publish/approve`（或 `.../reject`）触发，且引擎侧 `approvePublish` 与
+  服务侧 `approvePublishRequest` **各自**调用 `assertUserActor`：Agent 没有任何工具可以发布（§6 由「缺失」保证）。
+  发布适配器首期只实装 `local-registry`（写入 `<registry>/<brick-id>/<version>/` 与 `index.json`），
+  `git-release` / `npm` 为预留扩展点，会以固定错误码拒绝而不是静默降级。
+- **`brick_import_brick`** → 从 registry 导入 `<brick-id>@<version>`：校验 `SHA256SUMS`、交叉核对 registry
+  中解包出的契约副本与包内成员、比对 `source.integrity`，随后把冻结契约原样写入 `contracts/`、把
+  `payload/` 落到 `delivery.mount_to`，并在蓝图中生成**只读** `kind: external-published` 节点。
+  该节点的 `source`/`kind`/`version` 被引擎冻结（`assertImportReadOnly` 在 `BricksService.applyChange` 内执行，
+  Agent 工具与 User-Only HTTP 路由共用同一条规则），改写或删除都会得到 `WRITE_GUARD_DENIED`。
+- **隔离**：测试只写入临时目录下的 registry；`~/.dsh-bricks` 是真实的机器级 registry，测试夹具在路径
+  命中它时直接抛错（`assertIsolatedRegistry`）。
+
+跨项目闭环由 `e2e/mini-ledger/loop9-cross-project.test.ts` 端到端覆盖：
+在隔离 registry 中把 `money-core` 打包 → 登记请求 → User-Only 批准推送 → 在第二个全新 Structure 导入为只读节点 →
+篡改/改写/未授权发布全部被拒 → 消费方 `brick_integrate` 跑通。
+
 ## 客户端半边（蓝图视图）构建与测试
 
 `client/` 是 DSH Web UI 插件（Phase 3）：原生 React、全部样式走 `--dsw-alias-*` 主题 token、无 iframe。
