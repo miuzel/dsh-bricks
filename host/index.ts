@@ -55,6 +55,7 @@ import {
   type ResolvedRoot,
 } from './workspaces.ts';
 import { API_PREFIX, registerHttp } from './http.ts';
+import { createMessageSequence, makeMessageId } from './message-id.ts';
 import {
   installModuleHooks,
   resolveAgentToolRegistry,
@@ -175,6 +176,13 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   const pluginRoot = resolveRoot(ctx, config);
   const service: BricksService | null = pluginRoot === null ? null : services.get(pluginRoot);
 
+  /**
+   * Per-process sequence for messages with no natural identity (notifications, the activation
+   * notice). See `host/message-id.ts`: the discriminator must be unique inside one session's inbox,
+   * and a counter is both unique and traceable where a UUID would be neither.
+   */
+  const nextMessageSeq = createMessageSequence();
+
   // The master's session is only known after `brick_claim_master` or a restart; the notifier is
   // therefore late-bound and silently no-ops when nobody is bound.
   const notifyMaster = (text: string): void => {
@@ -182,7 +190,15 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     const masterSession = service.readBindings().master_session_id;
     if (masterSession === null) return;
     const agent = liveAgentOf(ctx, masterSession);
-    agent?.followup({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-bricks-user-decision' } });
+    agent?.followup({
+      // A follow-up is replayed from the inbox on every session load, and the host's projection
+      // rejects a message without an id (g-015). Four HTTP routes call this notifier, so a missing
+      // id here broke the Master session's history exactly as the directive message did.
+      id: makeMessageId('dsh-bricks-user-decision', masterSession, `notice-${nextMessageSeq()}`),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'dsh-bricks-user-decision' },
+    });
   };
 
   /** One orchestrator per root: its service, its sessions, its event log. */
@@ -250,11 +266,14 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   activation.onActivate((agent, reason) => {
     const names = surfaceFor(agent);
     grant(agent, names);
-    log(`activated session ${String(agent.session?.id ?? agent.id ?? '?')} via ${reason}: ${names.length} tools`);
+    const sessionId = String(agent.session?.id ?? agent.id ?? '?');
+    log(`activated session ${sessionId} via ${reason}: ${names.length} tools`);
     // The catalogue changes for the *next* step (see `host/activation.ts` §3 and
     // `scripts/probe-pre-step-order.mjs`). Say so to the model in the same turn, so it does not read
     // the one-step lag as a gating policy and burn a step hunting for a way to re-inject the tools.
-    noteActivationTiming(agent, reason, names.length, log);
+    // `sessionId` is bound here rather than re-derived in the helper: the message id must name the
+    // session the notice lands in (g-015).
+    noteActivationTiming(agent, { sessionId, nextSeq: nextMessageSeq }, reason, names.length, log);
   });
 
   // -- write guard (hard constraint #1) ------------------------------------
@@ -411,6 +430,7 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
  */
 function noteActivationTiming(
   agent: AgentLike,
+  identity: { readonly sessionId: string; readonly nextSeq: () => number },
   reason: ActivationReason,
   toolCount: number,
   log: (message: string) => void,
@@ -433,6 +453,8 @@ function noteActivationTiming(
   ].join('\n');
   try {
     agent.followup({
+      // Same reason as `notifyMaster`: a follow-up without an `id` is unreadable on replay (g-015).
+      id: makeMessageId('dsh-bricks-activation-notice', identity.sessionId, `notice-${identity.nextSeq()}`),
       role: 'user',
       content: [{ type: 'text', text }],
       source: { kind: 'dsh-bricks-activation-notice', name: MASTER_SKILL_NAME, reason },

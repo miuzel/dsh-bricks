@@ -307,7 +307,14 @@ export interface MockAgentRecord {
   readonly meta: { readonly cwd?: string; readonly agentPreset?: string };
   readonly followups: UserMessage[];
   readonly scope: string;
-  /** The route the orchestrator passed, as the *host* would snapshot it at step preparation. */
+  /**
+   * The route the host used for the **first step after creation**, or `null` when none resolved.
+   *
+   * Deliberately a snapshot: it records what `agents.create` was given, which is what a test wants
+   * to assert about the call itself. The *live* route of the next step is
+   * {@link MockAgent.modelSelection} — that one re-reads the accessors at every turn, exactly as the
+   * host's `AgentModel.current()` does at `preStep`.
+   */
   readonly model: MockModelSelection | null;
 }
 
@@ -336,7 +343,7 @@ export class MockAgents implements AgentRegistry {
     agentOptions: AgentOptions | undefined,
     setup: AgentSetup | undefined,
   ): Promise<AgentHandle> {
-    const agent = new MockAgent(sessionId, meta, resolveMockModel(agentOptions));
+    const agent = new MockAgent(sessionId, meta, agentOptions);
     const scope = `agent:${sessionId}`;
     this.lives.set(sessionId, agent);
     // The agent-scoped tool view must be able to resolve this identity (grants are per Agent).
@@ -346,7 +353,7 @@ export class MockAgents implements AgentRegistry {
       meta,
       followups: agent.followups,
       scope,
-      model: agent.modelSelection,
+      model: resolveMockModel(agentOptions),
     });
     if (setup !== undefined) {
       // Registration happens on the agent-scoped context: that is the whole point of the assertion
@@ -398,23 +405,33 @@ export class MockAgent implements AgentLike {
   readonly id: SessionId;
   readonly session: { id: SessionId; header: { cwd?: string } };
   readonly followups: UserMessage[] = [];
-  /** The route the host would use for the next step; `null` reproduces the real `preStep` throw. */
-  readonly modelSelection: MockModelSelection | null;
-  /**
-   * Turns that actually started. A followup only becomes a turn when the host can resolve a model;
-   * otherwise the real loop records `turn/start` + `turn/end(reason:error)` and does no work.
-   */
+  /** The `agentOptions` the Agent was created/resumed with (kept, never flattened). */
+  private readonly options: AgentOptions | undefined;
+  /** Turns that actually started. A followup only becomes a turn when the host can resolve a model. */
   turns = 0;
   /** The error the real host would have written into `turn/end`, when the route was missing. */
   lastTurnError: string | null = null;
 
-  constructor(sessionId: string, meta: { readonly cwd?: string }, modelSelection: MockModelSelection | null = null) {
+  constructor(sessionId: string, meta: { readonly cwd?: string }, options: AgentOptions | undefined = undefined) {
     this.id = sessionId as SessionId;
     this.session = {
       id: this.id,
       header: { ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}) },
     };
-    this.modelSelection = modelSelection;
+    this.options = options;
+  }
+
+  /**
+   * The route the **next step** would use — `null` when the host would refuse to start one.
+   *
+   * Read live through the accessors on every access, which is the host's own contract:
+   * `AgentModel.current()` runs at `preStep` and reads `options.provider`/`options.model` then
+   * (`dsh-agent/src/model-selection.ts`). An earlier revision of this mock resolved the route once in
+   * the constructor and stored it, which made a *snapshot* pass every assertion a live accessor
+   * would — the exact "green while broken" shape the g-015 review caught (M6).
+   */
+  get modelSelection(): MockModelSelection | null {
+    return resolveMockModel(this.options);
   }
 
   followup(message: UserMessage): void {
@@ -422,17 +439,19 @@ export class MockAgent implements AgentLike {
     // Reproduce `@deepseek-ai/dsh-agent-loop`'s `preStep` (g-015), which is what made every
     // dispatched supervisor die on turn 1 while still looking bound:
     //
-    //   const selection = this.model.current()
+    //   const selection = this.model.current()      // reads the accessors *now*
     //   if (selection === undefined) throw new Error(`agent "${this.id}" has no provider/model: ...`)
     //
     // The real loop contains that throw inside the driver, so `followup` itself does not throw — the
     // turn ends with an error and the session goes idle. Mimicking *that* (not a throw here) is what
     // lets a unit test observe the defect instead of a real deployment.
-    if (this.modelSelection === null) {
+    const selection = this.modelSelection;
+    if (selection === null) {
       this.lastTurnError = mockNoProviderModelError(String(this.id));
       return;
     }
     this.turns += 1;
+    this.lastTurnError = null;
   }
 }
 

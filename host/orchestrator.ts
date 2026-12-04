@@ -45,6 +45,7 @@ import { pathIn } from '../core/storage.ts';
 import { computeSpecHash } from '../core/sync.ts';
 import { BRICKS_CONTAINER, brickDirectoryOf, deriveBrickPaths, moveBrickDirectory } from '../core/layout.ts';
 import { HostError } from './errors.ts';
+import { makeMessageId } from './message-id.ts';
 import type {
   AgentHandle,
   AgentLike,
@@ -604,7 +605,7 @@ export class Orchestrator {
       // here instead of writing a directive nobody will ever read (g-015).
       const live = this.resolveAgent(sessionId);
       if (live !== null) {
-        live.followup(makeFollowup(directive, artifact.relativePath, { brickId: brick.id, directiveId: artifact.id }));
+        live.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
         woken = true;
       } else {
         const agentOptions = this.resolveAgentOptions();
@@ -612,7 +613,7 @@ export class Orchestrator {
         const handle = await this.agents.resume({ resumeSessionId: sessionId as SessionId, agentOptions, setup });
         this.handles.set(sessionId, handle);
         this.sessionIndex.set(sessionId, brick.id);
-        handle.agent.followup(makeFollowup(directive, artifact.relativePath, { brickId: brick.id, directiveId: artifact.id }));
+        handle.agent.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
         woken = true;
       }
     }
@@ -641,6 +642,22 @@ export class Orchestrator {
       woken,
       mockReminders: report.mockReminders.length,
     };
+  }
+
+  /**
+   * The wake-up message for one directive.
+   *
+   * Both paths above build it here, after the session id is known: the message id namespaces by
+   * session (see `host/message-id.ts`), so knowing it at construction time is what keeps the two
+   * paths from producing distinguishable ids for the same directive.
+   */
+  private makeDispatchMessage(
+    directive: { readonly title: string; readonly instructions: string },
+    artifact: { readonly id: string; readonly relativePath: string },
+    brickId: string,
+    sessionId: string,
+  ): UserMessage {
+    return makeFollowup(directive, artifact.relativePath, { brickId, directiveId: artifact.id, sessionId });
   }
 
   /** `ctx.agents.get`, falling back to an explicit resume so a cold session can still be woken. */
@@ -831,20 +848,21 @@ export function renderSupervisorContext(context: SupervisorContractContext): str
  * That is why the log looked fine on disk and the history pane still reported an error.
  *
  * The `id` is derived from the directive id, so a redelivery of the same directive is addressable
- * (`inbox.replace`/`remove` key on it) and replays deterministically. `directive.id` is covered by
- * the process-unique directive counter, and the brick id is folded in so two bricks that both wrote
- * `dir-0003.md` still produce distinct message ids.
+ * (`inbox.replace`/`remove` key on it) and replays deterministically. `directive.id` comes from the
+ * repo's persistent allocator (`.dsh-brick/next-seq.json`), so it is never reused across a restart.
+ * The minting itself lives in `host/message-id.ts` (g-015): the session id is encoded into the id so
+ * it is unique **within one session's inbox**, which is the namespace `Inbox.locate/remove` uses.
  *
- * The `source.kind` stays `dsh-bricks-directive`: the released format accepts an unknown kind as
- * long as it is a non-empty string (the `default` branch), so it is recorded and displayed verbatim.
+ * The `source.kind` stays `dsh-bricks-directive`: an unknown kind is accepted by the released format
+ * as long as it is a non-empty string (the `default` branch), so it is recorded and displayed verbatim.
  */
 function makeFollowup(
   directive: { readonly title: string },
   relativePath: string,
-  identity: { readonly brickId: string; readonly directiveId: string },
+  identity: { readonly brickId: string; readonly directiveId: string; readonly sessionId: string },
 ): UserMessage {
   return {
-    id: `dsh-bricks-directive:${identity.brickId}:${identity.directiveId}`,
+    id: makeMessageId('dsh-bricks-directive', identity.sessionId, identity.directiveId),
     role: 'user',
     content: [
       {

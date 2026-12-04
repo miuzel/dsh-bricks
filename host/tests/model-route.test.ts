@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
 import type { AgentDefaultModelSelection } from './mock-host.ts';
+import type { UserMessage } from '../types.ts';
 
 const MASTER = 'session-master';
 
@@ -70,6 +71,16 @@ function assertSucceeded<T>(result: unknown): T {
 async function killLiveAgent(h: Harness, sessionId: string): Promise<void> {
   h.agents.lives.delete(sessionId);
   (h.tools as { disposeScope?: (scope: string) => void }).disposeScope?.(`agent:${sessionId}`);
+}
+
+/**
+ * A follow-up message for a test-driven Agent.
+ *
+ * `id` is required by `UserMessage` (g-015): the host's inbox projection rejects a message without
+ * one, so a test that hand-rolls its own message must mint one the same way the producers do.
+ */
+function testMessage(sessionId: string, n: number): UserMessage {
+  return { id: `test:${sessionId}:${n}`, role: 'user', content: [{ type: 'text', text: 'do work' }] };
 }
 
 describe('g-015 — the supervisor session receives a model route', () => {
@@ -127,23 +138,47 @@ describe('g-015 — the supervisor session receives a model route', () => {
     }
   });
 
-  it('① the route is a live accessor: a later default change is followed (no stale snapshot)', async () => {
+  it('① the route is a live accessor: a default change made after bind is what the NEXT step uses', async () => {
     const h = await readyHarness();
     try {
       const bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
       const defaults = h.agentDefaultModel;
       assert.ok(defaults, 'the default harness composes a default model');
-      // The host reads the getters at *step preparation*, so the Agent must see the new value.
-      defaults.selection = { provider: 'other-provider', model: 'other-model' };
       const live = h.agents.lives.get(bound.sessionId);
       assert.ok(live);
-      // Resolving again (the accessor is what `resolveMockModel` reads) must yield the new route.
+
+      // One step on the original route...
+      assertSucceeded(await h.call('brick_dispatch_directive', {
+        brick_id: 'foundation',
+        title: 'First',
+        instructions: 'Go.',
+      }, MASTER));
+      assert.equal(live.turns, 1);
+      assert.deepEqual(live.modelSelection, { provider: 'deepseek-official', model: 'deepseek-flash' });
+      const readsAfterFirstStep = defaults.reads;
+      assert.ok(readsAfterFirstStep >= 1, 'the orchestrator must read the default model through the service');
+
+      // ...the operator then changes the profile default. The host resolves the step's model at
+      // *step preparation*, so a live accessor makes the next step follow; a snapshot would not.
+      defaults.selection = { provider: 'other-provider', model: 'other-model' };
+      assertSucceeded(await h.call('brick_dispatch_directive', {
+        brick_id: 'foundation',
+        title: 'Second',
+        instructions: 'Keep going.',
+      }, MASTER));
+
+      // The direction is the whole assertion: the NEW route, not the one captured at create time.
+      // Returning a snapshot from `resolveAgentOptions` leaves this at deepseek-flash and fails here.
       assert.deepEqual(
-        { provider: live.modelSelection?.provider, model: live.modelSelection?.model },
-        { provider: 'deepseek-official', model: 'deepseek-flash' },
-        'the selection captured at creation is the host snapshot; the accessor is what makes later steps follow',
+        live.modelSelection,
+        { provider: 'other-provider', model: 'other-model' },
+        'the agent must read the route through the accessor at step time, not a snapshot taken at create',
       );
-      assert.ok(defaults.reads >= 1, 'the orchestrator must read the default model through the service');
+      assert.equal(live.turns, 2, 'both directives must run a turn');
+      assert.ok(
+        defaults.reads > readsAfterFirstStep,
+        `each step must re-read the default model (reads stayed at ${readsAfterFirstStep}), which a one-time snapshot cannot do`,
+      );
     } finally {
       h.dispose();
     }
@@ -252,7 +287,7 @@ describe('g-015 — the Mock Host reproduces the host preStep refusal (defect is
       const live = h.agents.lives.get('brick-legacy');
       assert.ok(live, 'the session exists — that is precisely what made the bug look like success');
       assert.equal(live.modelSelection, null);
-      handle.agent.followup({ role: 'user', content: [{ type: 'text', text: 'do work' }] });
+      handle.agent.followup(testMessage('brick-legacy', 1));
 
       // Real host behaviour: the followup is recorded, but the turn dies in preStep.
       assert.equal(live.followups.length, 1);
@@ -278,7 +313,7 @@ describe('g-015 — the Mock Host reproduces the host preStep refusal (defect is
       const live = h.agents.lives.get('brick-fixed');
       assert.ok(live);
       assert.deepEqual(live.modelSelection, { provider: 'deepseek-official', model: 'deepseek-flash' });
-      handle.agent.followup({ role: 'user', content: [{ type: 'text', text: 'do work' }] });
+      handle.agent.followup(testMessage('brick-fixed', 1));
       assert.equal(live.turns, 1);
       assert.equal(live.lastTurnError, null);
     } finally {

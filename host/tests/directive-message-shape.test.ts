@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
 import type { UserMessage } from '../types.ts';
+import { makeMessageId, parseMessageId } from '../message-id.ts';
 
 const MASTER = 'session-master';
 
@@ -56,19 +57,24 @@ async function boundHarness(): Promise<Harness> {
  * `@deepseek-ai/dsh-session-format-v0-to-v1/src/payload-validation.ts`).
  *
  * `exactRecord(value, label, ['id','role','content','source'])` means a message whose keys are not
- * exactly those four — most importantly one missing `id` — throws `SessionFormatError`, which
+ * **exactly** those four — one missing `id`, or one extra member — throws `SessionFormatError`, which
  * `dsh-session-query` reports as `failed to project session`. Source kind is free-form but must be a
  * non-empty string.
+ *
+ * This is the *readable* statement of the rule for someone reading the suite; it is deliberately not
+ * the only check — `followup-replayability.test.ts` runs the host's own validator, because a
+ * transcription can only be as right as the person who wrote it (an earlier revision of this function
+ * accepted a fifth member, which the host rejects).
  */
 function assertReplayableMessage(message: unknown, label: string): void {
   assert.equal(typeof message, 'object', `${label} must be an object`);
   const record = message as Record<string, unknown>;
   const keys = Object.keys(record).sort();
-  // Only the required subset is asserted strictly: the host also allows a few optional keys, but
-  // `id` must be present and non-empty, which is what the original defect violated.
-  for (const required of ['id', 'role', 'content', 'source']) {
-    assert.ok(keys.includes(required), `${label} must carry "${required}" (host: exactRecord requires it); got ${keys.join(', ')}`);
-  }
+  assert.deepEqual(
+    keys,
+    ['content', 'id', 'role', 'source'],
+    `${label} must carry exactly id/role/content/source (host: exactRecord); got ${keys.join(', ')}`,
+  );
   assert.equal(typeof record['id'], 'string', `${label} id must be a string`);
   assert.ok((record['id'] as string).length > 0, `${label} id must be non-empty`);
   assert.equal(record['role'], 'user', `${label} role must be "user" for an inbox message`);
@@ -100,33 +106,52 @@ describe('g-015 — directive wake-up message shape', () => {
     }
   });
 
-  it('message ids are unique per directive and namespaced by brick', async () => {
+  it('message ids are unique per directive and namespaced by session', async () => {
     const h = await boundHarness();
     try {
       for (const title of ['First', 'Second']) {
         await h.call('brick_dispatch_directive', { brick_id: 'foundation', title, instructions: 'Go.' }, MASTER);
       }
       const ids: string[] = [];
-      for (const agent of h.agents.lives.values()) {
+      for (const [sessionId, agent] of h.agents.lives.entries()) {
         for (const message of agent.followups as readonly UserMessage[]) {
           assertReplayableMessage(message, 'followup');
           ids.push(String(message.id));
+          // The **session** is the namespace `Inbox.locate`/`remove` addresses messages in: two
+          // bricks both writing `dir-0001` are distinct only because the session segment differs.
+          const parsed = parseMessageId(String(message.id));
+          assert.ok(parsed, `id ${String(message.id)} must parse as <producer>:<session>:<discriminator>`);
+          assert.equal(parsed.sessionId, sessionId, 'the id must name the session it is delivered to');
+          assert.equal(parsed.producer, 'dsh-bricks-directive');
+          assert.match(parsed.discriminator, /^dir-\d{4}$/, 'the directive id is the discriminator');
         }
       }
       assert.equal(ids.length, 2, 'one wake-up per directive');
       assert.equal(new Set(ids).size, 2, `message ids must be distinct, got ${ids.join(', ')}`);
-      // The brick id is part of the id, so two bricks writing `dir-0001` cannot collide: the id
-      // addresses one inbox message, and a collision would make `inbox.remove` retire the wrong one.
-      for (const id of ids) assert.match(id, /^dsh-bricks-directive:foundation:dir-\d{4}$/);
+      for (const id of ids) assert.match(id, /^dsh-bricks-directive:brick-[0-9a-f-]+:dir-\d{4}$/);
     } finally {
       h.dispose();
     }
+  });
+
+  it('a session id containing the separator cannot alias another session\'s id', () => {
+    // Session ids are host-supplied text. If the encoder embedded them verbatim, "a:b" + "c" and
+    // "a" + "b:c" would mint the same id and a removal could retire the wrong session's message.
+    const one = makeMessageId('dsh-bricks-user-decision', 'a:b', 'c');
+    const two = makeMessageId('dsh-bricks-user-decision', 'a', 'b:c');
+    assert.notEqual(one, two);
+    assert.deepEqual(parseMessageId(one), { producer: 'dsh-bricks-user-decision', sessionId: 'a:b', discriminator: 'c' });
+    assert.deepEqual(parseMessageId(two), { producer: 'dsh-bricks-user-decision', sessionId: 'a', discriminator: 'b:c' });
   });
 
   it('a message with no id is rejected by the same rule — the guard is not vacuous', () => {
     // Negative control: the exact shape the old code produced must FAIL this assertion, otherwise the
     // test above would pass for any object at all.
     const legacy = { role: 'user', content: [{ type: 'text', text: 'x' }], source: { kind: 'dsh-bricks-directive' } };
-    assert.throws(() => assertReplayableMessage(legacy, 'legacy'), /must carry "id"/);
+    assert.throws(() => assertReplayableMessage(legacy, 'legacy'), /must carry exactly id\/role\/content\/source/);
+    // And a fifth member is refused as well — the rule has no optional keys, so a helpful extra
+    // field would break replay just as a missing id does.
+    const extra = { id: 'x:1', role: 'user', content: [{ type: 'text', text: 'x' }], source: { kind: 'k' }, note: 'x' };
+    assert.throws(() => assertReplayableMessage(extra, 'extra'), /must carry exactly id\/role\/content\/source/);
   });
 });

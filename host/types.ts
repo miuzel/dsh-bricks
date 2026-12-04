@@ -92,9 +92,28 @@ export interface AgentLike {
   followup(message: UserMessage): void;
 }
 
+/**
+ * One user-role message handed to `agent.followup`, written verbatim into the session inbox.
+ *
+ * **`id` is required, and that is a correctness requirement, not a style choice (g-015).** The host
+ * persists a follow-up as an `agent/inbox/spliced` event and re-validates it on every replay:
+ * `dsh-session-format`'s `messageValue` demands exactly `{ id, role, content, source }`, and the
+ * durable `MessageBase` carries a required `id` (`dsh-llm/src/message.ts`). A message without one is
+ * written successfully and can never be read back — the session opens with
+ * `failed to project session "…": [{"code":"custom","path":["next-turn",0],"message":"Invalid input"}]`.
+ *
+ * Declaring it optional is what let that ship: `tsc` could not tell a valid follow-up from an
+ * unreadable one, and three separate call sites (directive, master notification, activation notice)
+ * all omitted it. Required here, the compiler names every construction site that forgets it.
+ *
+ * `id` must be **unique within one session**: `Inbox.locate`/`remove` address a message by it, so a
+ * duplicate makes a later removal retire the wrong message. The host does not check global
+ * uniqueness, so the namespace is the producer's job — use `<producer>:<sessionId>:<seq>`.
+ */
 export interface UserMessage {
   readonly role: 'user';
-  readonly id?: string;
+  /** Stable, session-unique identity (see the interface comment). */
+  readonly id: string;
   readonly content: readonly ContentBlock[];
   readonly source?: unknown;
 }
