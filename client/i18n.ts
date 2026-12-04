@@ -222,6 +222,9 @@ export const zh: Readonly<Record<string, string>> = {
   'header.drifted': '漂移 {count}',
   'header.master': 'Master',
   'header.brick': 'Brick',
+  // 目标 §B：bricks-master 会话标题栏徽标（与 dsh-graph「GRAPH主管」同机制、同位置）。
+  'header.master.badge': 'BRICKS建造者',
+  'header.master.badgeTooltip': '本会话是本项目的 Brick Master',
 
   'error.revisionConflict': '蓝图已被他处修改（revision 冲突），请刷新后重试',
   'error.staleProposal': '该提案已被处理，请刷新',
@@ -388,6 +391,8 @@ export const en: Readonly<Record<string, string>> = {
   'header.drifted': '{count} drifted',
   'header.master': 'Master',
   'header.brick': 'Brick',
+  'header.master.badge': 'BRICKS BUILDER',
+  'header.master.badgeTooltip': 'This session is the Brick Master for this project',
 
   'error.revisionConflict': 'The blueprint changed elsewhere (revision conflict). Refresh and retry.',
   'error.staleProposal': 'This proposal was already decided. Refresh.',

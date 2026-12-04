@@ -89,9 +89,30 @@ export function writeTargetsFor(toolName: string, rawArgs: unknown): readonly st
   return out;
 }
 
+/**
+ * The slice of a repo the guard actually needs for **one** tool execution.
+ *
+ * Narrowed from `BricksService` on purpose: the guard is registered on the plugin (unscoped) context
+ * and sees calls from *every* session, so it must be able to answer "which repo does this call
+ * belong to?" per execution instead of closing over one fixed root (defect D). Returning `null`
+ * means "this execution has no repo" — an unbound session, or a call with no workspace context —
+ * and the guard then has nothing to protect and stays out of the way.
+ */
+export interface GuardRepo {
+  readonly rootDir: string;
+  readBindings(): ReturnType<BricksService['readBindings']>;
+  readConfig(): ReturnType<BricksService['readConfig']>;
+}
+
 /** Options for {@link createMasterWriteGuard}. */
 export interface MasterWriteGuardOptions {
-  readonly service: BricksService;
+  /**
+   * Select the repo one execution belongs to.
+   *
+   * A `BricksService` is accepted directly for the single-root call sites (tests, the HTTP layer);
+   * the plugin passes a function that resolves the calling session's workspace.
+   */
+  readonly service: BricksService | GuardRepo | ((execution: ToolExecution) => GuardRepo | null);
   readonly log?: ((message: string) => void) | undefined;
 }
 
@@ -104,7 +125,9 @@ export interface MasterWriteGuardOptions {
  * `bricks/`-targeted write is denied conservatively.
  */
 export function createMasterWriteGuard(options: MasterWriteGuardOptions): (execution: ToolExecution) => string | undefined {
-  const { service } = options;
+  const source = options.service;
+  const repoFor = (execution: ToolExecution): GuardRepo | null =>
+    typeof source === 'function' ? source(execution) : (source ?? null);
   const log = options.log ?? (() => {});
 
   return (execution: ToolExecution): string | undefined => {
@@ -112,10 +135,13 @@ export function createMasterWriteGuard(options: MasterWriteGuardOptions): (execu
       const toolName = execution.name;
       if (READ_ONLY_TOOLS.has(toolName)) return undefined;
 
-      // Only the bound master is constrained; supervisors must write their own brick.
-      if (!isBoundMaster(service, execution)) return undefined;
+      const repo = repoFor(execution);
+      if (repo === null) return undefined;
 
-      const rootDir = service.rootDir;
+      // Only the bound master is constrained; supervisors must write their own brick.
+      if (!isBoundMaster(repo, execution)) return undefined;
+
+      const rootDir = repo.rootDir;
       if (!existsSync(pathIn(rootDir, BRICKS_PATHS.config))) {
         // Uninitialized repo: nothing is guarded yet, and brick_init itself must be able to run.
         return undefined;
@@ -216,7 +242,7 @@ function sessionCwd(execution: ToolExecution): string | null {
  * `brick_claim_master` (and ordinary work before claiming) is not self-blocked. Once a master is
  * bound, every other session is a supervisor/other agent and is left alone.
  */
-function isBoundMaster(service: BricksService, execution: ToolExecution): boolean {
+function isBoundMaster(service: GuardRepo, execution: ToolExecution): boolean {
   const sid = sessionId(execution);
   if (sid === null) return false;
   try {

@@ -109,7 +109,16 @@ export function createNoopEventSource(): EventSourceLike {
 
 export class BricksApi {
   private readonly prefix: string;
-  private readonly workspace: string | null;
+  /**
+   * The workspace every URL is resolved against.
+   *
+   * Mutable on purpose (target §C/D): the axios of one client is shared by every mounted surface, but
+   * each surface belongs to *a* session, and each session has its own workspace. `bindWorkspace()`
+   * lets a surface state which project it is showing instead of inheriting whatever the plugin
+   * happened to resolve at load time (which was the client-side half of "bricks answered for the
+   * wrong repo").
+   */
+  private workspace: string | null;
   private readonly fetchImpl: FetchLike | null;
   private readonly esFactory: EventSourceFactory | null;
 
@@ -125,6 +134,18 @@ export class BricksApi {
   /** The workspace this client is bound to (URL queries need it). */
   get workspacePath(): string | null {
     return this.workspace;
+  }
+
+  /**
+   * Re-point this client at another workspace.
+   *
+   * @returns `true` when the workspace actually changed (the caller should then refresh).
+   */
+  bindWorkspace(workspace: string | null): boolean {
+    const next = workspace === undefined || workspace === '' ? null : workspace;
+    if (next === this.workspace) return false;
+    this.workspace = next;
+    return true;
   }
 
   /**

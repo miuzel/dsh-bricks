@@ -3,9 +3,22 @@
  *
  * **What is registered here, and what deliberately is not.**
  *
- * The 22 `brick_*` Master tools are registered on the plugin context; `brick_report_brick` is
- * created by {@link makeReportTool} and registered **only** on a bound supervisor's agent-scoped
- * context (see `host/orchestrator.ts`). Nothing else is exposed to the model.
+ * The 22 `brick_*` tools are split by **who may use them** (target §A):
+ *
+ * | tier | tools | who sees them |
+ * | --- | --- | --- |
+ * | {@link MASTER_ONLY_TOOL_NAMES} (18) | architecture writes + orchestration | a bricks-master session |
+ * | {@link SUPERVISOR_READ_ONLY_TOOL_NAMES} (4) | `brick_get_blueprint`, `brick_validate`, `brick_inspect_brick`, `brick_verify_contracts` | a bricks-master **or** a bound brick supervisor |
+ * | `brick_report_brick` | the receipt channel | **only** the bound supervisor session |
+ *
+ * The read-only four are offered to supervisors deliberately: a supervisor that has to `followup`
+ * the Master just to learn the frozen contract or run its own verification burns a whole Master
+ * round-trip, and the four are side-effect-free by construction (`host/service.ts` — they mutate
+ * nothing; `brick_verify_contracts` writes only into `.dsh-brick/reports/`).
+ *
+ * **Nothing is registered on the plugin (global) context any more.** A global registration is
+ * visible to every session by definition, which is exactly the reported defect "22 tools for
+ * everyone". Tools live in an `AgentToolRegistry` that each Agent joins only when it activates.
  *
  * Hard constraint #6 (User-Only Gate) is enforced by **absence**, not by a runtime check: approving
  * or rejecting a proposal, toggling a brick's write-guard unlock, approving a **publish request**,
@@ -28,9 +41,17 @@ import { BricksError } from '../core/errors.ts';
 import type { BricksService } from './service.ts';
 import type { Orchestrator } from './orchestrator.ts';
 import type { Context, ContentBlock, ToolDefinition, ToolRunContext } from './types.ts';
-import { toHostErrorBody } from './errors.ts';
+import { HostError, toHostErrorBody } from './errors.ts';
+import { MASTER_SKILL_NAME, type ActivationRegistry } from './activation.ts';
+import type { ResolvedRoot, RootResolver } from './workspaces.ts';
+import type { ServiceRegistry } from './workspaces.ts';
 
-/** The 22 Master tool names, in registration order. Exported so tests can reconcile exactly. */
+/**
+ * The 22 tool names, in registration order. Exported so tests can reconcile exactly.
+ *
+ * Retained under its historical name because it is the full catalogue; use the tier lists below to
+ * decide *who* gets what.
+ */
 export const MASTER_TOOL_NAMES = [
   'brick_init',
   'brick_claim_master',
@@ -58,8 +79,36 @@ export const MASTER_TOOL_NAMES = [
 
 export type MasterToolName = (typeof MASTER_TOOL_NAMES)[number];
 
+/**
+ * Read-only / self-check tools a **brick supervisor** may also use.
+ *
+ * Every entry is side-effect-free: they read the blueprint, diagnose drift without applying it, run
+ * a verification command (writing only a report under `.dsh-brick/reports/`), or read one brick's
+ * git/contract/directive state. None of them mutates the blueprint or touches another brick's
+ * workspace.
+ */
+export const SUPERVISOR_READ_ONLY_TOOL_NAMES = [
+  'brick_get_blueprint',
+  'brick_validate',
+  'brick_inspect_brick',
+  'brick_verify_contracts',
+] as const;
+
+export type SupervisorReadOnlyToolName = (typeof SUPERVISOR_READ_ONLY_TOOL_NAMES)[number];
+
+/** Architecture writes and orchestration: a bricks-master session only. */
+export const MASTER_ONLY_TOOL_NAMES: readonly MasterToolName[] = MASTER_TOOL_NAMES.filter(
+  (name) => !(SUPERVISOR_READ_ONLY_TOOL_NAMES as readonly string[]).includes(name),
+);
+
 /** The supervisor-exclusive report tool (never part of {@link MASTER_TOOL_NAMES}). */
 export const REPORT_TOOL_NAME = 'brick_report_brick';
+
+/** What a bricks-master session sees. */
+export const MASTER_TOOL_SURFACE: readonly string[] = [...MASTER_TOOL_NAMES];
+
+/** What a bound brick supervisor sees: the read-only four plus its report channel. */
+export const SUPERVISOR_TOOL_SURFACE: readonly string[] = [...SUPERVISOR_READ_ONLY_TOOL_NAMES, REPORT_TOOL_NAME];
 
 /**
  * Capabilities that must **never** appear as Agent tools (hard constraint #6).
@@ -158,12 +207,32 @@ function callerSessionId(exec: ToolRunContext | undefined): string | null {
 
 export interface ToolContextDeps {
   readonly ctx: Context;
-  readonly service: BricksService;
-  readonly orchestrator: Orchestrator;
+  /**
+   * Per-root service instances. A tool body resolves the calling session's workspace and asks for
+   * that root's service — there is no single "the" repo any more (defect D).
+   */
+  readonly services: ServiceRegistry;
+  readonly roots: RootResolver;
+  /** The orchestrator, bound to whichever root the calling session resolved to. */
+  readonly orchestratorFor: (service: BricksService) => Orchestrator;
+  /** Per-Agent activation ledger (target §A): no activation, no brick tool. */
+  readonly activation: ActivationRegistry;
   readonly newSessionId: () => string;
 }
 
-type ToolBody = (args: Args, exec: ToolRunContext | undefined, deps: ToolContextDeps) => unknown | Promise<unknown>;
+/**
+ * One resolved call context: the tools a body needs, already bound to the caller's workspace.
+ *
+ * Passing this (rather than reading `deps.service`) is what makes "two workspaces in one process do
+ * not share state" structural: a body physically cannot reach another root's service.
+ */
+export interface BoundCall {
+  readonly service: BricksService;
+  readonly orchestrator: Orchestrator;
+  readonly root: ResolvedRoot;
+}
+
+type ToolBody = (args: Args, exec: ToolRunContext | undefined, deps: ToolContextDeps, call: BoundCall) => unknown | Promise<unknown>;
 
 interface ToolSpec {
   readonly name: MasterToolName;
@@ -357,9 +426,9 @@ function toolSpecs(): readonly ToolSpec[] {
         },
         required: ['blueprint'],
       },
-      run: (args, exec, deps) => {
+      run: (args, exec, _deps, call) => {
         const blueprint = asRecord(args.record('blueprint'), 'blueprint') as unknown as Blueprint;
-        return deps.service.init({
+        return call.service.init({
           blueprint,
           actor: actorFor(exec),
           ensureMocksDir: args.bool('ensure_mocks_dir') === true,
@@ -373,12 +442,12 @@ function toolSpecs(): readonly ToolSpec[] {
         'Bind the current session as this repo\'s Brick Master (.dsh-brick/runtime/bindings.json). ' +
         'The out-of-bounds write guard and the situational prompt activate for this session only.',
       parameters: { type: 'object', properties: {} },
-      run: (_args, exec, deps) => {
+      run: (_args, exec, _deps, call) => {
         const sessionId = callerSessionId(exec);
         if (sessionId === null) {
           throw new BricksError('INVALID_INPUT', 'brick_claim_master must be called from a session.', {});
         }
-        deps.service.bindMaster(sessionId);
+        call.service.bindMaster(sessionId);
         return { ok: true, master_session_id: sessionId };
       },
     },
@@ -388,7 +457,7 @@ function toolSpecs(): readonly ToolSpec[] {
         'Read blueprint.yaml (layers/bricks/siblings/contracts/edges) plus revision, edit_mode, runtime bindings, ' +
         'pending proposals and observed supervisor activity.',
       parameters: { type: 'object', properties: {} },
-      run: (_args, _exec, deps) => deps.service.getState(),
+      run: (_args, _exec, _deps, call) => call.service.getState(),
     },
     {
       name: 'brick_validate',
@@ -399,7 +468,7 @@ function toolSpecs(): readonly ToolSpec[] {
         type: 'object',
         properties: { apply: { type: 'boolean', description: 'Apply drift propagation instead of reporting only. Default false.' } },
       },
-      run: (args, _exec, deps) => deps.service.syncExternal(args.bool('apply') === true),
+      run: (args, _exec, _deps, call) => call.service.syncExternal(args.bool('apply') === true),
     },
     {
       name: 'brick_set_layers',
@@ -411,9 +480,9 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { layers: { type: 'array', items: { type: 'object' } }, base_revision: num },
         required: ['layers', 'base_revision'],
       },
-      run: (args, exec, deps) => {
+      run: (args, exec, _deps, call) => {
         const layers = (args.array('layers') ?? []).map(parseLayer);
-        return deps.service.setLayers(layers, { baseRevision: args.baseRevision(true)!, actor: actorFor(exec) });
+        return call.service.setLayers(layers, { baseRevision: args.baseRevision(true)!, actor: actorFor(exec) });
       },
     },
     {
@@ -426,8 +495,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick: { type: 'object' }, base_revision: num },
         required: ['brick', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.upsertBrick(parseBrick(args.record('brick')), {
+      run: (args, exec, _deps, call) =>
+        call.service.upsertBrick(parseBrick(args.record('brick')), {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -441,8 +510,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str, base_revision: num },
         required: ['brick_id', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.removeBrick(args.string('brick_id', true)!, {
+      run: (args, exec, _deps, call) =>
+        call.service.removeBrick(args.string('brick_id', true)!, {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -457,8 +526,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { sibling: { type: 'object' }, base_revision: num },
         required: ['sibling', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.upsertSibling(parseSibling(args.record('sibling')), {
+      run: (args, exec, _deps, call) =>
+        call.service.upsertSibling(parseSibling(args.record('sibling')), {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -471,8 +540,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { sibling_id: str, base_revision: num },
         required: ['sibling_id', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.removeSibling(args.string('sibling_id', true)!, {
+      run: (args, exec, _deps, call) =>
+        call.service.removeSibling(args.string('sibling_id', true)!, {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -486,8 +555,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { contract: { type: 'object' }, base_revision: num },
         required: ['contract', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.defineContract(parseContract(args.record('contract')), {
+      run: (args, exec, _deps, call) =>
+        call.service.defineContract(parseContract(args.record('contract')), {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -502,8 +571,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { contract_id: str, base_revision: num },
         required: ['contract_id', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.freezeContract(args.string('contract_id', true)!, {
+      run: (args, exec, _deps, call) =>
+        call.service.freezeContract(args.string('contract_id', true)!, {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -518,8 +587,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { edge: { type: 'object' }, base_revision: num },
         required: ['edge', 'base_revision'],
       },
-      run: (args, exec, deps) =>
-        deps.service.setEdge(parseEdge(args.record('edge')), {
+      run: (args, exec, _deps, call) =>
+        call.service.setEdge(parseEdge(args.record('edge')), {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -546,7 +615,7 @@ function toolSpecs(): readonly ToolSpec[] {
         },
         required: ['title', 'base_revision'],
       },
-      run: (args, exec, deps) => {
+      run: (args, exec, _deps, call) => {
         const layers = (args.array('layers') ?? []).map(parseLayer);
         const bricks = (args.array('bricks') ?? []).map(parseBrick);
         const removeBricks = new Set((args.array('remove_bricks') ?? []).filter(isString));
@@ -556,7 +625,7 @@ function toolSpecs(): readonly ToolSpec[] {
         const edges = (args.array('edges') ?? []).map(parseEdge);
         const removeEdges = new Set((args.array('remove_edges') ?? []).filter(isString));
 
-        return deps.service.proposeChanges(
+        return call.service.proposeChanges(
           (current) => {
             const nextBricks = current.bricks.filter((b) => !removeBricks.has(b.id));
             for (const brick of bricks) {
@@ -614,8 +683,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str },
         required: ['brick_id'],
       },
-      run: (args, exec, deps) =>
-        deps.orchestrator.provision(args.string('brick_id', true)!, actorFor(exec)),
+      run: (args, exec, _deps, call) =>
+        call.orchestrator.provision(args.string('brick_id', true)!, actorFor(exec)),
     },
     {
       name: 'brick_bind_supervisor',
@@ -627,8 +696,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str },
         required: ['brick_id'],
       },
-      run: (args, exec, deps) =>
-        deps.orchestrator.bindSupervisor(args.string('brick_id', true)!, actorFor(exec)),
+      run: (args, exec, _deps, call) =>
+        call.orchestrator.bindSupervisor(args.string('brick_id', true)!, actorFor(exec)),
     },
     {
       name: 'brick_dispatch_directive',
@@ -644,8 +713,8 @@ function toolSpecs(): readonly ToolSpec[] {
         },
         required: ['brick_id', 'title', 'instructions'],
       },
-      run: (args, exec, deps) =>
-        deps.orchestrator.dispatch(
+      run: (args, exec, _deps, call) =>
+        call.orchestrator.dispatch(
           args.string('brick_id', true)!,
           { title: args.string('title', true)!, instructions: args.string('instructions', true)! },
           actorFor(exec),
@@ -661,7 +730,7 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str },
         required: ['brick_id'],
       },
-      run: (args, _exec, deps) => deps.service.inspectBrick(args.string('brick_id', true)!),
+      run: (args, _exec, _deps, call) => call.service.inspectBrick(args.string('brick_id', true)!),
     },
     {
       name: 'brick_verify_contracts',
@@ -676,10 +745,10 @@ function toolSpecs(): readonly ToolSpec[] {
           write_report: bool,
         },
       },
-      run: (args, _exec, deps) => {
+      run: (args, _exec, _deps, call) => {
         const mode = args.string('mode') === 'live' ? 'live' : 'mock';
         const ids = (args.array('contract_ids') ?? []).filter(isString);
-        return deps.service.verify(mode, ids.length > 0 ? ids : undefined, args.bool('write_report') !== false);
+        return call.service.verify(mode, ids.length > 0 ? ids : undefined, args.bool('write_report') !== false);
       },
     },
     {
@@ -694,8 +763,8 @@ function toolSpecs(): readonly ToolSpec[] {
           release: bool,
         },
       },
-      run: (args, _exec, deps) =>
-        deps.service.integrate({
+      run: (args, _exec, _deps, call) =>
+        call.service.integrate({
           siblingMode: args.string('sibling_mode') === 'live' ? 'live' : 'mock',
           release: args.bool('release') === true,
         }),
@@ -710,8 +779,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str, build: bool },
         required: ['brick_id'],
       },
-      run: (args, _exec, deps) =>
-        deps.service.packBrick(args.string('brick_id', true)!, { build: args.bool('build') !== false }),
+      run: (args, _exec, _deps, call) =>
+        call.service.packBrick(args.string('brick_id', true)!, { build: args.bool('build') !== false }),
     },
     {
       name: 'brick_publish',
@@ -723,8 +792,8 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str, registry: { type: 'string', enum: ['local-registry'] }, build: bool },
         required: ['brick_id'],
       },
-      run: (args, _exec, deps) => {
-        const request = deps.service.requestPublish(args.string('brick_id', true)!, {
+      run: (args, _exec, _deps, call) => {
+        const request = call.service.requestPublish(args.string('brick_id', true)!, {
           registry: 'local-registry',
           build: args.bool('build') !== false,
         });
@@ -751,9 +820,9 @@ function toolSpecs(): readonly ToolSpec[] {
         },
         required: ['brick_id', 'layer'],
       },
-      run: (args, exec, deps) => {
+      run: (args, exec, _deps, call) => {
         const status = args.string('initial_status');
-        return deps.service.importBrick({
+        return call.service.importBrick({
           brickId: args.string('brick_id', true)!,
           layer: args.string('layer', true)!,
           actor: actorFor(exec),
@@ -771,10 +840,17 @@ function isString(value: unknown): value is string {
 }
 
 /**
- * Build the 19 Master tool definitions.
+ * Build the 22 `brick_*` tool definitions.
  *
  * Registration order is {@link MASTER_TOOL_NAMES}; the factory is pure so a test can construct the
  * definitions and reconcile names without booting a host.
+ *
+ * Every definition is wrapped in two gates that both run **before** any body code:
+ *
+ * 1. **Activation** (target §A) — the calling Agent must be a bricks-master or a bound supervisor.
+ *    Without it the call returns `TOOL_NOT_ACTIVATED`, so a stale catalogue cannot authorize work.
+ * 2. **Workspace resolution** (defect D) — the calling session's cwd decides *which* repo this call
+ *    touches. No workspace means `HOST_WORKSPACE_UNRESOLVED`, never `process.cwd()`.
  */
 export function createMasterTools(deps: ToolContextDeps): readonly ToolDefinition[] {
   const specs = toolSpecs();
@@ -791,7 +867,21 @@ export function createMasterTools(deps: ToolContextDeps): readonly ToolDefinitio
     description: spec.description,
     parameters: spec.parameters,
     output: objOut,
-    execute: (args: unknown, exec: ToolRunContext) => guarded(() => spec.run(new Args(args), exec, deps)),
+    execute: (args: unknown, exec: ToolRunContext) =>
+      guarded(() => {
+        const agent = exec?.agent;
+        if (!deps.activation.isActivated(agent)) {
+          throw new HostError(
+            'TOOL_NOT_ACTIVATED',
+            `"${spec.name}" is only available in a session that loaded the "${MASTER_SKILL_NAME}" skill.`,
+            { tool: spec.name },
+          );
+        }
+        const root = deps.roots.forSession(agent, spec.name);
+        const service = deps.services.get(root.rootDir);
+        const call: BoundCall = { service, orchestrator: deps.orchestratorFor(service), root };
+        return spec.run(new Args(args), exec, deps, call);
+      }),
   }));
 }
 
@@ -847,23 +937,60 @@ export function makeReportTool(brickId: string, sessionId: string): ToolDefiniti
 }
 
 // ---------------------------------------------------------------------------
-// Registration
+// The per-Agent tool registry
 // ---------------------------------------------------------------------------
 
 /**
- * Register every tool on the host context.
+ * The visibility half of target §A.
  *
- * Reads the services lazily via `ctx.get(...)` so a profile that lacks one of them still registers
- * the tools (the affected call then fails with `HOST_CAPABILITY_MISSING` rather than the plugin
- * refusing to load).
+ * A plain object registry (rather than the host's `AgentToolRegistry`) so this module stays free of
+ * DSH runtime imports — the plugin must load in a profile that has no `@deepseek-ai/dsh-tools` on
+ * its resolution path. `host/index.ts` mirrors every change here onto the host's real
+ * `AgentToolRegistry` when that service is present; when it is absent, the in-body activation gate
+ * still refuses unauthorized calls, so the security property never depends on the UI half.
  */
-export function registerTools(ctx: Context, deps: ToolContextDeps): { readonly names: readonly string[] } {
-  const tools = ctx.get('tools') as Context['tools'];
-  if (!tools || typeof tools.register !== 'function') {
-    throw new BricksError('INVALID_INPUT', 'This host exposes no tools service; brick_* tools cannot be registered.', {});
+export class ToolSurface {
+  private readonly granted = new Map<object, readonly string[]>();
+
+  /**
+   * Replace the set one Agent sees.
+   *
+   * Keyed by the Agent object: two Agents sharing a session id (a resume) are distinct members and
+   * must not inherit each other's grants.
+   */
+  grant(agent: object, names: readonly string[]): void {
+    this.granted.set(agent, [...names]);
   }
-  const definitions = createMasterTools(deps);
-  for (const definition of definitions) tools.register(definition);
-  return { names: definitions.map((d) => d.name) };
+
+  revoke(agent: object): void {
+    this.granted.delete(agent);
+  }
+
+  namesOf(agent: object | undefined): readonly string[] {
+    if (agent === undefined || agent === null) return [];
+    return this.granted.get(agent) ?? [];
+  }
+
+  isGranted(agent: object | undefined, name: string): boolean {
+    return this.namesOf(agent).includes(name);
+  }
+
+  get size(): number {
+    return this.granted.size;
+  }
 }
 
+/** Alias kept for readability at the call sites in `host/index.ts` and `host/orchestrator.ts`. */
+export type AgentToolSurface = ToolSurface;
+
+/**
+ * Build the 22 tool definitions for the registry.
+ *
+ * The definitions are registered **into the plugin-owned registry** by `host/index.ts`, which is
+ * `include`d into `ctx.tools`; each Agent only resolves the names it was granted. Nothing is
+ * registered on the plugin's own (global) tool layer, which is what used to make every `brick_*`
+ * tool visible to every session.
+ */
+export function createToolRegistry(deps: ToolContextDeps): readonly ToolDefinition[] {
+  return createMasterTools(deps);
+}

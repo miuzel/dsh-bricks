@@ -12,8 +12,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Blueprint, Brick } from '../../core/model.ts';
-import type { AgentLike } from '../types.ts';
+import type { AgentLike, ToolDefinition } from '../types.ts';
 import { apply, type BricksPluginHandle } from '../index.ts';
+import { MockAgentToolRegistry } from './mock-agent-tools.ts';
 import {
   MockAgents,
   MockSkills,
@@ -21,8 +22,8 @@ import {
   MockTools,
   MockWebServer,
   MockWorkspaceRegistry,
-  GLOBAL_SCOPE,
   makeContext,
+  emitToolResult,
   resetMockHost,
   type ContextParts,
 } from './mock-host.ts';
@@ -35,11 +36,28 @@ export interface Harness {
   readonly systemPrompt: MockSystemPrompt;
   readonly skills: MockSkills;
   readonly webServer: MockWebServer;
+  readonly registry: MockAgentToolRegistry;
   readonly handle: BricksPluginHandle;
   /** Plugin-scope tool invocation. */
   call(name: string, args?: unknown, sessionId?: string): Promise<unknown>;
   /** Invoke a tool in an agent's own scope (how the host dispatches for a session). */
   callAs(sessionId: string, name: string, args?: unknown): Promise<unknown>;
+  /**
+   * Emit the host signal that makes a session a bricks-master (a successful `skill` result).
+   *
+   * Tests call this explicitly so the "no skill load ⇒ no tools" side stays observable; `call` and
+   * `callAs` activate implicitly because the whole suite acts as the Master.
+   */
+  activate(sessionId: string): void;
+  /** The Agent object the harness uses for a session (created on first use). */
+  agentOf(sessionId: string): AgentLike;
+  /**
+   * Register a session whose workspace is `cwd` and return its Agent identity.
+   *
+   * Resolution tests need a session in a *specific* workspace; the default stand-ins live in
+   * `process.cwd()`, which is exactly the fallback those tests exist to rule out.
+   */
+  agentInWorkspace(sessionId: string, cwd: string): AgentLike;
   dispose(): void;
 }
 
@@ -48,8 +66,18 @@ export interface HarnessOptions {
   readonly headless?: boolean;
   /** Absolute root override (defaults to a fresh temp dir). */
   readonly root?: string;
+  /**
+   * Load the plugin the way a real profile does: **no** absolute `root` in the config.
+   *
+   * The default harness pins an absolute root so single-repo tests are deterministic. Resolution
+   * tests need the deployed shape instead, where each operation resolves `<session cwd>/.dsh-brick-project`.
+   */
+  readonly perWorkspaceRoot?: boolean;
   readonly supervisorPreset?: string;
 }
+
+/** The session id session-less harness calls act as (target §A: no global tool surface any more). */
+export const DEFAULT_MASTER = 'harness-master';
 
 /** A minimal, valid blueprint: two layers, one brick, no siblings (siblings are optional). */
 export function blueprintFixture(): Blueprint {
@@ -192,6 +220,9 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   // Agent contexts are children of the plugin context: they inherit these service instances.
   agents.sharedFor = () => ({ systemPrompt, skills });
 
+  // The per-Agent registry the plugin fills and includes (target §A). Built here so the harness can
+  // assert "this Agent was granted exactly these tools" without reaching into plugin internals.
+  const registry = new MockAgentToolRegistry();
   const parts: ContextParts = {
     tools,
     agents,
@@ -199,34 +230,92 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     systemPrompt,
     skills,
     ...(options.headless === true ? {} : { webServer }),
-    services: { sandboxPolicy: { workspaceRoot: root } },
+    services: {
+      // A deployed profile without a deployment-wide workspace root is the honest default for
+      // resolution tests: nothing is known until an operation supplies its own workspace.
+      ...(options.perWorkspaceRoot === true ? {} : { sandboxPolicy: { workspaceRoot: root } }),
+      // Same contract as the real factory: build a registry and register every definition into it.
+      agentToolRegistryFactory: (defs: readonly ToolDefinition[]) => {
+        for (const definition of defs) registry.register(definition);
+        return registry;
+      },
+    },
   };
   const ctx = makeContext(parts);
 
   const handle = apply(ctx, {
-    // Absolute root: deterministic and independent of cwd.
-    root,
+    // Absolute root: deterministic and independent of cwd. `perWorkspaceRoot` drops it so the
+    // plugin behaves exactly as deployed: one root per operation workspace (defect D).
+    ...(options.perWorkspaceRoot === true ? {} : { root }),
     ...(options.supervisorPreset !== undefined ? { supervisorPreset: options.supervisorPreset } : {}),
   });
+
+  /** Stable stand-in identities so repeated calls for one session share an activation. */
+  const standIns = new Map<string, AgentLike>();
+
+  /** The stable Agent identity for a session (host-created, or a stand-in). */
+  const agentOf = (sessionId: string): AgentLike => {
+    const live = agents.get(sessionId as never);
+    if (live !== undefined) return live;
+    let agent = standIns.get(sessionId);
+    if (agent === undefined) {
+      agent = sessionStandIn(sessionId);
+      standIns.set(sessionId, agent);
+    }
+    return agent;
+  };
+
+  /** A session whose workspace is `cwd` (overrides any earlier stand-in for the same id). */
+  const agentInWorkspace = (sessionId: string, cwd: string): AgentLike => {
+    const live = agents.get(sessionId as never);
+    if (live !== undefined) return live;
+    const agent: AgentLike = {
+      id: sessionId as never,
+      session: { id: sessionId as never, header: { cwd } },
+      followup: () => {
+        /* stand-ins are not addressable */
+      },
+    };
+    standIns.set(sessionId, agent);
+    tools.bindScope(`agent:${sessionId}`, agent);
+    return agent;
+  };
+
+  /** Emit `tools/result` for a successful use of the `skill` tool on dsh-bricks-master. */
+  const activate = (sessionId: string): void => {
+    // Make the mock tool view resolve `agent:<id>` to this identity, so a grant is observable there.
+    tools.bindScope(`agent:${sessionId}`, agentOf(sessionId));
+    emitToolResult(
+      { callId: 'activate', name: 'skill', arguments: { name: 'dsh-bricks-master' }, agent: agentOf(sessionId) },
+      { name: 'dsh-bricks-master', content: '' },
+    );
+  };
 
   return {
     root,
     tools,
+    registry,
+    activate,
+    agentOf,
+    agentInWorkspace,
     agents,
     workspaces,
     systemPrompt,
     skills,
     webServer,
     handle,
-    call: (name, args, sessionId) =>
-      tools.execute(
-        GLOBAL_SCOPE,
-        name,
-        args ?? {},
-        sessionId !== undefined ? { agent: agents.get(sessionId as never) ?? sessionStandIn(sessionId) } : undefined,
-      ),
+    // A call with no explicit session acts as the harness' default Master: target §A removed the
+    // global tool surface, so "session-less" is no longer a place a brick tool can be invoked from.
+    call: (name, args, sessionId) => {
+      const acting = sessionId ?? DEFAULT_MASTER;
+      activate(acting);
+      const agent = agentOf(acting);
+      return tools.execute(`agent:${acting}`, name, args ?? {}, { agent });
+    },
     callAs: (sessionId, name, args) => {
-      const agent = agents.get(sessionId as never) ?? sessionStandIn(sessionId);
+      activate(sessionId);
+      tools.bindScope(`agent:${sessionId}`, agentOf(sessionId));
+      const agent = agentOf(sessionId);
       return tools.execute(`agent:${sessionId}`, name, args ?? {}, { agent });
     },
     dispose: () => {

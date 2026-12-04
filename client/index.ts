@@ -37,7 +37,7 @@ import {
   type TranslateFn,
 } from './i18n.ts';
 import { BlueprintView } from './components/BlueprintView.tsx';
-import { HeaderBadge, SessionRowMarker } from './components/HeaderBadge.tsx';
+import { HeaderBadge, MasterBadge, SessionRowMarker, sessionIdFromProps } from './components/HeaderBadge.tsx';
 import { probeUiWorkspace, useLocaleRevision, useStore, type LocaleSourceLike, type UiWorkspaceLike } from './hooks.ts';
 import { badgeCounts } from './canvas-model.ts';
 
@@ -172,7 +172,11 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
 
       const t = (key: string, params?: Readonly<Record<string, string | number>>): string => runtime.t(key, params);
 
-      // -- conversation.view ----------------------------------------------------
+      // -- conversation.view (target §C: bricks-master sessions only) ------------
+      // The gate lives in the *render callback*, not in a global flag: the slot is registered on
+      // every session (the host offers no per-session visibility predicate), and the callback
+      // returns `null` unless the session it is mounted in is the bound master. A non-master
+      // session therefore shows no tab at all.
       ctx.slots.inject('conversation.view', () =>
         ctx.slots.register(
           {
@@ -184,11 +188,12 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
             locale: I18N_NAMESPACE,
           },
           (props) =>
-            React.createElement(BlueprintView, {
+            React.createElement(MasterGatedView, {
               store,
               api,
               t,
               i18n: runtime,
+              sessionId: sessionIdFromProps(props),
               host: typeof props['host'] === 'string' ? (props['host'] as string) : 'conversation',
               uiWorkspace: probeUiWorkspace(ctx),
             }),
@@ -199,7 +204,7 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
       ctx.slots.inject('conversation.session.header.actions', () =>
         ctx.slots.register(
           { name: 'conversation.session.header.actions', id: HEADER_SLOT_ID, order: -8, locale: I18N_NAMESPACE },
-          () => React.createElement(HeaderBadgeConnector, { store, t, i18n: runtime }),
+          (props) => React.createElement(HeaderBadgeConnector, { store, t, i18n: runtime, props }),
         ),
       );
 
@@ -253,14 +258,15 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
               sidebarSlots.register(
                 { name: 'sidebar.right.pane.tab', key: SIDEBAR_TAB_ID, locale: I18N_NAMESPACE },
                 (props) =>
-                  React.createElement(BlueprintView, {
+                  // §C: the right-hand tab is the same master-only view.
+                  React.createElement(MasterGatedView, {
                     store,
                     api,
                     t,
                     i18n: runtime,
+                    sessionId: sessionIdFromProps(props),
                     host: 'sidebar',
                     uiWorkspace: probeUiWorkspace(scope),
-                    ...(typeof props['sessionId'] === 'string' ? { sessionId: props['sessionId'] as string } : {}),
                   }),
               )));
             own(sidebarSlots.inject('sidebar.right.pane.tab.title', () =>
@@ -296,6 +302,9 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
       VIEW_SLOT_ID,
       HEADER_SLOT_ID,
       SIDEBAR_TAB_ID,
+      MasterGatedView,
+      MasterBadge,
+      sessionIdFromProps,
     },
   };
 }
@@ -323,11 +332,12 @@ function SidebarTabTitle(props: {
   );
 }
 
-/** Header badge wired to the shared store (the view owns the stream; the badge only reads). */
+/** Header actions wired to the shared store (the view owns the stream; the badge only reads). */
 function HeaderBadgeConnector(props: {
   readonly store: BricksStore;
   readonly t: TranslateFn;
   readonly i18n?: LocaleSourceLike | null;
+  readonly props?: Record<string, unknown>;
 }): React.ReactElement | null {
   const state = useStore(props.store);
   const counts = badgeCounts({
@@ -336,7 +346,76 @@ function HeaderBadgeConnector(props: {
     pendingApprovals: state.data?.pendingApprovals ?? [],
     pendingQuestions: state.data?.pendingQuestions ?? [],
   });
-  return React.createElement(HeaderBadge, { counts, role: null, t: props.t, i18n: props.i18n ?? null });
+  const masterSessionId = state.data?.bindings?.master_session_id ?? null;
+  const sessionId = sessionIdFromProps(props.props);
+  // Two seats, one slot: the §B master badge (session-bound) and the existing attention chip
+  // (counts, repo-wide). Either may render nothing.
+  const badge = React.createElement(HeaderBadge, { counts, role: null, t: props.t, i18n: props.i18n ?? null });
+  const master = React.createElement(MasterBadge, {
+    visibleSessionId: sessionId,
+    masterSessionId,
+    t: props.t,
+    i18n: props.i18n ?? null,
+  });
+  if (sessionId === null) return badge;
+  return React.createElement(React.Fragment, null, master, badge);
+}
+
+/** The workspace a session belongs to, as the host's `uiWorkspace` service reports it. */
+function workspaceOfSession(uiWorkspace: UiWorkspaceLike | null, sessionId: string | null): string | null {
+  const bySession = (uiWorkspace as (UiWorkspaceLike & { readonly bySession?: unknown }) | null)?.bySession as
+    | ((id: string) => unknown)
+    | undefined;
+  if (sessionId !== null && typeof bySession === 'function') {
+    try {
+      const value = bySession(sessionId);
+      if (typeof value === 'string' && value !== '') return value;
+    } catch {
+      // An unavailable lookup simply means "no per-session workspace"; the shared binding applies.
+    }
+  }
+  return null;
+}
+
+/**
+ * The blueprint view, rendered only for the **bound bricks-master session** (target §C).
+ *
+ * The check is deliberately on `sessionId === bindings.master_session_id`, read from the store's
+ * `GET /state` snapshot — the same authoritative source the rest of the UI uses. It is *not* "did
+ * this session load the skill": a session can be a bricks-master without being this repo's Master
+ * (several projects per machine), and the blueprint view belongs to whoever is bound here.
+ *
+ * Until the first state load lands, `data` is `null` and the view renders nothing: briefly showing
+ * the view to everybody and then hiding it would be worse than showing it a moment late.
+ */
+export function MasterGatedView(props: {
+  readonly store: BricksStore;
+  readonly api: BricksApi;
+  readonly t: TranslateFn;
+  readonly i18n?: LocaleSourceLike | null;
+  readonly sessionId: string | null;
+  readonly host: string;
+  readonly uiWorkspace: UiWorkspaceLike | null;
+}): React.ReactElement | null {
+  const state = useStore(props.store);
+  // Bind the shared client to *this* surface's workspace before reading (target §C/D): the store is
+  // plugin-scoped and was built once, but each session lives in its own project.
+  const workspacePath = workspaceOfSession(props.uiWorkspace, props.sessionId);
+  React.useEffect(() => {
+    if (props.api.bindWorkspace(workspacePath)) void props.store.refresh();
+  }, [workspacePath, props.api, props.store]);
+  if (props.sessionId === null) return null;
+  const masterSessionId = state.data?.bindings?.master_session_id ?? null;
+  if (masterSessionId === null || masterSessionId !== props.sessionId) return null;
+  return React.createElement(BlueprintView, {
+    store: props.store,
+    api: props.api,
+    t: props.t,
+    i18n: props.i18n ?? null,
+    host: props.host,
+    uiWorkspace: props.uiWorkspace,
+    sessionId: props.sessionId,
+  });
 }
 
 /** Session-row marker wired to the shared store. */

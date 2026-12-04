@@ -63,6 +63,66 @@ export class MockTools implements ToolsService {
   readonly calls: RecordedCall[] = [];
   readonly guards: ((execution: ToolExecution) => string | { reason: string } | undefined)[] = [];
   private readonly byScope = new Map<string, Map<string, ToolDefinition>>();
+  /**
+   * Included registries, exactly as `ctx.tools.include(registry)` works on the real host: their
+   * entries reach every scope, and a registry that gates per Agent decides which of its own names an
+   * Agent resolves.
+   */
+  private readonly includes: {
+    getAll(agent?: AgentLike): readonly ToolDefinition[];
+    get(name: string, agent?: AgentLike): ToolDefinition | undefined;
+  }[] = [];
+
+  /**
+   * Scope label -> Agent object, so an `agent:<id>` scope can be resolved to the identity the
+   * per-Agent registry keys its grants on (the real host does this with cordis scope keys).
+   */
+  readonly agentsByScope = new Map<string, AgentLike>();
+
+  /**
+   * Tool names registered **directly on a scope** (excluding included registries).
+   *
+   * This is the surface a global registration would create, and it is the one the target §A defect
+   * actually produced: `apply()` calling `ctx.tools.register()` for all 22 tools. Included per-Agent
+   * registries are deliberately excluded here — their entries are granted, not registered on the
+   * plugin layer.
+   */
+  ownNamesIn(scope = GLOBAL_SCOPE): readonly string[] {
+    return [...(this.byScope.get(scope)?.keys() ?? [])];
+  }
+
+  /** Every scope label that holds a direct registration. */
+  scopesWithRegistrations(): readonly string[] {
+    return [...this.byScope.entries()].filter(([, bucket]) => bucket.size > 0).map(([scope]) => scope);
+  }
+
+  /** Register the Agent behind one scope label (called when an agent-scoped context is built). */
+  bindScope(scope: string, agent: AgentLike): void {
+    this.agentsByScope.set(scope, agent);
+  }
+
+  /** The Agent a scope label stands for, when known. */
+  agentInScope(scope: string): AgentLike | undefined {
+    return this.agentsByScope.get(scope);
+  }
+
+  include(source: unknown): () => void {
+    const registry = source as {
+      getAll?: (agent?: AgentLike) => readonly ToolDefinition[];
+      get?: (name: string, agent?: AgentLike) => ToolDefinition | undefined;
+    };
+    if (registry === null || registry === undefined) throw new Error('tools.include(undefined)');
+    const entry = {
+      getAll: (agent?: AgentLike) => (typeof registry.getAll === 'function' ? registry.getAll(agent) : []),
+      get: (name: string, agent?: AgentLike) =>
+        typeof registry.get === 'function' ? registry.get(name, agent) : undefined,
+    };
+    this.includes.push(entry);
+    return () => {
+      const index = this.includes.indexOf(entry);
+      if (index >= 0) this.includes.splice(index, 1);
+    };
+  }
 
   register(tool: ToolDefinition): () => void {
     const scope = currentScope();
@@ -89,14 +149,42 @@ export class MockTools implements ToolsService {
     };
   }
 
-  /** Tool names visible in one scope (default: the plugin/global scope). */
+  /**
+   * Is any brick tool visible to a session that has not activated?
+   *
+   * The real host's *unscoped* view lists every registered tool (so catalogues and restrictions can
+   * name them before an Agent sees one) — that is a host bookkeeping surface, not a session's tool
+   * list. What a session actually resolves is the `agent:<id>` scope, and that is what target §A
+   * constrains, so the negative assertion reads through {@link namesIn} with an agent scope.
+   */
   namesIn(scope = GLOBAL_SCOPE): readonly string[] {
-    return [...(this.byScope.get(scope)?.keys() ?? [])];
+    const own = [...(this.byScope.get(scope)?.keys() ?? [])];
+    // Included registries are asked with the *agent* scope; a per-Agent gate filters here, which is
+    // what makes "a session that never loaded the skill sees nothing" observable.
+    // An included per-Agent registry contributes only to the Agent it granted. A scope label with
+    // no bound identity resolves nothing — that is exactly a session that never activated.
+    const agent = this.agentInScope(scope);
+    if (agent !== undefined) {
+      for (const include of this.includes) {
+        for (const definition of include.getAll(agent)) {
+          if (!own.includes(definition.name)) own.push(definition.name);
+        }
+      }
+    }
+    return own;
   }
 
   /** Look one tool up in a scope; `undefined` when the scope cannot see it. */
   get(scope: string, name: string): ToolDefinition | undefined {
-    return this.byScope.get(scope)?.get(name);
+    const own = this.byScope.get(scope)?.get(name);
+    if (own !== undefined) return own;
+    const agent = this.agentInScope(scope);
+    if (agent === undefined) return undefined;
+    for (const include of this.includes) {
+      const found = include.get(name, agent);
+      if (found !== undefined) return found;
+    }
+    return undefined;
   }
 
   /**
@@ -222,6 +310,8 @@ export class MockAgents implements AgentRegistry {
     const agent = new MockAgent(sessionId, meta);
     const scope = `agent:${sessionId}`;
     this.lives.set(sessionId, agent);
+    // The agent-scoped tool view must be able to resolve this identity (grants are per Agent).
+    (this.toolsFor(scope) as { bindScope?: (scope: string, agent: AgentLike) => void } | undefined)?.bindScope?.(scope, agent);
     this.created.push({
       sessionId,
       meta,
@@ -532,6 +622,42 @@ export function emitSessionEvent(session: { id: string }, event: { type: string;
   const bucket = listeners.get('session/event');
   if (bucket === undefined) return;
   for (const listener of [...bucket]) (listener as unknown as (s: unknown, e: unknown) => void)(session, event);
+}
+
+/**
+ * Deliver one `tools/result` to every registered listener.
+ *
+ * This is the host's own notification after a tool call settles, and it is how a session becomes a
+ * bricks-master in practice (`skill` → `dsh-bricks-master`). Without it the activation tests would be
+ * asserting against a signal the harness never emits.
+ */
+export function emitToolResult(
+  exec: { readonly callId?: string; readonly name: string; readonly arguments?: unknown; readonly agent?: AgentLike },
+  result: unknown,
+): void {
+  const bucket = listeners.get('tools/result');
+  if (bucket === undefined) return;
+  const execution = {
+    callId: exec.callId ?? 'call-test',
+    name: exec.name,
+    arguments: exec.arguments ?? {},
+    ...(exec.agent !== undefined ? { agent: exec.agent } : {}),
+  };
+  for (const listener of [...bucket]) (listener as unknown as (e: unknown, r: unknown) => void)(execution, result);
+}
+
+/** Deliver one `agent/created` to every registered listener (resume/restore path). */
+export function emitAgentCreated(agent: AgentLike): void {
+  const bucket = listeners.get('agent/created');
+  if (bucket === undefined) return;
+  for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, source: 'startup' });
+}
+
+/** Deliver one `agent/disposed` to every registered listener. */
+export function emitAgentDisposed(agent: AgentLike): void {
+  const bucket = listeners.get('agent/disposed');
+  if (bucket === undefined) return;
+  for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent });
 }
 
 /** Reset all module-level mock state (tests run in one process). */

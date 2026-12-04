@@ -56,6 +56,8 @@ export type HostErrorCode =
   | 'METHOD_NOT_ALLOWED'
   | 'WEB_SERVER_UNAVAILABLE'
   | 'HOST_CAPABILITY_MISSING'
+  | 'HOST_WORKSPACE_UNRESOLVED'
+  | 'TOOL_NOT_ACTIVATED'
   | 'BAD_JSON';
 
 const HOST_STATUS_BY_CODE: Readonly<Record<HostErrorCode, number>> = {
@@ -65,6 +67,10 @@ const HOST_STATUS_BY_CODE: Readonly<Record<HostErrorCode, number>> = {
   METHOD_NOT_ALLOWED: 405,
   WEB_SERVER_UNAVAILABLE: 503,
   HOST_CAPABILITY_MISSING: 501,
+  // No workspace context means the request is refused, not that the server is broken.
+  HOST_WORKSPACE_UNRESOLVED: 409,
+  // A tool nobody was granted is a refusal of authority, not a missing server capability.
+  TOOL_NOT_ACTIVATED: 403,
   BAD_JSON: 400,
 };
 

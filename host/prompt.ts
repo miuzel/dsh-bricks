@@ -100,7 +100,19 @@ export function loadPromptAssets(moduleUrl?: string): PromptAssets {
  * still hits). It never throws — a repo mid-initialization renders "not initialized" instead of
  * failing the turn.
  */
-export function renderSituation(service: BricksService): string {
+/**
+ * Render the situational context for one repo.
+ *
+ * A function (or `null`) is accepted instead of only a service because the situation must describe
+ * **the session's own workspace** (defect D): the provider is registered once on the plugin context
+ * but re-evaluated per assembly. A resolver returning `null` means "this profile has no workspace
+ * yet", which renders an honest prompt rather than a cwd-derived guess.
+ */
+export function renderSituation(source: BricksService | (() => BricksService | null) | null): string {
+  const service = typeof source === 'function' ? source() : source;
+  if (service === null) {
+    return '## dsh-bricks state\n\nunavailable: no workspace context yet.\n';
+  }
   let situation;
   try {
     situation = service.getSituation();
@@ -211,11 +223,12 @@ export interface PromptRegistrationResult {
  */
 export function registerPrompts(
   ctx: Context,
-  service: BricksService,
+  service: BricksService | (() => BricksService | null) | null,
   assets: PromptAssets,
   log: (message: string) => void = () => {},
 ): PromptRegistrationResult {
   const result = { guideHint: false, situation: false, skill: false };
+  const serviceOrResolver = service;
 
   const systemPrompt = (ctx.get('systemPrompt') as SystemPromptService | undefined) ?? null;
   if (systemPrompt && typeof systemPrompt.section === 'function') {
@@ -237,7 +250,7 @@ export function registerPrompts(
         name: SITUATION_CONTEXT,
         order: 40,
         interpolate: false,
-        text: () => renderSituation(service),
+        text: () => renderSituation(serviceOrResolver),
       };
       systemPrompt.context(context);
       result.situation = true;

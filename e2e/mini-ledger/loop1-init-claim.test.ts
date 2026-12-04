@@ -40,7 +40,7 @@ function bootLedger(): { host: E2EHost; blueprint: ReturnType<typeof makeMiniLed
 }
 
 describe('loop 1 — brick_init + brick_claim_master', () => {
-  it('exposes exactly the documented Master tools and nothing user-only, before any init', () => {
+  it('exposes exactly the documented Master tools to a bricks-master session, and nothing user-only', () => {
     const host = createE2EHost();
     try {
       // Pinned to the catalogue AND to the Phase-4 count: a tool added without updating
@@ -49,9 +49,12 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
       assert.equal(host.handle.tools.length, 22);
       assert.deepEqual([...host.handle.tools].sort(), [...MASTER_TOOL_NAMES].sort());
 
-      // The Master tools live on the plugin (global) scope — that is where `apply()` registers them,
-      // and where every session inherits them from — so they are dispatchable before any claim.
-      for (const name of MASTER_TOOL_NAMES) assert.equal(host.visibleGlobal(name), true, `${name} missing`);
+      // Target §A: nothing is visible until the session loads dsh-bricks-master, and the full
+      // catalogue appears for that session afterwards. Both sides are asserted so "hidden" cannot
+      // pass by accident.
+      assert.equal(host.visible(MASTER, 'brick_init'), false, 'no brick tool before the skill loads');
+      host.activate(MASTER);
+      for (const name of MASTER_TOOL_NAMES) assert.equal(host.visible(MASTER, name), true, `${name} missing`);
 
       // The supervisor-exclusive report tool is agent-scoped only, and no User-Only capability
       // exists as a tool anywhere.
@@ -59,7 +62,7 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
       assert.equal(host.visibleGlobal(REPORT_TOOL_NAME), false);
       for (const capability of USER_ONLY_CAPABILITIES) {
         for (const name of [capability, `brick_${capability}`]) {
-          assert.equal(host.visibleGlobal(name), false, `${name} must not be an agent tool`);
+          assert.equal(host.visible(MASTER, name), false, `${name} must not be an agent tool`);
         }
       }
     } finally {

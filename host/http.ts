@@ -58,6 +58,22 @@ interface RouteContext {
   readonly notifyMaster: (text: string) => void;
 }
 
+/**
+ * The plugin-wide dependencies a request is dispatched with, before a root is chosen.
+ *
+ * `resolve` turns one request into a {@link RouteContext}: it reads `?workspace=`, picks (or
+ * creates) that workspace's service and orchestrator, and throws `HOST_WORKSPACE_UNRESOLVED` when
+ * there is no workspace — never falling back to the server's own cwd (defect D).
+ */
+export interface HttpDispatchDeps {
+  readonly resolve: (request: {
+    readonly query: Readonly<Record<string, string>>;
+    readonly headers: Readonly<Record<string, string | undefined>> | undefined;
+    readonly operation: string;
+  }) => RouteContext;
+  readonly notifyMaster: (text: string) => void;
+}
+
 type RouteHandler = (request: RouteRequest, context: RouteContext) => unknown | Promise<unknown>;
 
 /** Body parsing: a route with no body must not fail on `Content-Length: 0`. */
@@ -353,7 +369,7 @@ function writeJson(res: HttpResponseLike, status: number, payload: unknown): voi
 export async function handleRequest(
   req: HttpRequestLike,
   res: HttpResponseLike,
-  context: RouteContext,
+  deps: HttpDispatchDeps,
 ): Promise<void> {
   const method = (req.method ?? 'GET').toUpperCase();
   const { path, query } = parseUrl(typeof req.url === 'string' ? req.url : undefined);
@@ -365,9 +381,18 @@ export async function handleRequest(
   const rest = path.slice(API_PREFIX.length).replace(/^\/+/, '');
   const segments = rest.length === 0 ? [] : rest.split('/');
 
+  const headers = (req as { headers?: Record<string, string | undefined> }).headers;
+
   // -- SSE: owns the response; never returns until the client disconnects -------------
   if (method === 'GET' && segments.length === 1 && segments[0] === 'events') {
-    streamEvents(res, context.service, query);
+    let streamContext: RouteContext;
+    try {
+      streamContext = deps.resolve({ query, headers, operation: 'GET /events' });
+    } catch (error) {
+      writeJson(res, httpStatusFor(error), toHostErrorBody(error));
+      return;
+    }
+    streamEvents(res, streamContext.service, query);
     return;
   }
 
@@ -391,6 +416,8 @@ export async function handleRequest(
   try {
     const params = matchPattern(route.pattern, segments) ?? {};
     const body = method === 'GET' || method === 'DELETE' ? await safeBody(req) : await readJsonBody(req);
+    // The root is a property of the *request*, not of the plugin instance (defect D).
+    const context = deps.resolve({ query, headers, operation: `${method} ${path}` });
     const result = await route.handler({ params, query, body, req }, context);
     writeJson(res, 200, result === undefined ? { ok: true } : result);
   } catch (error) {
@@ -490,21 +517,18 @@ export interface HttpRegistration {
  */
 export function registerHttp(
   ctx: Context,
-  service: BricksService,
-  orchestrator: Orchestrator,
-  notifyMaster: (text: string) => void,
+  dispatch: HttpDispatchDeps,
   log: (message: string) => void = () => {},
 ): HttpRegistration {
   const webServer = (ctx.get('webServer') as WebServer | undefined) ?? null;
   if (webServer === null || typeof webServer.register !== 'function') {
     return { registered: false, prefix: API_PREFIX, reason: 'no webServer in this profile (headless)' };
   }
-  const context: RouteContext = { service, orchestrator, notifyMaster };
   try {
     webServer.register({
       kind: 'prefix',
       path: API_PREFIX,
-      handler: (req, res) => handleRequest(req, res, context),
+      handler: (req, res) => handleRequest(req, res, dispatch),
     });
     log(`dsh-bricks: registered ${API_PREFIX} (REST + SSE)`);
     return { registered: true, prefix: API_PREFIX, reason: null };

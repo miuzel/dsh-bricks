@@ -28,6 +28,7 @@ import type { Blueprint, Brick, Contract, Layer } from '../../core/model.ts';
 import { SUPPORTED_SCHEMA_VERSION } from '../../core/model.ts';
 import type { BricksPluginHandle } from '../../host/index.ts';
 import { apply } from '../../host/index.ts';
+import { MockAgentToolRegistry } from '../../host/tests/mock-agent-tools.ts';
 import {
   MockAgents,
   MockSkills,
@@ -37,6 +38,7 @@ import {
   MockWorkspaceRegistry,
   GLOBAL_SCOPE,
   emitSessionEvent,
+  emitToolResult,
   makeContext,
   resetMockHost,
   type ContextParts,
@@ -747,6 +749,13 @@ export interface E2EHost {
   visible(sessionId: string, name: string): boolean;
   /** Whether a tool name is visible in the plugin/global scope. */
   visibleGlobal(name: string): boolean;
+  /**
+   * Make `sessionId` a bricks-master, the way the host does when the `dsh-bricks-master` skill loads.
+   *
+   * Target §A: no skill load, no `brick_*` tools. The e2e suite acts as the Master, so it activates
+   * the session explicitly instead of getting the tools for free.
+   */
+  activate(sessionId: string): void;
   /** Issue one HTTP request against the real `/api/dsh-bricks` handler. */
   http(method: string, path: string, body?: unknown): Promise<MockResponse>;
   /** Deliver a `session/event` exactly as the host does after a turn commits. */
@@ -797,6 +806,9 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
   agents.toolsFor = () => tools;
   agents.sharedFor = () => ({ systemPrompt, skills });
 
+  // The per-Agent tool registry (target §A): the plugin fills it, and each session joins only after
+  // loading dsh-bricks-master. Without it the e2e host cannot observe the activation gate at all.
+  const registry = new MockAgentToolRegistry();
   const parts: ContextParts = {
     tools,
     agents,
@@ -804,11 +816,19 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
     systemPrompt,
     skills,
     ...(options.headless === true ? {} : { webServer }),
-    services: { sandboxPolicy: { workspaceRoot: baseRoot } },
+    services: {
+      sandboxPolicy: { workspaceRoot: baseRoot },
+      agentToolRegistryFactory: (defs: readonly import('../../host/types.ts').ToolDefinition[]) => {
+        for (const definition of defs) registry.register(definition);
+        return registry;
+      },
+    },
   };
   const ctx = makeContext(parts);
-  const handle = apply(ctx, { root: project });
   const root = join(baseRoot, project);
+  // Absolute root: the e2e project IS the repo. A *relative* root would be joined onto each
+  // session's cwd (which is already `<base>/<project>`), producing `<base>/<project>/<project>`.
+  const handle = apply(ctx, { root });
 
   const standIns = new Map<string, AgentLike>();
   const standIn = (sessionId: string, cwd = root): AgentLike => {
@@ -817,6 +837,8 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
       agent = makeStandIn(sessionId, cwd);
       standIns.set(sessionId, agent);
     }
+    // Let the agent-scoped tool view resolve `agent:<id>` to this identity (grants are per Agent).
+    tools.bindScope(`agent:${sessionId}`, agent);
     return agent;
   };
 
@@ -831,16 +853,43 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
     webServer,
     // The Master session usually does not exist as a host-created agent: `standIn` gives it an
     // identity, which is exactly what the tool layer reads (`agent.session.id`).
-    call: (sessionId, name, args) =>
-      tools.execute(GLOBAL_SCOPE, name, args ?? {}, { agent: agents.get(sessionId as never) ?? standIn(sessionId) }),
-    callScoped: (sessionId, name, args) =>
-      tools.execute(`agent:${sessionId}`, name, args ?? {}, {
-        agent: agents.get(sessionId as never) ?? standIn(sessionId),
-      }),
+    // Target §A: a session reaches the brick tools only after loading dsh-bricks-master, so the
+    // e2e suite activates the acting session first — exactly the host signal a real master emits.
+    call: (sessionId, name, args) => {
+      const agent = agents.get(sessionId as never) ?? standIn(sessionId);
+      emitToolResult(
+        { callId: 'e2e-activate', name: 'skill', arguments: { name: 'dsh-bricks-master' }, agent },
+        { name: 'dsh-bricks-master', content: '' },
+      );
+      return tools.execute(`agent:${sessionId}`, name, args ?? {}, { agent });
+    },
+    callScoped: (sessionId, name, args) => {
+      const agent = agents.get(sessionId as never) ?? standIn(sessionId);
+      emitToolResult(
+        { callId: 'e2e-activate', name: 'skill', arguments: { name: 'dsh-bricks-master' }, agent },
+        { name: 'dsh-bricks-master', content: '' },
+      );
+      return tools.execute(`agent:${sessionId}`, name, args ?? {}, { agent });
+    },
     callUnbound: (name, args) => tools.execute(GLOBAL_SCOPE, name, args ?? {}, {}),
     visible: (sessionId, name) => tools.get(`agent:${sessionId}`, name) !== undefined,
     visibleGlobal: (name) => tools.get(GLOBAL_SCOPE, name) !== undefined,
-    http: (method, path, body) => webServer.request(method, `/api/dsh-bricks${path}`, body),
+    activate: (sessionId) => {
+      // Drive the real host signal: a successful `skill` tool result for dsh-bricks-master.
+      emitToolResult(
+        { callId: 'e2e-activate', name: 'skill', arguments: { name: 'dsh-bricks-master' }, agent: standIn(sessionId) },
+        { name: 'dsh-bricks-master', content: '' },
+      );
+    },
+    // The real client always appends `?workspace=` (see `client/api.ts#buildUrl`); a request
+    // without one has no workspace and is refused by design (defect D). Mirror the client here.
+    http: (method, path, body) => {
+      const sep = path.includes('?') ? '&' : '?';
+      const withWorkspace = path.includes('workspace=')
+        ? path
+        : `${path}${sep}workspace=${encodeURIComponent(root)}`;
+      return webServer.request(method, `/api/dsh-bricks${withWorkspace}`, body);
+    },
     emitSessionEvent: (sessionId, event) => emitSessionEvent({ id: sessionId }, event),
     standIn,
     dispose: () => {

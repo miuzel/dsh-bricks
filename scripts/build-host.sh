@@ -22,6 +22,11 @@ DIST="$REPO_ROOT/dist"
 HOST_BUNDLE="$DIST/host.js"
 PROMPTS_DIST="$DIST/prompts"
 PROMPTS_SRC="$REPO_ROOT/prompts"
+# standalone scripts/ 生成器的模板源码。`core/scripts.ts` 用 `new URL('./script-templates/', import.meta.url)`
+# 定位它们，打包后 `import.meta.url` = dist/host.js ⇒ 运行时读 `dist/script-templates/`。
+# 漏拷这一目录时 brick_init 必然 ENOENT（缺陷 E 的实测复现），所以它是构建产物的一部分。
+SCRIPT_TEMPLATES_SRC="$REPO_ROOT/core/script-templates"
+SCRIPT_TEMPLATES_DIST="$DIST/script-templates"
 
 CHECK_ONLY=0
 if [ "${1:-}" = "--check" ]; then CHECK_ONLY=1; fi
@@ -53,7 +58,14 @@ if [ "$CHECK_ONLY" = "1" ]; then
     echo "❌ dist/prompts/ 与 prompts/ 不一致（陈旧资产）；请运行 bash scripts/build-host.sh 重建。" >&2
     exit 1
   fi
-  echo "✅ dist/ 新鲜（host.js 与 prompts/ 均与源码一致）"
+  # script-templates/ 同理：它是 brick_init 的运行时依赖，缺一个模板就是一次 ENOENT。
+  # 用**集合相等**（而非计数）对账：新增模板无需改脚本，缺任何一个都判红。
+  if ! diff -rq "$SCRIPT_TEMPLATES_SRC" "$SCRIPT_TEMPLATES_DIST" >/dev/null 2>&1; then
+    echo "❌ dist/script-templates/ 与 core/script-templates/ 不一致（陈旧或缺失）；请运行 bash scripts/build-host.sh 重建。" >&2
+    diff -rq "$SCRIPT_TEMPLATES_SRC" "$SCRIPT_TEMPLATES_DIST" 2>&1 | sed 's/^/   /' >&2
+    exit 1
+  fi
+  echo "✅ dist/ 新鲜（host.js、prompts/ 与 script-templates/ 均与源码一致）"
   exit 0
 fi
 
@@ -64,7 +76,7 @@ trap cleanup EXIT
 echo "=== dsh-bricks host 构建 ==="
 echo "暂存目录：${STAGE_ROOT#"$REPO_ROOT"/}（发布前 dist/ 保持不变）"
 
-echo "--- 步骤 1/3：打包 host 半边 → host.js ---"
+echo "--- 步骤 1/4：打包 host 半边 → host.js ---"
 "$ESBUILD" host/index.ts \
   --bundle \
   --platform=node \
@@ -75,7 +87,7 @@ echo "--- 步骤 1/3：打包 host 半边 → host.js ---"
   --log-level=warning \
   --outfile="$STAGE_ROOT/host.js"
 
-echo "--- 步骤 2/3：复制 prompts/ 资产 ---"
+echo "--- 步骤 2/4：复制 prompts/ 资产 ---"
 mkdir -p "$STAGE_ROOT/prompts"
 cp "$PROMPTS_SRC"/*.md "$STAGE_ROOT/prompts/"
 
@@ -98,7 +110,20 @@ if ! diff -u "$_src_list" "$_dist_list" > /dev/null; then
 fi
 rm -f "$_src_list" "$_dist_list"
 
-echo "--- 步骤 3/3：生成 dist/package.json 并原子发布 ---"
+echo "--- 步骤 3/4：复制 script-templates/（brick_init 的运行时依赖）---"
+# 与 prompts/ 同款**集合相等**对账：用 diff -r（内容 + 路径）而非文件名计数，
+# 这样「源码新增模板但产物没跟」与「产物多了个陈旧模板」都判红，且不依赖硬编码数量。
+mkdir -p "$STAGE_ROOT/script-templates"
+for template in "$SCRIPT_TEMPLATES_SRC"/*.js; do
+  cp "$template" "$STAGE_ROOT/script-templates/"
+done
+if ! diff -rq "$SCRIPT_TEMPLATES_SRC" "$STAGE_ROOT/script-templates" >/dev/null 2>&1; then
+  echo "❌ script-templates 资产完整性对账失败：产物与来源集合不一致。" >&2
+  diff -rq "$SCRIPT_TEMPLATES_SRC" "$STAGE_ROOT/script-templates" 2>&1 | sed 's/^/   /' >&2
+  exit 1
+fi
+
+echo "--- 步骤 4/4：生成 dist/package.json 并原子发布 ---"
 # 发布形态的 package.json：scripts/devDependencies 不进包；main 指向打包产物。
 node -e '
   const fs = require("fs");
@@ -112,7 +137,8 @@ node -e '
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   };
-  src.files = ["host.js", "prompts", "cordis.patch.yml"];
+  // script-templates 必须进发布清单：它是 brick_init 在 dist 形态下的运行时资产（缺陷 E）。
+  src.files = ["host.js", "prompts", "script-templates", "cordis.patch.yml"];
   fs.writeFileSync(process.argv[1], JSON.stringify(src, null, 2) + "\n");
 ' "$STAGE_ROOT/package.json"
 cp "$REPO_ROOT/cordis.patch.yml" "$STAGE_ROOT/cordis.patch.yml"
@@ -136,4 +162,5 @@ echo ""
 echo "=== 构建完成 ==="
 echo "  dist/host.js       $(wc -c < "$HOST_BUNDLE") bytes"
 echo "  dist/prompts/      $(ls "$PROMPTS_DIST"/*.md | wc -l) 个资产"
+echo "  dist/script-templates/ $(ls "$SCRIPT_TEMPLATES_DIST"/*.js | wc -l) 个模板"
 echo "  dist/cordis.patch.yml"
