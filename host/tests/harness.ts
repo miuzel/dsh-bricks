@@ -20,11 +20,13 @@ import {
   MockSkills,
   MockSystemPrompt,
   MockTools,
+  MockAgentDefaultModel,
   MockWebServer,
   MockWorkspaceRegistry,
   makeContext,
   emitToolResult,
   resetMockHost,
+  type AgentDefaultModelSelection,
   type ContextParts,
 } from './mock-host.ts';
 
@@ -32,6 +34,8 @@ export interface Harness {
   readonly root: string;
   readonly tools: MockTools;
   readonly agents: MockAgents;
+  /** `ctx.agentDefaultModel` stand-in; `null` when the simulated profile exposes none (g-015). */
+  readonly agentDefaultModel: MockAgentDefaultModel | null;
   readonly workspaces: MockWorkspaceRegistry;
   readonly systemPrompt: MockSystemPrompt;
   readonly skills: MockSkills;
@@ -66,6 +70,15 @@ export interface HarnessOptions {
   readonly headless?: boolean;
   /** Absolute root override (defaults to a fresh temp dir). */
   readonly root?: string;
+  /**
+   * The profile's default model selection, exposed as `ctx.agentDefaultModel` (g-015).
+   *
+   * Defaults to a valid `{provider, model}` because every real profile composes
+   * `@deepseek-ai/dsh-agent-default-model` (`dsh-base`) with one. Pass `null` for a profile that
+   * exposes **no** such service, or `{}`/blank values for one whose selection is empty — both are
+   * the fail-loud cases the orchestrator must refuse before creating a session.
+   */
+  readonly agentDefaultModel?: AgentDefaultModelSelection | null;
   /**
    * Load the plugin the way a real profile does: **no** absolute `root` in the config.
    *
@@ -239,9 +252,15 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   // The per-Agent registry the plugin fills and includes (target §A). Built here so the harness can
   // assert "this Agent was granted exactly these tools" without reaching into plugin internals.
   const registry = new MockAgentToolRegistry();
+  // A real profile always composes a default model (`dsh-base` ships one). Tests that exercise the
+  // fail-loud path opt out explicitly with `agentDefaultModel: null` / `{}` (g-015).
+  const defaultModelSelection =
+    options.agentDefaultModel === undefined ? { provider: 'deepseek-official', model: 'deepseek-flash' } : options.agentDefaultModel;
+  const agentDefaultModel = defaultModelSelection === null ? undefined : new MockAgentDefaultModel(defaultModelSelection);
   const parts: ContextParts = {
     tools,
     agents,
+    ...(agentDefaultModel === undefined ? {} : { agentDefaultModel }),
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
@@ -325,6 +344,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     agentOf,
     agentInWorkspace,
     agents,
+    agentDefaultModel: agentDefaultModel ?? null,
     workspaces,
     systemPrompt,
     skills,

@@ -102,15 +102,59 @@ export interface UserMessage {
 /** Setup callback invoked with the *scoped* agent context while the session is built. */
 export type AgentSetup = (agentCtx: Context, agent: AgentLike) => void | Promise<void>;
 
+/**
+ * Route fallback and output controls for one Agent (`@deepseek-ai/dsh-agent` `AgentOptions`).
+ *
+ * **Why this is a first-class field and not a `meta` entry (g-015).** `agents.create` reads the model
+ * from `options.agentOptions`, never from session `meta` — `meta` is *durable session data*
+ * (`cwd`/`parentSession`/`isSeeded`/`origin`/`delegationDepth`/`agentPreset`) and carries no route.
+ * The host's loop resolves the choice with `AgentModel.current()`, which falls back to these fields:
+ * with no `agentOptions` and no recorded selection it returns `undefined` and `preStep` throws
+ * `` agent "<id>" has no provider/model `` — turn 1 dies. That is exactly what happened to every
+ * dispatched brick supervisor before this field existed in the declaration.
+ *
+ * Both `provider` and `model` may be **live accessors** (`get provider()`): the host captures their
+ * value at step preparation, so an Agent created with accessors follows later default-model changes
+ * until its Session records a selection (see `api-session-controller`'s `agentOptions()`).
+ *
+ * `provider`/`model` are declared `string | undefined` (not bare `string?`) on purpose: the host
+ * spells them `provider?: string`, but with `exactOptionalPropertyTypes` a *live accessor* that may
+ * legitimately read back `undefined` (the default row was cleared between steps) cannot be assigned
+ * to `string?`. Widening to `| undefined` keeps the accessor shape honest and costs nothing at the
+ * call site — the host's `AgentModel.current()` already treats `undefined` as "no route".
+ */
+export interface AgentOptions {
+  /** Provider route (must have a registered adapter at call time). */
+  readonly provider?: string | undefined;
+  /** Model id interpreted by the selected provider adapter. */
+  readonly model?: string | undefined;
+  /** Adapter-owned reasoning effort; omission follows the provider default. */
+  readonly reasoningEffort?: string | undefined;
+  /** Maximum output tokens for each conversation-model request. */
+  readonly maxTokens?: number;
+}
+
 export interface CreateAgentOptions {
   readonly sessionId: SessionId;
   readonly meta?: { readonly cwd?: string; readonly agentPreset?: string; readonly parentSession?: SessionId };
+  /** Route fallback: without a resolved `provider`/`model` the first step throws (see {@link AgentOptions}). */
+  readonly agentOptions?: AgentOptions;
   readonly setup?: AgentSetup;
 }
 
 export interface ResumeAgentOptions {
   readonly resumeSessionId: SessionId;
-  readonly agentPreset?: string;
+  /**
+   * Route fallback for the resumed Agent. A resumed Session may already record a selection, but when
+   * it does not, this is the only source the loop can read — the same throw applies as
+   * {@link CreateAgentOptions.agentOptions}.
+   *
+   * Note: there is deliberately **no top-level `agentPreset`** here (an earlier revision of this
+   * declaration invented one). The host's `ResumeAgentOptions` is
+   * `{ resumeSessionId, agentOptions?, signal?, setup? }`; a preset is a *creation-time* composition
+   * and is not accepted when resuming.
+   */
+  readonly agentOptions?: AgentOptions;
   readonly setup?: AgentSetup;
 }
 
@@ -125,6 +169,31 @@ export interface AgentRegistry {
   resume(options: ResumeAgentOptions): Promise<AgentHandle>;
   get(id: SessionId): AgentLike | undefined;
   list?(): readonly AgentLike[];
+}
+
+// ---------------------------------------------------------------------------
+// Default model (`@deepseek-ai/dsh-agent-default-model`)
+// ---------------------------------------------------------------------------
+
+/**
+ * `ctx.agentDefaultModel` — the transport-independent default the host composes in `dsh-base`.
+ *
+ * Consumers read it **at creation time** and pass the result as `agentOptions`. An Agent created
+ * without any route has no way to start a turn, so this service is the *only* legitimate source of
+ * the model for a session dsh-bricks creates on the Master's behalf.
+ *
+ * `provider`/`model` are `Volatile` in the host (`string | undefined` at the type level until the
+ * Config row is validated): read them defensively and fail loud rather than pass `undefined` on.
+ */
+export interface AgentDefaultModelSelection {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+}
+
+export interface AgentDefaultModel {
+  currentSelection(): AgentDefaultModelSelection;
+  saveSelection?(selection: AgentDefaultModelSelection): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +314,8 @@ export interface Context {
    */
   readonly tools?: ToolsService | undefined;
   readonly agents?: AgentRegistry | undefined;
+  /** Default model selection; absent in a profile that composes no `dsh-agent-default-model`. */
+  readonly agentDefaultModel?: AgentDefaultModel | undefined;
   readonly workspaceRegistry?: WorkspaceRegistry | undefined;
   readonly systemPrompt?: SystemPromptService | undefined;
   readonly skills?: SkillsService | undefined;

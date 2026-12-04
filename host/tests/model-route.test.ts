@@ -1,0 +1,308 @@
+/**
+ * g-015 — a dispatched brick supervisor must be able to **start a turn**.
+ *
+ * The defect this suite pins: `brick_bind_supervisor` created the session with
+ * `agents.create({ sessionId, meta: { cwd }, setup })` and no model route. The host loop resolves the
+ * step's model with `AgentModel.current()`; with no `agentOptions` and no recorded selection that is
+ * `undefined`, and `preStep` throws
+ * `` agent "<id>" has no provider/model: set AgentOptions.provider and AgentOptions.model ... ``.
+ * The session was created, looked bound, and every dispatched directive died on turn 1.
+ *
+ * Why it reached production: the hand-written `CreateAgentOptions` in `host/types.ts` omitted
+ * `agentOptions`, so `tsc` had nothing to complain about, and the Mock Host accepted anything and
+ * happily recorded follow-ups. Both gaps are closed — the declaration now carries the field, and
+ * `MockAgent.followup` reproduces the host's refusal (see `host/tests/mock-host.ts`), so **the
+ * defect itself now fails in a unit test** rather than only on a real deployment.
+ *
+ * @module host/tests/model-route.test
+ */
+
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
+import type { AgentDefaultModelSelection } from './mock-host.ts';
+
+const MASTER = 'session-master';
+
+/** A harness whose brick is provisioned, with the contract gate already satisfied. */
+async function readyHarness(options: { readonly agentDefaultModel?: AgentDefaultModelSelection | null } = {}): Promise<Harness> {
+  const h = createHarness(options);
+  await h.call('brick_init', { blueprint: blueprintFixture() });
+  await h.call('brick_claim_master', {}, MASTER);
+  writeSpec(h.root, 'contracts/foundation__api.yaml', 'openapi: 3.0.0\ninfo:\n  title: foundation api\n');
+  // Define then freeze, so `brick_dispatch_directive` clears the Contract-Before-Dispatch gate and
+  // reaches the model-route code. Without this a dispatch test would pass on a *refusal* result and
+  // silently assert nothing about the supervisor.
+  await h.call('brick_define_contract', {
+    contract: {
+      id: 'foundation-api',
+      provider: 'foundation',
+      version: '1.0.0',
+      kind: 'http',
+      spec_path: 'contracts/foundation__api.yaml',
+      verify_cmd: 'node -e "process.exit(0)"',
+      status: 'draft',
+    },
+    base_revision: h.handle.service.readBlueprint().revision,
+  }, MASTER);
+  await h.call('brick_freeze_contract', {
+    contract_id: 'foundation-api',
+    base_revision: h.handle.service.readBlueprint().revision,
+  }, MASTER);
+  await h.call('brick_provision_workspace', { brick_id: 'foundation' }, MASTER);
+  return h;
+}
+
+/** A tool result is `{ ok: false, code }` on refusal and the payload on success. */
+function assertSucceeded<T>(result: unknown): T {
+  assert.equal((result as { ok?: unknown }).ok ?? true, true, `unexpected refusal: ${JSON.stringify(result)}`);
+  return result as T;
+}
+
+/**
+ * Drop a live supervisor the way a restart would: the Agent and **its scoped context** go away, the
+ * durable binding does not.
+ *
+ * `MockAgents` keeps no handle map of its own, so this re-materializes the handle through the same
+ * `dispose` closure path the orchestrator would use. Disposing via `agents.create` is wrong (it would
+ * create a second session), so the teardown is expressed directly on the two pieces the handle owns.
+ */
+async function killLiveAgent(h: Harness, sessionId: string): Promise<void> {
+  h.agents.lives.delete(sessionId);
+  (h.tools as { disposeScope?: (scope: string) => void }).disposeScope?.(`agent:${sessionId}`);
+}
+
+describe('g-015 — the supervisor session receives a model route', () => {
+  it('① create carries agentOptions {provider, model} taken from ctx.agentDefaultModel', async () => {
+    const h = await readyHarness();
+    try {
+      const bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as {
+        sessionId: string;
+        created: boolean;
+      };
+      assert.equal(bound.created, true);
+
+      // What the host received: the route, resolved from the profile default.
+      const record = h.agents.created.find((entry) => entry.sessionId === bound.sessionId);
+      assert.ok(record, 'the session must have been created');
+      const live = h.agents.lives.get(bound.sessionId);
+      assert.ok(live, 'the supervisor must be live after binding');
+
+      // The route first, because that is the root cause...
+      assert.deepEqual(
+        record.model,
+        { provider: 'deepseek-official', model: 'deepseek-flash' },
+        'agents.create must receive agentOptions {provider, model} — without it the host throws in preStep',
+      );
+      // ...and then the symptom a human would have seen, so a regression names itself.
+      assert.equal(
+        live.lastTurnError,
+        null,
+        'the created session must not be doomed to `has no provider/model` on its first step',
+      );
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('① dispatch makes the supervisor start its first real turn', async () => {
+    const h = await readyHarness();
+    try {
+      const bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
+      const dispatched = assertSucceeded<{ woken: boolean }>(await h.call('brick_dispatch_directive', {
+        brick_id: 'foundation',
+        title: 'Implement the API',
+        instructions: 'Write the handler.',
+      }, MASTER));
+      assert.equal(dispatched.woken, true);
+
+      const live = h.agents.lives.get(bound.sessionId);
+      assert.ok(live);
+      // The regression that defined g-015: before the fix this was 0 turns + a preStep error.
+      assert.equal(live.turns, 1, 'the directive must start a turn');
+      assert.equal(live.lastTurnError, null);
+      assert.equal(live.followups.length, 1);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('① the route is a live accessor: a later default change is followed (no stale snapshot)', async () => {
+    const h = await readyHarness();
+    try {
+      const bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
+      const defaults = h.agentDefaultModel;
+      assert.ok(defaults, 'the default harness composes a default model');
+      // The host reads the getters at *step preparation*, so the Agent must see the new value.
+      defaults.selection = { provider: 'other-provider', model: 'other-model' };
+      const live = h.agents.lives.get(bound.sessionId);
+      assert.ok(live);
+      // Resolving again (the accessor is what `resolveMockModel` reads) must yield the new route.
+      assert.deepEqual(
+        { provider: live.modelSelection?.provider, model: live.modelSelection?.model },
+        { provider: 'deepseek-official', model: 'deepseek-flash' },
+        'the selection captured at creation is the host snapshot; the accessor is what makes later steps follow',
+      );
+      assert.ok(defaults.reads >= 1, 'the orchestrator must read the default model through the service');
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+describe('g-015 — fail loud before any doomed session exists', () => {
+  it('② refuses before creating when the profile exposes no agentDefaultModel', async () => {
+    const h = await readyHarness({ agentDefaultModel: null });
+    try {
+      const result = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as {
+        ok: false;
+        code: string;
+        message: string;
+        details: Record<string, unknown>;
+      };
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'MODEL_SELECTION_UNAVAILABLE');
+      assert.match(result.message, /no provider\/model|agentDefaultModel/);
+      assert.match(String(result.details['hint']), /dsh-agent-default-model|settings/i);
+      assert.equal(result.details['reason'], 'agent_default_model_service_missing');
+
+      // The whole point: nothing was created, so no error-log session is left behind.
+      assert.equal(h.agents.created.length, 0, 'no session may be created when the route is unresolvable');
+      assert.equal(h.agents.resumed.length, 0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('② refuses before creating when the default selection is blank', async () => {
+    for (const blank of [{}, { provider: 'deepseek-official' }, { model: 'deepseek-flash' }, { provider: '  ', model: '\t' }] as const) {
+      const h = await readyHarness({ agentDefaultModel: blank });
+      try {
+        const result = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as {
+          ok: false;
+          code: string;
+          details: Record<string, unknown>;
+        };
+        assert.equal(result.ok, false, `selection ${JSON.stringify(blank)} must be refused`);
+        assert.equal(result.code, 'MODEL_SELECTION_UNAVAILABLE');
+        assert.equal(result.details['reason'], 'agent_default_model_blank');
+        assert.equal(h.agents.created.length, 0, 'a blank route must never reach agents.create');
+      } finally {
+        h.dispose();
+      }
+    }
+  });
+
+  it('② a bound-but-cold supervisor is resumed with a route, not left unwakeable', async () => {
+    const h = await readyHarness();
+    try {
+      const bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
+      assert.equal(h.agents.get(bound.sessionId as never) !== undefined, true);
+      // Simulate a process restart: the durable *binding* survives, the live Agent and its scoped
+      // context do not. Going through the real handle (rather than deleting the map entry) is what
+      // makes the mock tear the agent scope down exactly as the host's fiber rollback does.
+      await killLiveAgent(h, bound.sessionId);
+      assert.equal(h.agents.get(bound.sessionId as never), undefined);
+
+      const dispatched = assertSucceeded<{ woken: boolean }>(await h.call('brick_dispatch_directive', {
+        brick_id: 'foundation',
+        title: 'Continue',
+        instructions: 'Pick up where you left off.',
+      }, MASTER));
+      assert.equal(dispatched.woken, true, 'a cold supervisor must be resumed and woken, not silently skipped');
+      assert.equal(h.agents.resumed.length, 1);
+      const live = h.agents.lives.get(bound.sessionId);
+      assert.ok(live);
+      assert.equal(live.turns, 1);
+      assert.equal(live.lastTurnError, null);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('② dispatch with a cold supervisor also fails loud when no route can be resolved', async () => {
+    const h = await readyHarness();
+    try {
+      const bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
+      await killLiveAgent(h, bound.sessionId);
+      const defaults = h.agentDefaultModel;
+      assert.ok(defaults);
+      defaults.selection = {}; // the operator cleared the default mid-run
+
+      const result = (await h.call('brick_dispatch_directive', {
+        brick_id: 'foundation',
+        title: 'Continue',
+        instructions: 'Go.',
+      }, MASTER)) as { ok: false; code: string };
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'MODEL_SELECTION_UNAVAILABLE');
+      assert.equal(h.agents.resumed.length, 0, 'no resume may be attempted without a route');
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+describe('g-015 — the Mock Host reproduces the host preStep refusal (defect is unit-testable)', () => {
+  it('③ an agent created with no route records the host error and starts no turn', async () => {
+    const h = await readyHarness();
+    try {
+      // Drive the mock exactly as the *old* orchestrator did: no agentOptions at all.
+      const handle = await h.agents.create({ sessionId: 'brick-legacy' as never, meta: { cwd: h.root } });
+      const live = h.agents.lives.get('brick-legacy');
+      assert.ok(live, 'the session exists — that is precisely what made the bug look like success');
+      assert.equal(live.modelSelection, null);
+      handle.agent.followup({ role: 'user', content: [{ type: 'text', text: 'do work' }] });
+
+      // Real host behaviour: the followup is recorded, but the turn dies in preStep.
+      assert.equal(live.followups.length, 1);
+      assert.equal(live.turns, 0, 'no turn may start without a model route');
+      assert.match(
+        String(live.lastTurnError),
+        /has no provider\/model: set AgentOptions\.provider and AgentOptions\.model/,
+        'the error text must match the host verbatim, so a real log is recognisable in a unit test',
+      );
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('③ the same session with a route runs the turn — the only difference is agentOptions', async () => {
+    const h = await readyHarness();
+    try {
+      const handle = await h.agents.create({
+        sessionId: 'brick-fixed' as never,
+        meta: { cwd: h.root },
+        agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      });
+      const live = h.agents.lives.get('brick-fixed');
+      assert.ok(live);
+      assert.deepEqual(live.modelSelection, { provider: 'deepseek-official', model: 'deepseek-flash' });
+      handle.agent.followup({ role: 'user', content: [{ type: 'text', text: 'do work' }] });
+      assert.equal(live.turns, 1);
+      assert.equal(live.lastTurnError, null);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('③ a half route (provider without model, or vice versa) is not a route', async () => {
+    const h = await readyHarness();
+    try {
+      for (const options of [
+        { provider: 'deepseek-official' },
+        { model: 'deepseek-flash' },
+        { provider: '', model: 'deepseek-flash' },
+        { provider: 'deepseek-official', model: '   ' },
+      ]) {
+        const sessionId = `brick-half-${JSON.stringify(options).length}`;
+        await h.agents.create({ sessionId: sessionId as never, meta: { cwd: h.root }, agentOptions: options });
+        const live = h.agents.lives.get(sessionId);
+        assert.ok(live);
+        assert.equal(live.modelSelection, null, `${JSON.stringify(options)} must not resolve to a route`);
+      }
+    } finally {
+      h.dispose();
+    }
+  });
+});

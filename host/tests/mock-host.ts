@@ -25,6 +25,9 @@ import { EventEmitter } from 'node:events';
 import type {
   AgentHandle,
   AgentLike,
+  AgentDefaultModel,
+  AgentDefaultModelSelection,
+  AgentOptions,
   AgentRegistry,
   AgentSetup,
   ContentBlock,
@@ -147,6 +150,23 @@ export class MockTools implements ToolsService {
       const index = this.guards.indexOf(guard);
       if (index >= 0) this.guards.splice(index, 1);
     };
+  }
+
+  /**
+   * Drop every registration made in one agent scope — the mock's version of a cordis scope teardown.
+   *
+   * The real host gives each Agent its own child context and **rolls that fiber back on dispose**, so
+   * everything registered through it (`brick_report_brick`, prompt contexts, listeners) disappears
+   * with the Agent. Without this, a *resume* of the same session id would hit
+   * `duplicate tool "brick_report_brick"` here while the real host succeeds — the mock would be
+   * stricter than reality, and a genuine resume path (g-015) could not be tested at all.
+   */
+  disposeScope(scope: string): void {
+    this.byScope.delete(scope);
+    this.agentsByScope.delete(scope);
+    for (let i = this.calls.length - 1; i >= 0; i -= 1) {
+      if (this.calls[i]!.scope === scope) this.calls.splice(i, 1);
+    }
   }
 
   /**
@@ -279,12 +299,20 @@ export class MockWorkspace implements Workspace {
 // Agents
 // ---------------------------------------------------------------------------
 
+/** Re-exported so harness options can name the selection shape without importing `../types.ts`. */
+export type { AgentDefaultModelSelection };
+
 export interface MockAgentRecord {
   readonly sessionId: string;
   readonly meta: { readonly cwd?: string; readonly agentPreset?: string };
   readonly followups: UserMessage[];
   readonly scope: string;
+  /** The route the orchestrator passed, as the *host* would snapshot it at step preparation. */
+  readonly model: MockModelSelection | null;
 }
+
+/** A resolved provider/model pair, or `null` when no source names both. */
+export type MockModelSelection = { readonly provider: string; readonly model: string };
 
 export class MockAgents implements AgentRegistry {
   readonly created: MockAgentRecord[] = [];
@@ -293,21 +321,22 @@ export class MockAgents implements AgentRegistry {
 
   async create(options: CreateAgentOptions): Promise<AgentHandle> {
     const sessionId = String(options.sessionId);
-    return this.materialize(sessionId, options.meta ?? {}, options.setup);
+    return this.materialize(sessionId, options.meta ?? {}, options.agentOptions, options.setup);
   }
 
   async resume(options: ResumeAgentOptions): Promise<AgentHandle> {
     const sessionId = String(options.resumeSessionId);
-    this.resumed.push({ sessionId, ...(options.agentPreset !== undefined ? { preset: options.agentPreset } : {}) });
-    return this.materialize(sessionId, {}, options.setup);
+    this.resumed.push({ sessionId });
+    return this.materialize(sessionId, {}, options.agentOptions, options.setup);
   }
 
   private async materialize(
     sessionId: string,
     meta: { readonly cwd?: string; readonly agentPreset?: string },
+    agentOptions: AgentOptions | undefined,
     setup: AgentSetup | undefined,
   ): Promise<AgentHandle> {
-    const agent = new MockAgent(sessionId, meta);
+    const agent = new MockAgent(sessionId, meta, resolveMockModel(agentOptions));
     const scope = `agent:${sessionId}`;
     this.lives.set(sessionId, agent);
     // The agent-scoped tool view must be able to resolve this identity (grants are per Agent).
@@ -317,6 +346,7 @@ export class MockAgents implements AgentRegistry {
       meta,
       followups: agent.followups,
       scope,
+      model: agent.modelSelection,
     });
     if (setup !== undefined) {
       // Registration happens on the agent-scoped context: that is the whole point of the assertion
@@ -329,6 +359,9 @@ export class MockAgents implements AgentRegistry {
       agent,
       dispose: async () => {
         this.lives.delete(sessionId);
+        // The real host tears the Agent's child context down with it; mirror that so a later
+        // `resume` of the same session id starts from a clean scope (see MockTools.disposeScope).
+        (this.toolsFor(scope) as { disposeScope?: (scope: string) => void } | undefined)?.disposeScope?.(scope);
       },
     };
   }
@@ -365,18 +398,85 @@ export class MockAgent implements AgentLike {
   readonly id: SessionId;
   readonly session: { id: SessionId; header: { cwd?: string } };
   readonly followups: UserMessage[] = [];
+  /** The route the host would use for the next step; `null` reproduces the real `preStep` throw. */
+  readonly modelSelection: MockModelSelection | null;
+  /**
+   * Turns that actually started. A followup only becomes a turn when the host can resolve a model;
+   * otherwise the real loop records `turn/start` + `turn/end(reason:error)` and does no work.
+   */
+  turns = 0;
+  /** The error the real host would have written into `turn/end`, when the route was missing. */
+  lastTurnError: string | null = null;
 
-  constructor(sessionId: string, meta: { readonly cwd?: string }) {
+  constructor(sessionId: string, meta: { readonly cwd?: string }, modelSelection: MockModelSelection | null = null) {
     this.id = sessionId as SessionId;
     this.session = {
       id: this.id,
       header: { ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}) },
     };
+    this.modelSelection = modelSelection;
   }
 
   followup(message: UserMessage): void {
     this.followups.push(message);
+    // Reproduce `@deepseek-ai/dsh-agent-loop`'s `preStep` (g-015), which is what made every
+    // dispatched supervisor die on turn 1 while still looking bound:
+    //
+    //   const selection = this.model.current()
+    //   if (selection === undefined) throw new Error(`agent "${this.id}" has no provider/model: ...`)
+    //
+    // The real loop contains that throw inside the driver, so `followup` itself does not throw — the
+    // turn ends with an error and the session goes idle. Mimicking *that* (not a throw here) is what
+    // lets a unit test observe the defect instead of a real deployment.
+    if (this.modelSelection === null) {
+      this.lastTurnError = mockNoProviderModelError(String(this.id));
+      return;
+    }
+    this.turns += 1;
   }
+}
+
+/** The host's exact `preStep` refusal text, so tests can match the real string. */
+export function mockNoProviderModelError(sessionId: string): string {
+  return `agent "${sessionId}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`;
+}
+
+/**
+ * `ctx.agentDefaultModel` stand-in (`@deepseek-ai/dsh-agent-default-model`).
+ *
+ * `selection` is mutable so a test can prove the orchestrator reads it through **live accessors**
+ * rather than snapshotting at bind time: changing the default after a session exists must change
+ * what the next step would use, exactly as the host's `AgentOptions` getters promise.
+ */
+export class MockAgentDefaultModel implements AgentDefaultModel {
+  selection: AgentDefaultModelSelection;
+  /** How many times the selection was read (proves accessors are not snapshotted once). */
+  reads = 0;
+
+  constructor(selection: AgentDefaultModelSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }) {
+    this.selection = selection;
+  }
+
+  currentSelection(): AgentDefaultModelSelection {
+    this.reads += 1;
+    return { ...this.selection };
+  }
+}
+
+/**
+ * Resolve a route exactly like the host's `AgentModel.current()` does.
+ *
+ * The host reads `options.provider`/`options.model` — possibly through live accessors — so this calls
+ * the getters rather than reading them once at construction, and it requires **both** halves and
+ * non-blank text. Anything less is "no route", never a partial one.
+ */
+export function resolveMockModel(options: AgentOptions | undefined): MockModelSelection | null {
+  if (options === undefined) return null;
+  const provider = options.provider;
+  const model = options.model;
+  if (typeof provider !== 'string' || provider.trim() === '') return null;
+  if (typeof model !== 'string' || model.trim() === '') return null;
+  return { provider, model };
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +633,7 @@ export class MockResponse extends EventEmitter implements HttpResponseLike {
 export interface ContextParts {
   readonly tools?: ToolsService;
   readonly agents?: AgentRegistry;
+  readonly agentDefaultModel?: AgentDefaultModel;
   readonly workspaceRegistry?: WorkspaceRegistry;
   readonly systemPrompt?: SystemPromptService;
   readonly skills?: MockSkills;
@@ -574,6 +675,9 @@ export function makeContext(parts: ContextParts): Context {
     get agents() {
       return read().agents;
     },
+    get agentDefaultModel() {
+      return read().agentDefaultModel;
+    },
     get workspaceRegistry() {
       return read().workspaceRegistry;
     },
@@ -593,6 +697,8 @@ export function makeContext(parts: ContextParts): Context {
           return current.tools;
         case 'agents':
           return current.agents;
+        case 'agentDefaultModel':
+          return current.agentDefaultModel;
         case 'workspaceRegistry':
           return current.workspaceRegistry;
         case 'systemPrompt':
