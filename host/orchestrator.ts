@@ -33,8 +33,9 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Blueprint, Brick } from '../core/model.ts';
 import type { Actor } from '../core/events.ts';
 import { assertContractsFrozenForDispatch } from '../core/machine.ts';
-import { BRICKS_PATHS, pathIn } from '../core/storage.ts';
+import { pathIn } from '../core/storage.ts';
 import { computeSpecHash } from '../core/sync.ts';
+import { BRICKS_CONTAINER, brickDirectoryOf, deriveBrickPaths, moveBrickDirectory } from '../core/layout.ts';
 import { HostError } from './errors.ts';
 import type {
   AgentHandle,
@@ -64,6 +65,18 @@ export interface ProvisionResult {
   readonly workspaceId: string | null;
   readonly gitInitialized: boolean;
   readonly alreadyInitialized: boolean;
+  readonly warnings: readonly string[];
+}
+
+/** The outcome of a Master-requested brick directory move (g-013 problem 3). */
+export interface RelocateResult {
+  readonly brickId: string;
+  /** Repo-relative directory before the move. */
+  readonly from: string;
+  /** Repo-relative directory after the move. */
+  readonly to: string;
+  readonly revision: number;
+  /** Non-fatal notes (e.g. the DSH workspace binding could not be re-pointed). */
   readonly warnings: readonly string[];
 }
 
@@ -155,7 +168,30 @@ export class Orchestrator {
     const brick = blueprint.bricks.find((b) => b.id === brickId);
     if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
 
-    const relative = `${BRICKS_PATHS.bricks}/${brick.id}`;
+    // Where does this brick live? (g-013 problem 3)
+    //
+    // A brick that already declares `brick.path` keeps it — provisioning must never silently relocate
+    // a tree that already has history. A brick without one gets the derived layout path
+    // (`L1-base/L1-1-db/database-service`), **written back into the blueprint first** so the recorded
+    // path and the on-disk directory cannot disagree even if the next step fails.
+    const declared = brick.path;
+    let relative: string;
+    if (declared !== undefined) {
+      relative = declared;
+    } else {
+      const paths = deriveBrickPaths(blueprint.bricks, blueprint.layers);
+      const derived = paths.get(brick.id);
+      if (derived === undefined) {
+        // Unreachable by construction (`deriveBrickPaths` keys every input brick), so a plain Error
+        // is honest: this is a bug, not a user-facing rejection with a recovery code.
+        throw new Error(`Could not derive a layout path for brick "${brickId}".`);
+      }
+      // Blueprint order decides the suffix for any collision, so two bricks in one leaf stay unique.
+      const current = this.service.readBlueprint();
+      this.service.upsertBrick({ ...brick, path: derived }, { baseRevision: current.revision, actor });
+      relative = derived;
+    }
+
     const absolute = pathIn(this.service.rootDir, relative);
     const warnings: string[] = [];
     mkdirSync(absolute, { recursive: true });
@@ -200,6 +236,109 @@ export class Orchestrator {
     };
   }
 
+  // -- 1b. relocate a brick directory (g-013 problem 3) ---------------------
+
+  /**
+   * Move a brick's directory and record the new `brick.path`.
+   *
+   * **Order matters.** Every refusal happens before the first filesystem call, and the directory move
+   * happens before the blueprint write:
+   *
+   * 1. resolve both paths and refuse (source missing / target exists / outside the repo / inside the
+   *    control plane / into itself) — all by throwing, with zero side effects;
+   * 2. `moveBrickDirectory` — a single `rename(2)` of the whole tree;
+   * 3. write `brick.path` through the ordinary CAS path (`upsertBrick`), then record the move.
+   *
+   * If step 3 fails the tree is already moved, so the move is rolled back rather than leaving the
+   * blueprint pointing at a directory that no longer exists.
+   *
+   * Nothing inside the directory is read, filtered, or rewritten: its `.git`, its untracked files, and
+   * any other tool's directory (a nested `.dsh-graph`, say) travel with it byte for byte.
+   */
+  async relocateBrick(
+    brickId: string,
+    targetPath: string | undefined,
+    actor: Actor,
+  ): Promise<RelocateResult> {
+    const blueprint = this.service.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
+
+    const fromRel = (brick.path ?? `${BRICKS_CONTAINER}/${brick.id}`).replace(/\\/g, '/');
+    const toRel =
+      targetPath === undefined
+        ? // No explicit target: (re)derive the layout path for this brick now.
+          deriveBrickPaths(blueprint.bricks, blueprint.layers).get(brickId)
+        : targetPath.trim().replace(/\\/g, '/').replace(/\/+$/g, '');
+    if (toRel === undefined || toRel.length === 0) {
+      throw new HostError('BAD_JSON', `No target path given and none could be derived for brick "${brickId}".`, {
+        brickId,
+      });
+    }
+
+    const warnings: string[] = [];
+    this.deps.log?.(`relocate ${brickId}: ${fromRel} -> ${toRel}`);
+
+    try {
+      moveBrickDirectory(this.service.rootDir, fromRel, toRel);
+    } catch (error) {
+      // A refusal is a normal outcome the model must be able to act on, not a stack trace.
+      throw new Error(
+        `Cannot move brick "${brickId}" from "${fromRel}" to "${toRel}": ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    let revision: number;
+    try {
+      const current = this.service.readBlueprint();
+      const result = this.service.upsertBrick(
+        { ...brick, path: toRel },
+        { baseRevision: current.revision, actor },
+      ) as { readonly revision: number };
+      revision = result.revision;
+    } catch (error) {
+      // The tree moved but the blueprint did not: undo the move so the two never disagree.
+      try {
+        moveBrickDirectory(this.service.rootDir, toRel, fromRel);
+      } catch (rollbackError) {
+        warnings.push(
+          `blueprint write failed AND the directory could not be moved back: ${String(rollbackError)}`,
+        );
+      }
+      throw error;
+    }
+
+    this.service.appendEvent(
+      'brick.relocated',
+      { brick_id: brickId, from: fromRel, to: toRel, revision },
+      actor,
+    );
+
+    // A registered DSH workspace still points at the old path. Register the new directory as a
+    // workspace so the brick is addressable there (`create` is idempotent per canonical path).
+    //
+    // The binding file is deliberately **not** rewritten: the goal requires the control plane to
+    // change only by the relocation record, and the binding is the user-visible join between a brick
+    // and its supervisor session — rebinding is a separate, auditable decision. The caller is told
+    // the workspace identity it may need to re-bind.
+    const binding = this.service.readBindings().bricks[brickId];
+    const workspaceId = binding?.workspace_id ?? null;
+    if (workspaceId !== null) {
+      try {
+        const absolute = pathIn(this.service.rootDir, toRel);
+        await this.workspaceRegistry.create(absolute, brick.title || brick.id);
+        warnings.push(
+          `the existing supervisor binding (workspace ${workspaceId}) still names the old directory "${fromRel}"; ` +
+            `the moved tree is registered at "${toRel}" — re-bind the supervisor to work in the new location`,
+        );
+      } catch (error) {
+        warnings.push(`workspace registration for "${toRel}" failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    return { brickId, from: fromRel, to: toRel, revision, warnings };
+  }
+
   // -- 2. bind supervisor ---------------------------------------------------
 
   /**
@@ -215,8 +354,9 @@ export class Orchestrator {
     const brick = blueprint.bricks.find((b) => b.id === brickId);
     if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
 
-    const relative = `${BRICKS_PATHS.bricks}/${brick.id}`;
-    const absolute = pathIn(this.service.rootDir, relative);
+    // The brick's *declared* directory (g-013 problem 3): a provisioned brick has `brick.path`, so a
+    // supervisor is never attached to a stale `bricks/<id>` that no longer exists.
+    const absolute = brickDirectoryOf(this.service.rootDir, brick);
     if (!existsSync(absolute)) {
       throw new HostError(
         'NOT_INITIALIZED',

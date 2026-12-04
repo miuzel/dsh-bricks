@@ -46,7 +46,7 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
       // Pinned to the catalogue AND to the Phase-4 count: a tool added without updating
       // MASTER_TOOL_NAMES (or a tool silently dropped) fails here.
       assert.equal(host.handle.tools.length, MASTER_TOOL_NAMES.length);
-      assert.equal(host.handle.tools.length, 22);
+      assert.equal(host.handle.tools.length, 23);
       assert.deepEqual([...host.handle.tools].sort(), [...MASTER_TOOL_NAMES].sort());
 
       // Target §A: nothing is visible until the session loads dsh-bricks-master, and the full

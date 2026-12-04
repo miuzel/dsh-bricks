@@ -61,7 +61,10 @@ async function bootPublishable(): Promise<{
   writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
 
   // Every brick needs a real git repo for `pack` (git-archive cleanliness) — board is L0/local.
-  const board = join(harness.root, 'bricks/board');
+  // g-013: the directory is whatever the blueprint records (the derived layout path), never a
+  // guessed `bricks/<id>`.
+  const boardPath = harness.handle.service.readBlueprint().bricks.find((b) => b.id === 'board')!.path!;
+  const board = join(harness.root, boardPath);
   mkdirSync(board, { recursive: true });
   writeFileSync(join(board, 'index.mjs'), 'export const bus = 1;\n');
   const { execFileSync } = await import('node:child_process');

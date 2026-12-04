@@ -246,6 +246,33 @@ export interface WriteGuardDecision {
 const GUIDANCE =
   '请使用 `brick_dispatch_directive` 将变更指令派发给该 Brick 的子工作区 Supervisor；如需临时授权 Master 直接写入，请由用户在 UI 显式开启该 Brick 的临时越界写解锁开关。';
 
+/**
+ * Which declared brick, if any, owns this repo-relative path?
+ *
+ * The guard's whole job is "is this a write into somebody else's source tree?", and since g-013 a
+ * brick's tree is whatever `brick.path` says — not necessarily `bricks/<id>`. The answer therefore
+ * comes from the blueprint, and the **longest** matching directory wins so a nested brick path
+ * (`L1-base/L1-1-db/x` vs `L1-base/L1-1-db`) attributes to the more specific brick.
+ *
+ * Returns `null` when the path belongs to no declared brick (the caller then applies the legacy
+ * `bricks/<id>` reading, which is what keeps "undeclared brick directory" conservative).
+ */
+function declaredBrickOwning(
+  blueprint: Blueprint | undefined,
+  relativePath: string,
+): { readonly id: string; readonly dir: string } | null {
+  if (blueprint === undefined) return null;
+  const candidate = relativePath.replace(/\\/g, '/').replace(/\/+$/g, '');
+  let best: { id: string; dir: string } | null = null;
+  for (const brick of blueprint.bricks) {
+    const dir = (brick.path ?? `${BRICKS_PATHS.bricks}/${brick.id}`).replace(/\\/g, '/').replace(/\/+$/g, '');
+    if (dir.length === 0) continue;
+    if (candidate !== dir && !candidate.startsWith(`${dir}/`)) continue;
+    if (best === null || dir.length > best.dir.length) best = { id: brick.id, dir };
+  }
+  return best;
+}
+
 function normalizeUnlockUntil(value: string | null | undefined, now: Date): string | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   const ms = Date.parse(value);
@@ -264,7 +291,12 @@ function isGuardedStatus(status: BrickStatus | null): boolean {
  * Order of checks:
  * 1. lexical escape / realpath escape outside `rootDir` => deny (`outside-root`);
  * 2. guard disabled => allow;
- * 3. `bricks/**`:
+ * 3. **A brick's own directory**, resolved from the blueprint (g-013 problem 3):
+ *    - the directory is whatever `brick.path` says when the brick declares one, and
+ *      `bricks/<id>` otherwise — never the literal prefix alone, because a provisioned brick now
+ *      lives at `L1-base/L1-1-db/database-service`;
+ *    - a path under **no** declared brick directory but under `bricks/` is still treated as a brick
+ *      path (the "undeclared brick" conservative case);
  *    - a brick in `scaffolded..blocked` **or** any brick directory (unknown/undeletable origin)
  *      => deny unless the brick has an active unlock window;
  *    - `proposed` / `archived` bricks are not yet / no longer protected => allow;
@@ -317,18 +349,22 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
     for (const b of blueprint.bricks) brickById.set(b.id, { status: b.status });
   }
 
-  const segments = relativePath.split('/').filter((s) => s.length > 0);
   const parentBrickIds: string[] = [];
 
-  // (3) bricks/<id>/** protection.
-  if (segments[0] === BRICKS_PATHS.bricks) {
-    const brickId = segments.length >= 2 ? segments[1]! : null;
+  // (3) A brick's own directory protection.
+  const owner = declaredBrickOwning(blueprint, relativePath);
+  const segments = relativePath.split('/').filter((s) => s.length > 0);
+  const underLegacyContainer = segments[0] === BRICKS_PATHS.bricks;
+  if (owner !== null || underLegacyContainer) {
+    const brickId = owner?.id ?? (segments.length >= 2 ? segments[1]! : null);
     if (brickId !== null) {
       parentBrickIds.push(brickId);
       const known = brickById.get(brickId);
       const status = known ? known.status : null;
       const binding = input.bindings?.bricks[brickId];
       const unlockedUntil = normalizeUnlockUntil(binding?.write_guard_unlocked_until, now);
+      // The directory this brick actually occupies — used only for the human-readable message.
+      const brickDir = owner?.dir ?? `${BRICKS_PATHS.bricks}/${brickId}`;
 
       // Unknown brick (not in blueprint) => conservative: treat as guarded, since it is
       // exactly the "scaffolded or later" shape and we cannot prove otherwise.
@@ -351,7 +387,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
         const message =
           status === null
             ? `Refused: "bricks/${brickId}/**" belongs to an undeclared brick and is treated as guarded.`
-            : `Refused: brick "${brickId}" is "${status}"; the Master must not write its source tree ("bricks/${brickId}/**").`;
+            : `Refused: brick "${brickId}" is "${status}"; the Master must not write its source tree ("${brickDir}/**").`;
         return {
           ...base,
           brickStatus: status,
@@ -894,4 +930,3 @@ export function recordBashGuardDenial(rootDir: string, report: BashGuardReport, 
   );
   return events[events.length - 1]!.seq;
 }
-

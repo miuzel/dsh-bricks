@@ -115,9 +115,11 @@ describe('nested workspaces and supervisor orchestration', () => {
       const workspace = h.workspaces.get(bound.workspaceId as never) as { attached: string[] } | undefined;
       assert.deepEqual(workspace?.attached, [bound.sessionId]);
 
-      // The supervisor's cwd is the brick directory.
+      // The supervisor's cwd is the brick directory — the one the blueprint records (g-013: the
+      // derived layout path, not the legacy `bricks/<id>`).
+      const recordedPath = h.handle.service.readBlueprint().bricks.find((b) => b.id === 'foundation')!.path!;
       const created = h.agents.created.find((record) => record.sessionId === bound.sessionId);
-      assert.equal(created?.meta.cwd, join(h.root, 'bricks/foundation'));
+      assert.equal(created?.meta.cwd, join(h.root, recordedPath));
 
       // brick_report_brick exists in THAT session's scope...
       assert.ok(h.tools.namesIn(`agent:${bound.sessionId}`).includes(REPORT_TOOL_NAME));
@@ -142,7 +144,8 @@ describe('nested workspaces and supervisor orchestration', () => {
       const rendered = supervisorContexts.map((c) => (typeof c.text === 'function' ? c.text({}) : c.text)).join('\n');
       assert.match(rendered, /foundation-api/, 'the supervisor must see the contract it provides');
       assert.match(rendered, /your brick boundary/i);
-      assert.match(rendered, /bricks\/foundation/, 'the workspace path must be explicit');
+      const recordedPath = h.handle.service.readBlueprint().bricks.find((b) => b.id === 'foundation')!.path!;
+      assert.ok(rendered.includes(recordedPath), `the workspace path must be explicit (${recordedPath})`);
       // The Master's situational context must NOT leak the supervisor's contract body.
       const masterView = h.systemPrompt.contextsIn(GLOBAL_SCOPE).map((c) => (typeof c.text === 'function' ? c.text({}) : c.text)).join('\n');
       assert.doesNotMatch(masterView, /your brick boundary/i);

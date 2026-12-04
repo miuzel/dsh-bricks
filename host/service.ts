@@ -88,6 +88,7 @@ import {
   type VerifyMode,
   type VerifyReport,
 } from '../core/index.ts';
+import { brickDirectoryOf } from '../core/layout.ts';
 import { HostError } from './errors.ts';
 
 // ---------------------------------------------------------------------------
@@ -1088,7 +1089,12 @@ export class BricksService {
 
   /** Append one orchestration audit event to `.dsh-brick/events.jsonl` (engine-allocated seq). */
   appendEvent(
-    type: 'workspace.provisioned' | 'supervisor.bound' | 'directive.dispatched' | 'directive.reported',
+    type:
+      | 'workspace.provisioned'
+      | 'supervisor.bound'
+      | 'directive.dispatched'
+      | 'directive.reported'
+      | 'brick.relocated',
     payload: Readonly<Record<string, unknown>>,
     actor: Actor,
   ): void {
@@ -1237,7 +1243,8 @@ export class BricksService {
       brickTitle: brick.title,
       structureId: blueprint.structure.id,
       layer: brick.layer,
-      workspacePath: pathIn(this.rootDir, `${BRICKS_PATHS.bricks}/${brick.id}`),
+      // The brick's own directory, as recorded in `brick.path` (g-013 problem 3).
+      workspacePath: brickDirectoryOf(this.rootDir, brick),
       providedContracts: provided,
       consumedContracts: consumed,
       upstreamBrickIds,

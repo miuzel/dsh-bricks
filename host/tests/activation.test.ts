@@ -82,7 +82,7 @@ describe('§A — a session that never loaded dsh-bricks-master sees no brick_* 
       assert.deepEqual(
         [...h.registry.namesFor(unloaded)].sort(),
         [...MASTER_TOOL_NAMES].sort(),
-        'an activated session gets exactly the 22 documented tools',
+        'an activated session gets exactly the 23 documented tools',
       );
       assert.deepEqual([...h.tools.namesIn('agent:curious-session')].sort(), [...MASTER_TOOL_NAMES].sort());
     } finally {
@@ -159,8 +159,8 @@ describe('§A — a session that never loaded dsh-bricks-master sees no brick_* 
 // ===========================================================================
 
 describe('§A — Master-only vs supervisor-usable tiers', () => {
-  it('splits the 22-tool catalogue into 18 Master-only + 4 read-only with no overlap and no gap', () => {
-    assert.equal(MASTER_ONLY_TOOL_NAMES.length, 18);
+  it('splits the 23-tool catalogue into 19 Master-only + 4 read-only with no overlap and no gap', () => {
+    assert.equal(MASTER_ONLY_TOOL_NAMES.length, 19);
     assert.equal(SUPERVISOR_READ_ONLY_TOOL_NAMES.length, 4);
     assert.equal(MASTER_ONLY_TOOL_NAMES.length + SUPERVISOR_READ_ONLY_TOOL_NAMES.length, MASTER_TOOL_NAMES.length);
 
@@ -176,7 +176,16 @@ describe('§A — Master-only vs supervisor-usable tiers', () => {
     ]);
 
     // The writes never appear in the supervisor tier.
-    for (const writeTool of ['brick_init', 'brick_provision_workspace', 'brick_bind_supervisor', 'brick_dispatch_directive', 'brick_publish']) {
+    for (const writeTool of [
+      'brick_init',
+      'brick_provision_workspace',
+      // g-013: moving a brick's directory is an architecture write (blueprint + filesystem), so a
+      // supervisor must never reach it.
+      'brick_relocate_workspace',
+      'brick_bind_supervisor',
+      'brick_dispatch_directive',
+      'brick_publish',
+    ]) {
       assert.ok(!(SUPERVISOR_READ_ONLY_TOOL_NAMES as readonly string[]).includes(writeTool), `${writeTool} must be Master-only`);
       assert.ok((MASTER_ONLY_TOOL_NAMES as readonly string[]).includes(writeTool), `${writeTool} must be Master-only`);
     }

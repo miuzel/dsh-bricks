@@ -118,10 +118,41 @@ function renderGatedView(sessionId: string | null, store: ReturnType<typeof crea
       t: translations.zh,
       sessionId,
       host: 'conversation',
+      // g-013: the gate now resolves the session's project path; give it the fixture's workspace so
+      // these cases assert the *Master gate*, not the separate "no workspace" state.
       uiWorkspace: null,
+      sessions: {
+        list: {
+          getSnapshot: () => ({
+            ids: ['session-master', 'someone-else', 'not-the-master'],
+            byId: Object.fromEntries(
+              ['session-master', 'someone-else', 'not-the-master'].map((id) => [id, { id, cwd: '/fixture/project' }]),
+            ),
+            phase: 'ready',
+            projectionsBySession: {},
+          }),
+        },
+      },
     }),
   );
   return value;
+}
+
+/**
+ * g-013 replaced "render nothing" with explicit states.
+ *
+ * The gate's job is unchanged — only the bound Master sees the **blueprint view** — but every other
+ * session now gets a readable state panel instead of a silent blank. These helpers assert exactly
+ * that: no `blueprint-view`, and (when a session id exists) an explicit `data-state` panel.
+ */
+function assertNoBlueprintView(markup: string, label: string): void {
+  assert.doesNotMatch(markup, /data-testid="blueprint-view"/, `${label}: must not get the blueprint view`);
+}
+
+function assertExplicitState(markup: string, state: string, label: string): void {
+  assertNoBlueprintView(markup, label);
+  assert.match(markup, new RegExp(`data-state="${state}"`), `${label}: must render the explicit "${state}" state`);
+  assert.match(markup, /data-testid="retry-/, `${label}: an explicit state must offer a retry entry`);
 }
 
 describe('§C — the blueprint view renders only for the bound master session', () => {
@@ -130,26 +161,27 @@ describe('§C — the blueprint view renders only for the bound master session',
     await store.refresh(); // bindings.master_session_id === 'session-master' in the fixture host
 
     const mine = renderGatedView('session-master', store, api);
-    assert.notEqual(mine, '', 'the bound master must get the blueprint view');
+    assert.match(mine, /data-testid="blueprint-view"/, 'the bound master must get the blueprint view');
 
     // -- the negative side ---------------------------------------------------
-    assert.equal(renderGatedView('someone-else', store, api), '', 'a non-master session gets no view');
+    assertExplicitState(renderGatedView('someone-else', store, api), 'not-master', 'a non-master session');
+    // A session-less mount has no identity to report *about*, so it still renders nothing at all.
     assert.equal(renderGatedView(null, store, api), '', 'a session-less mount gets no view');
   });
 
-  it('renders nothing before the first state load (never flashes the view at everybody)', () => {
+  it('never shows the blueprint before the first state load (it shows an explicit loading state)', () => {
     const { store, api } = createMockClient();
     // No refresh: `data` is still null, so no session is the master yet.
-    assert.equal(renderGatedView('session-master', store, api), '');
+    assertExplicitState(renderGatedView('session-master', store, api), 'loading', 'before the first load');
   });
 
-  it('renders nothing when the repo is uninitialized / unbound', async () => {
+  it('shows an explicit state, never the blueprint, when the repo is uninitialized / unbound', async () => {
     const { store, api } = createMockClient({ initialized: false });
     await store.refresh();
     // The fixture's uninitialized state still reports bindings, so explicitly null them out.
     store.handleEvent({ type: 'state/changed', brickId: null } as never);
     await store.refresh();
     // Whatever the host answers, the gate must not render for a session that is not the master.
-    assert.equal(renderGatedView('not-the-master', store, api), '');
+    assertNoBlueprintView(renderGatedView('not-the-master', store, api), 'a non-master against an unbound repo');
   });
 });

@@ -50,6 +50,8 @@ describe('core/events: vocabulary and record shape', () => {
       'proposal.created', 'proposal.edited', 'proposal.approved', 'proposal.rejected',
       'brick.transition', 'brick.drifted', 'brick.blocked', 'brick.unblocked',
       'workspace.provisioned', 'supervisor.bound', 'directive.dispatched', 'directive.reported',
+      // g-013 extends the closed set: a Master moved a brick directory.
+      'brick.relocated',
       'guard.write_denied', 'guard.override_toggled',
       'integration.executed', 'version.released', 'brick.packed', 'brick.published', 'brick.imported',
     ];
