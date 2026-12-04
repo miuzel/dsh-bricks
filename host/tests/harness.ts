@@ -74,6 +74,22 @@ export interface HarnessOptions {
    */
   readonly perWorkspaceRoot?: boolean;
   readonly supervisorPreset?: string;
+  /**
+   * Do **not** inject `agentToolRegistryFactory`, so the plugin runs its own resolver (g-012).
+   *
+   * The default harness injects a mock factory, which is right for every behavioural test but hides
+   * the resolution path entirely. The visibility suite uses this to exercise the real strategies.
+   */
+  readonly realRegistryResolution?: boolean;
+  /** Value exposed as cordis' `ctx.baseUrl` (the profile anchor) in this harness. */
+  readonly baseUrl?: string;
+  /** Module paths the hook strategy may consider (default `[]`: suites stay independent). */
+  readonly observedPaths?: readonly string[];
+  /**
+   * Environment overrides for the real-resolution path: the executable used to derive the running
+   * installation. `null` means "pretend no installation is derivable" (the degraded case).
+   */
+  readonly execPath?: string | null;
 }
 
 /** The session id session-less harness calls act as (target §A: no global tool surface any more). */
@@ -235,13 +251,23 @@ export function createHarness(options: HarnessOptions = {}): Harness {
       // resolution tests: nothing is known until an operation supplies its own workspace.
       ...(options.perWorkspaceRoot === true ? {} : { sandboxPolicy: { workspaceRoot: root } }),
       // Same contract as the real factory: build a registry and register every definition into it.
-      agentToolRegistryFactory: (defs: readonly ToolDefinition[]) => {
-        for (const definition of defs) registry.register(definition);
-        return registry;
-      },
+      // The real-resolution path takes the executable (and optional profile anchor) from here, so a
+      // test can simulate an installation without touching the machine.
+      ...(options.execPath !== undefined ? { dshBricksExecPath: options.execPath } : {}),
+      // The hook observation list is process-wide; tests pin it so suites cannot leak into each other.
+      dshBricksObservedPaths: options.observedPaths ?? [],
+      ...(options.baseUrl !== undefined ? { dshBricksBaseUrl: options.baseUrl } : {}),
+      ...(options.realRegistryResolution === true
+        ? {}
+        : {
+            agentToolRegistryFactory: (defs: readonly ToolDefinition[]) => {
+              for (const definition of defs) registry.register(definition);
+              return registry;
+            },
+          }),
     },
   };
-  const ctx = makeContext(parts);
+  const ctx = makeContext({ ...parts, ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}) });
 
   const handle = apply(ctx, {
     // Absolute root: deterministic and independent of cwd. `perWorkspaceRoot` drops it so the

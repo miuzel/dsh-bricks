@@ -528,6 +528,8 @@ export interface ContextParts {
   readonly webServer?: WebServer;
   readonly services?: Record<string, unknown>;
   readonly scope?: string;
+  /** cordis' loader include root (the profile `cordis.yml` URL); read by the g-012 resolver. */
+  readonly baseUrl?: unknown;
 }
 
 const listeners = new Map<string, Set<(...args: never[]) => void>>();
@@ -569,6 +571,9 @@ export function makeContext(parts: ContextParts): Context {
     },
     get skills() {
       return read().skills as Context['skills'];
+    },
+    get baseUrl() {
+      return read().baseUrl;
     },
     get(name: string) {
       const current = read();

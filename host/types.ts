@@ -248,6 +248,13 @@ export interface Context {
   readonly workspaceRegistry?: WorkspaceRegistry | undefined;
   readonly systemPrompt?: SystemPromptService | undefined;
   readonly skills?: SkillsService | undefined;
+  /**
+   * The Loader's include root — the URL of the profile `cordis.yml` this composition was loaded
+   * from. Used as the *first* anchor when locating the host's own packages (g-012): it is the one
+   * runtime fact that says "this plugin is installed into that profile". Absent in embeds that are
+   * not loaded from a profile file, in which case resolution falls through to other anchors.
+   */
+  readonly baseUrl?: unknown;
   get(name: string): unknown;
   on(event: string, listener: (...args: never[]) => void): () => void;
   effect?(fn: () => void | (() => void)): unknown;

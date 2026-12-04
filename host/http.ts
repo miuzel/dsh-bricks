@@ -28,6 +28,7 @@ import { HostError, httpStatusFor, toHostErrorBody } from './errors.ts';
 import type { BricksService } from './service.ts';
 import { USER_ACTOR } from './service.ts';
 import type { Orchestrator } from './orchestrator.ts';
+import type { ToolVisibility } from './index.ts';
 import type {
   Context,
   HttpRequestLike,
@@ -72,6 +73,15 @@ export interface HttpDispatchDeps {
     readonly operation: string;
   }) => RouteContext;
   readonly notifyMaster: (text: string) => void;
+  /**
+   * Tool-visibility status of this plugin instance (g-012).
+   *
+   * A **process-wide** diagnostic, deliberately separate from `GET /state`: `/state` is a *repo*
+   * view (`service.getState()`, per workspace, and it throws `HOST_WORKSPACE_UNRESOLVED` when no
+   * workspace resolves), while visibility is a fact about this process that must stay observable
+   * exactly when something is wrong — including a profile with no workspace at all.
+   */
+  readonly toolVisibility?: ToolVisibility | undefined;
 }
 
 type RouteHandler = (request: RouteRequest, context: RouteContext) => unknown | Promise<unknown>;
@@ -396,6 +406,12 @@ export async function handleRequest(
     return;
   }
 
+  // -- process-wide diagnostics (never resolves a workspace; readable when nothing else is) ----
+  if (method === 'GET' && segments.length === 1 && segments[0] === 'tool-visibility') {
+    writeJson(res, 200, deps.toolVisibility ?? { toolVisibility: 'degraded', reason: 'plugin did not report visibility' });
+    return;
+  }
+
   const table = routeTable();
   const pathMatches = table.filter((route) => matchPattern(route.pattern, segments) !== null);
   if (pathMatches.length === 0) {
@@ -546,6 +562,7 @@ export function describeRoutes(): readonly { readonly method: string; readonly p
       path: `${API_PREFIX}/${route.pattern.join('/')}`,
     })),
     { method: 'GET', path: `${API_PREFIX}/events` },
+    { method: 'GET', path: `${API_PREFIX}/tool-visibility` },
   ];
 }
 
