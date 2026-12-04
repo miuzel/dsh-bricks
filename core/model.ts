@@ -75,6 +75,7 @@ export type DiagnosticCode =
   | 'INVALID_INPUT'
   | 'UNSUPPORTED_SCHEMA_VERSION'
   | 'MISSING_REQUIRED_FIELD'
+  | 'UNKNOWN_FIELD'
   | 'INVALID_FIELD_TYPE'
   | 'INVALID_IDENTIFIER'
   | 'INVALID_ENUM_VALUE'
@@ -274,6 +275,91 @@ function addError(
     ...(details ? { details } : {}),
   });
 }
+
+/**
+ * Name the keys a shape expects, so a shape error is actionable without leaving the tool result.
+ *
+ * "Field \"structure\" must be an object." told the reader nothing about *which* keys belong there,
+ * and a plausible-looking typo (`name` for `title`) surfaced only as "Missing required field
+ * \"title\"" one round trip later (defect F). Listing the accepted keys — and, when the input has
+ * unrecognized ones, naming them — turns that into a single fixable message.
+ */
+function expectedShapeHint(allowed: readonly string[], actual?: Record<string, unknown>): string {
+  const hint = `expected an object with keys: ${allowed.map((k) => `"${k}"`).join(', ')}`;
+  if (actual === undefined) return hint;
+  const allowedSet = new Set(allowed);
+  const unknown = Object.keys(actual).filter((key) => !allowedSet.has(key));
+  if (unknown.length === 0) return hint;
+  return `${hint} (unrecognized key(s): ${unknown.map((k) => `"${k}"`).join(', ')})`;
+}
+
+/**
+ * Report keys a nested object carries that its schema does not accept.
+ *
+ * Only done for the small, fixed-shape objects (`structure`) where a typo is both likely and
+ * otherwise invisible; entity objects are validated key-by-key and tolerate forward-compatible
+ * extras, so they are deliberately left alone.
+ */
+function reportUnknownKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  path: string,
+  diagnostics: ValidationDiagnostic[],
+): void {
+  const allowedSet = new Set(allowed);
+  const unknown = Object.keys(value).filter((key) => !allowedSet.has(key));
+  if (unknown.length === 0) return;
+  addError(
+    diagnostics,
+    'UNKNOWN_FIELD',
+    `${path}.${unknown[0]!}`,
+    `Unrecognized field(s) under "${path}": ${unknown.map((k) => `"${k}"`).join(', ')}; ` +
+      `accepted keys: ${allowed.map((k) => `"${k}"`).join(', ')}.`,
+    { unknown, path },
+  );
+}
+
+/** The accepted top-level keys of a blueprint object. */
+const BLUEPRINT_KEYS = [
+  'schema_version',
+  'revision',
+  'structure',
+  'layers',
+  'bricks',
+  'siblings',
+  'contracts',
+  'edges',
+  'integration',
+] as const;
+
+const STRUCTURE_KEYS = ['id', 'title', 'description', 'version'] as const;
+const LAYER_KEYS = ['id', 'level', 'title', 'description'] as const;
+const BRICK_KEYS = [
+  'id',
+  'title',
+  'description',
+  'layer',
+  'kind',
+  'path',
+  'repo',
+  'version',
+  'status',
+  'delivery',
+  'source',
+] as const;
+const SIBLING_KEYS = ['id', 'title', 'description', 'kind', 'protocol', 'endpoint_env', 'mock'] as const;
+const CONTRACT_KEYS = [
+  'id',
+  'provider',
+  'version',
+  'kind',
+  'spec_path',
+  'verify_cmd',
+  'verify_cwd',
+  'status',
+  'spec_hash',
+] as const;
+const EDGE_KEYS = ['id', 'from', 'to', 'contract_id', 'version_range', 'note'] as const;
 
 function readRequiredString(
   obj: Record<string, unknown>,
@@ -538,7 +624,7 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
       diagnostics,
       'INVALID_INPUT',
       '$',
-      'Blueprint input must be a non-null plain object.',
+      `Blueprint input must be a non-null plain object; ${expectedShapeHint(BLUEPRINT_KEYS)}.`,
     );
     return {
       diagnostics,
@@ -549,6 +635,22 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
       conflictedEntityIds,
       indexedEdges,
     };
+  }
+
+  // Unrecognized top-level keys are reported (not silently ignored): a misspelt section name would
+  // otherwise read as "nothing was provided" and the blueprint would validate against a default.
+  const unknownTopLevel = Object.keys(input).filter(
+    (key) => !(BLUEPRINT_KEYS as readonly string[]).includes(key),
+  );
+  if (unknownTopLevel.length > 0) {
+    addError(
+      diagnostics,
+      'UNKNOWN_FIELD',
+      unknownTopLevel[0]!,
+      `Unrecognized top-level field(s): ${unknownTopLevel.map((k) => `"${k}"`).join(', ')}; ` +
+        `accepted keys: ${BLUEPRINT_KEYS.map((k) => `"${k}"`).join(', ')}.`,
+      { unknown: unknownTopLevel },
+    );
   }
 
   // 1. schema_version
@@ -606,9 +708,12 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
       diagnostics,
       'INVALID_FIELD_TYPE',
       'structure',
-      'Field "structure" must be an object.',
+      'Field "structure" must be an object; ' + expectedShapeHint(STRUCTURE_KEYS, rawStructure as Record<string, unknown>) + '.',
     );
   } else {
+    // Nested typo detection: `structure.name` instead of `structure.title` used to surface only as
+    // "Missing required field \"title\"" — naming the offending key is the actionable half.
+    reportUnknownKeys(rawStructure, STRUCTURE_KEYS, 'structure', diagnostics);
     const id = readRequiredIdentifier(rawStructure, 'id', 'structure.id', diagnostics);
     const title = readRequiredString(rawStructure, 'title', 'structure.title', diagnostics);
     const description = readOptionalString(
@@ -648,7 +753,7 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
       const itemPath = `layers[${i}]`;
       const rawLayer = rawLayers[i];
       if (!isPlainRecord(rawLayer)) {
-        addError(diagnostics, 'INVALID_FIELD_TYPE', itemPath, `Layer at ${itemPath} must be an object.`);
+        addError(diagnostics, 'INVALID_FIELD_TYPE', itemPath, `Layer at ${itemPath} must be an object; ${expectedShapeHint(LAYER_KEYS)}.`);
         continue;
       }
 
@@ -744,7 +849,7 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
       const itemPath = `bricks[${i}]`;
       const rawBrick = rawBricks[i];
       if (!isPlainRecord(rawBrick)) {
-        addError(diagnostics, 'INVALID_FIELD_TYPE', itemPath, `Brick at ${itemPath} must be an object.`);
+        addError(diagnostics, 'INVALID_FIELD_TYPE', itemPath, `Brick at ${itemPath} must be an object; ${expectedShapeHint(BRICK_KEYS)}.`);
         continue;
       }
 
@@ -967,7 +1072,7 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
             diagnostics,
             'INVALID_FIELD_TYPE',
             itemPath,
-            `Sibling at ${itemPath} must be an object.`,
+            `Sibling at ${itemPath} must be an object; ${expectedShapeHint(SIBLING_KEYS)}.`,
           );
           continue;
         }
@@ -1144,7 +1249,7 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
           diagnostics,
           'INVALID_FIELD_TYPE',
           itemPath,
-          `Contract at ${itemPath} must be an object.`,
+          `Contract at ${itemPath} must be an object; ${expectedShapeHint(CONTRACT_KEYS)}.`,
         );
         continue;
       }
@@ -1254,7 +1359,7 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
       const itemPath = `edges[${i}]`;
       const rawEdge = rawEdges[i];
       if (!isPlainRecord(rawEdge)) {
-        addError(diagnostics, 'INVALID_FIELD_TYPE', itemPath, `Edge at ${itemPath} must be an object.`);
+        addError(diagnostics, 'INVALID_FIELD_TYPE', itemPath, `Edge at ${itemPath} must be an object; ${expectedShapeHint(EDGE_KEYS)}.`);
         continue;
       }
 

@@ -177,10 +177,16 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
 });
 
 describe('hard constraint #6 — User-Only Gate', () => {
-  it('registers exactly the documented Master tools (22 after Phase 4), and no User-Only capability', () => {
+  it('offers exactly the documented Master tools (22 after Phase 4) once activated, and no User-Only capability', () => {
     const h = createHarness();
     try {
-      const registered = h.tools.namesIn();
+      // Target §A: the plugin (global) *layer* offers nothing to a session — a session resolves only
+      // what its Agent was granted, and an unactivated one was granted nothing.
+      assert.deepEqual([...h.tools.namesIn('agent:never-loaded')], [], 'an unactivated session sees no brick tool');
+
+      // The catalogue is what a bricks-master session sees after loading the skill.
+      h.activate('master');
+      const registered = h.tools.namesIn('agent:master');
       // Pinned to the catalogue itself: a tool added without updating MASTER_TOOL_NAMES fails here.
       assert.equal(registered.length, MASTER_TOOL_NAMES.length);
       assert.equal(registered.length, 22);

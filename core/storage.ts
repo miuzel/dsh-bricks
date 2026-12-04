@@ -50,7 +50,7 @@ import { withLock } from './lock.ts';
 import { diffBlueprints, type BlueprintDiff } from './diff.ts';
 import { validateBlueprint } from './dag.ts';
 import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
-import type { Blueprint, BrickStatus, ContractStatus, Edge } from './model.ts';
+import type { Blueprint, BrickStatus, ContractStatus, Edge, ValidationDiagnostic } from './model.ts';
 import { parseYaml, stringifyYaml, YamlParseError, type YamlValue } from './yaml.ts';
 import { writeStandaloneScripts } from './scripts.ts';
 
@@ -356,7 +356,7 @@ export function parseBlueprintYaml(text: string, sourceName = BRICKS_PATHS.bluep
   if (!result.valid || !result.blueprint) {
     throw new BricksError(
       'VALIDATION_FAILED',
-      `Blueprint failed validation with ${result.diagnostics.length} diagnostic(s); first: ${result.diagnostics[0]?.message ?? 'unknown'}`,
+      summarizeDiagnostics(result.diagnostics),
       { diagnostics: result.diagnostics, file: sourceName },
     );
   }
@@ -369,11 +369,49 @@ export function assertValidBlueprint(candidate: unknown, context: Record<string,
   if (!result.valid || !result.blueprint) {
     throw new BricksError(
       'VALIDATION_FAILED',
-      `Blueprint failed validation with ${result.diagnostics.length} diagnostic(s); first: ${result.diagnostics[0]?.message ?? 'unknown'}`,
+      summarizeDiagnostics(result.diagnostics),
       { diagnostics: result.diagnostics, ...context },
     );
   }
   return result.blueprint;
+}
+
+/**
+ * Turn a diagnostic list into one message that names **every** problem it can.
+ *
+ * Reporting only "first: ..." made `brick_init` a guessing game: the model fixed one field, called
+ * again, was told about the next one, and so on for four round trips (defect F). The caller still
+ * gets the structured `diagnostics` array in `details`, but the *message* has to be actionable on
+ * its own, because that is the text a model reads first.
+ *
+ * Missing fields are listed together and up front: they are one decision ("add these keys"), while
+ * type/shape problems each deserve their own clause. A long list is capped so the message stays
+ * readable; the untruncated data remains in `details.diagnostics`.
+ */
+export function summarizeDiagnostics(diagnostics: readonly ValidationDiagnostic[], limit = 12): string {
+  const total = diagnostics.length;
+  if (total === 0) return 'Blueprint failed validation.';
+
+  const shown = diagnostics.slice(0, limit);
+  const missingPaths = shown
+    .filter((d) => d.code === 'MISSING_REQUIRED_FIELD')
+    .map((d) => d.path);
+  const others = shown.filter((d) => d.code !== 'MISSING_REQUIRED_FIELD');
+
+  const parts: string[] = [];
+  if (missingPaths.length > 0) {
+    parts.push(`missing required field(s): ${missingPaths.map((p) => `"${p}"`).join(', ')}`);
+  }
+  for (const diagnostic of others) {
+    parts.push(`${diagnostic.path}: ${stripTrailingPeriod(diagnostic.message)}`);
+  }
+  const omitted = total - shown.length;
+  const suffix = omitted > 0 ? ` (+${omitted} more in details.diagnostics)` : '';
+  return `Blueprint failed validation with ${total} diagnostic(s): ${parts.join('; ')}${suffix}.`;
+}
+
+function stripTrailingPeriod(text: string): string {
+  return text.endsWith('.') ? text.slice(0, -1) : text;
 }
 
 const BLUEPRINT_KEY_ORDER = [

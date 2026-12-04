@@ -140,7 +140,9 @@ if [ -f "$REPO_ROOT/dist/package.json" ]; then
       "./cordis.patch.yml": "./cordis.patch.yml",
       "./package.json": "./package.json"
     };
-    pkg.files = ["host.js", "client.js", "prompts", "cordis.patch.yml", "package.json"];
+    // script-templates 是 brick_init 的运行时资产（缺陷 E）：漏掉它会让任何安装形态的
+    // brick_init 以 ENOENT 失败，所以发布清单必须与 build-host.sh 保持一致。
+    pkg.files = ["host.js", "client.js", "prompts", "script-templates", "cordis.patch.yml", "package.json"];
     pkg.dsh = pkg.dsh || {};
     pkg.dsh.client = { platform: "web", inject: ["@deepseek-ai/dsh-client-ui-sidebar-right"] };
     fs.writeFileSync(f, JSON.stringify(pkg, null, 2) + "\n");
