@@ -12,7 +12,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Blueprint, Brick } from '../../core/model.ts';
-import type { AgentLike, ToolDefinition } from '../types.ts';
+import type { AgentLike, Context, ToolDefinition } from '../types.ts';
 import { apply, type BricksPluginHandle } from '../index.ts';
 import { MockAgentToolRegistry } from './mock-agent-tools.ts';
 import {
@@ -38,6 +38,8 @@ export interface Harness {
   readonly webServer: MockWebServer;
   readonly registry: MockAgentToolRegistry;
   readonly handle: BricksPluginHandle;
+  /** Present only with `deferWebServer`: the late web-app row (see {@link DeferredWebServer}). */
+  readonly deferred: DeferredWebServer | null;
   /** Plugin-scope tool invocation. */
   call(name: string, args?: unknown, sessionId?: string): Promise<unknown>;
   /** Invoke a tool in an agent's own scope (how the host dispatches for a session). */
@@ -90,6 +92,36 @@ export interface HarnessOptions {
    * installation. `null` means "pretend no installation is derivable" (the degraded case).
    */
   readonly execPath?: string | null;
+  /**
+   * Make the mock host behave like the real one in the g-014 race: `webServer` is provided on a
+   * *later* row, so `ctx.get('webServer')` is `undefined` while `apply()` runs.
+   */
+  readonly deferWebServer?: boolean;
+  /**
+   * `ctx.inject` implementation for the plugin context (see {@link DeferredWebServer}). Omitted ⇒
+   * the context has no `inject`, so only the retry loop can recover the surface.
+   */
+  readonly injectImpl?: Context['inject'];
+}
+
+/**
+ * The web-app row arriving late, and the two signals a real cordis 4 host emits when it does.
+ *
+ * `fire()` is the activation callback of `ctx.inject(['webServer'], cb)`; `provide()` is
+ * `ctx.reflect.provide(name, value)` publishing the service the way `Service`'s constructor does.
+ * A test drives them in either order, which is what makes "the loop and the watch cannot both
+ * register" a fact rather than a hope.
+ */
+export interface DeferredWebServer {
+  readonly server: MockWebServer;
+  /** The row finished activating: publish the service *and* let the watch run (the real order). */
+  provide(): void;
+  /** Publish only — for a host with no `inject`, where the retry loop must find it instead. */
+  provideServerOnly(): void;
+  /** The activation callback alone, for hosts/tests that drive the two signals separately. */
+  fire(): void;
+  readonly fired: number;
+  readonly disposals: number;
 }
 
 /** The session id session-less harness calls act as (target §A: no global tool surface any more). */
@@ -245,7 +277,8 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
-    ...(options.headless === true ? {} : { webServer }),
+    // `deferWebServer`: the web-app row is still activating, so `apply` must not see the service.
+    ...(options.headless === true || options.deferWebServer === true ? {} : { webServer }),
     services: {
       // A deployed profile without a deployment-wide workspace root is the honest default for
       // resolution tests: nothing is known until an operation supplies its own workspace.
@@ -267,7 +300,63 @@ export function createHarness(options: HarnessOptions = {}): Harness {
           }),
     },
   };
-  const ctx = makeContext({ ...parts, ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}) });
+  const deferredCallbacks: (() => void)[] = [];
+  const deferredState = { fired: 0, disposals: 0, provided: false };
+  // g-014: the deferred row's `ctx.inject` implementation. It records the callback while the
+  // service is unpublished (exactly what cordis does with a non-ACTIVE provider) and hands it the
+  // published service afterwards, as `notify()` → `fiber._refresh()` would.
+  const deferredInject = ((deps: readonly string[], callback: () => void) => {
+    if (!deps.includes('webServer')) throw new Error(`unexpected inject deps ${deps.join(',')}`);
+    deferredCallbacks.push(callback);
+    return {
+      dispose: () => {
+        deferredState.disposals += 1;
+        const index = deferredCallbacks.indexOf(callback);
+        if (index >= 0) deferredCallbacks.splice(index, 1);
+      },
+    };
+  }) as NonNullable<Context['inject']>;
+  const inject = options.injectImpl ?? (options.deferWebServer === true ? deferredInject : undefined);
+  // Mutable on purpose: `deferred.provide()` later adds `webServer` to this same object, which is
+  // how the mock context models a provider becoming ACTIVE after the plugin was applied.
+  const contextParts = {
+    ...parts,
+    ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+  } as { -readonly [K in keyof ContextParts]: ContextParts[K] };
+  const ctx = makeContext(contextParts, inject !== undefined ? { inject } : {});
+  const publishWebServer = (): void => {
+    contextParts.webServer = webServer;
+  };
+
+  // g-014: with `deferWebServer` the web-app row has not provided `webServer` yet while `apply`
+  // runs, so the plugin must recover through its watch/retry instead of a lucky `ctx.get`.
+  const deferred: DeferredWebServer | null =
+    options.deferWebServer !== true
+      ? null
+      : {
+          server: webServer,
+          provide: () => {
+            deferredState.provided = true;
+            publishWebServer();
+            for (const callback of deferredCallbacks.splice(0)) callback();
+          },
+          provideServerOnly: () => {
+            deferredState.provided = true;
+            // `ctx.reflect.provide('webServer', value)` publishes the service to every reader; the
+            // mock models "published & ACTIVE" as "the context now returns it".
+            publishWebServer();
+          },
+          fire: () => {
+            deferredState.fired += 1;
+            for (const callback of deferredCallbacks.splice(0)) callback();
+          },
+          get fired() {
+            return deferredState.fired;
+          },
+          get disposals() {
+            return deferredState.disposals;
+          },
+        };
 
   const handle = apply(ctx, {
     // Absolute root: deterministic and independent of cwd. `perWorkspaceRoot` drops it so the
@@ -319,6 +408,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
 
   return {
     root,
+    deferred,
     tools,
     registry,
     activate,

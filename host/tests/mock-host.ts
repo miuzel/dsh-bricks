@@ -556,7 +556,7 @@ function registryKey(parts: ContextParts): string {
  * Build a context. Repeated calls for the same scope return a context that reads the **latest**
  * registered parts, which is how `ctx.get(name)` behaves in cordis when a service activates later.
  */
-export function makeContext(parts: ContextParts): Context {
+export function makeContext(parts: ContextParts, options: { readonly inject?: Context['inject'] } = {}): Context {
   const key = registryKey(parts);
   contextRegistry.set(key, parts);
   const read = (): ContextParts => contextRegistry.get(key) ?? parts;
@@ -605,6 +605,11 @@ export function makeContext(parts: ContextParts): Context {
           return current.services?.[name];
       }
     },
+    // cordis' `ctx.inject(deps, cb)` (g-014): "run this body once these services are available and
+    // again whenever they change". A test supplies the implementation so it can decide *when* the
+    // service is considered available; without one the property is absent, exactly like a host that
+    // does not expose it.
+    ...(options.inject !== undefined ? { inject: options.inject } : {}),
     on(event: string, listener: (...args: never[]) => void) {
       const scope = read().scope ?? GLOBAL_SCOPE;
       if (scope !== GLOBAL_SCOPE) {

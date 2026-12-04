@@ -86,6 +86,37 @@ describe('api: error identity', () => {
   });
 });
 
+describe('api: the global fetch binding (g-014)', () => {
+  it('calls fetch through globalThis, so an IDL-branded fetch does not throw', async () => {
+    const real = globalThis.fetch;
+    const calls: { self: unknown; url: unknown }[] = [];
+    // Model the browser's `fetch`: an IDL operation that throws `Illegal invocation` when it is
+    // called without its receiver. A detached `const f = globalThis.fetch; f(...)` fails this.
+    const branded = function (this: unknown, url: string) {
+      if (this !== globalThis && this !== undefined) throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      if (this === undefined) throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      calls.push({ self: this, url });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: null,
+        json: async () => ({ initialized: false, rootDir: '/r', blueprint: null, config: null, bindings: null, proposals: [], pendingApprovals: [], pendingQuestions: [], activity: [], contractDrift: {} }),
+      });
+    };
+    (globalThis as { fetch?: unknown }).fetch = branded;
+    try {
+      const api = new BricksApi({ workspace: '/work/acme', eventSourceFactory: null });
+      const state = await api.getState();
+      assert.equal(state.initialized, false);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.self, globalThis, 'fetch must be invoked with the global object as receiver');
+      assert.match(String(calls[0]!.url), /\/api\/dsh-bricks\/state\?workspace=/);
+    } finally {
+      (globalThis as { fetch?: unknown }).fetch = real;
+    }
+  });
+});
+
 describe('api: SSE parsing', () => {
   it('parses a data frame into a typed event', () => {
     const event = parseSseFrame('data: {"type":"state/changed","at":"t0","revision":7,"brickId":null}');
@@ -178,6 +209,33 @@ describe('store: fetching and SSE application', () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(store2.getState().status, 'reconnecting');
     assert.ok(store2.getState().data !== null, 'stale data stays visible rather than blanking the view');
+  });
+});
+
+describe('store: data landing during the mount gap (g-014)', () => {
+  it('keeps a state that arrives before any view subscribes, and delivers it on subscribe', async () => {
+    const { api } = createMockClient();
+    const store = new BricksStore(api);
+    // No `subscribe()` call yet: this is the window between plugin registration and the first mount.
+    await store.refresh();
+    assert.equal(store.getState().status, 'live');
+    assert.notEqual(store.getState().data, null, 'an unobserved first load must not be dropped');
+    const seen: string[] = [];
+    const off = store.subscribe(() => seen.push(store.getState().status));
+    assert.deepEqual(seen, [], 'subscribing does not need to replay: the state is read directly');
+    assert.equal(store.getState().data === null, false);
+    off();
+    store.dispose();
+  });
+
+  it('a disposed store still finishes an in-flight load instead of losing the answer', async () => {
+    const { api } = createMockClient();
+    const store = new BricksStore(api);
+    const pending = store.refresh();
+    store.dispose(); // the fibre went away while the request was in flight
+    await pending;
+    assert.equal(store.getState().status, 'live');
+    assert.notEqual(store.getState().data, null);
   });
 });
 

@@ -520,8 +520,13 @@ export function errorMessage(error: unknown): string {
 }
 
 function resolveGlobalFetch(): FetchLike | null {
-  const candidate = (globalThis as { fetch?: FetchLike }).fetch;
-  return typeof candidate === 'function' ? candidate : null;
+  const candidate = (globalThis as { fetch?: (input: string, init?: unknown) => unknown }).fetch;
+  if (typeof candidate !== 'function') return null;
+  // g-014: call it through the object it was found on. The browser's `fetch` is an *IDL operation*
+  // on `Window`/`WorkerGlobalScope`, so calling it as a detached function throws `Illegal invocation`
+  // — which turned every blueprint-view request into a `TRANSPORT_ERROR` in a real browser. The Node
+  // suites never saw it because Node's `fetch` is a plain global function that does not brand-check.
+  return (input, init) => candidate.call(globalThis, input, init) as ReturnType<FetchLike>;
 }
 
 function resolveGlobalEventSource(): EventSourceFactory | null {

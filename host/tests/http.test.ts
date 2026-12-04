@@ -61,7 +61,12 @@ describe('headless degradation (no webServer)', () => {
     try {
       assert.equal(h.webServer.routes.length, 0, 'no route may be registered without a webServer');
       assert.equal(h.handle.http.registered, false);
-      assert.match(String(h.handle.http.reason), /headless/);
+      // g-014: a profile whose webServer was *absent* is still `pending` (the service may be about
+      // to activate); the headless *conclusion* is only reached when a host says so (`poll: false`,
+      // exercised at the unit level in http-registration.test.ts).
+      assert.equal(h.handle.http.status(), 'pending');
+      assert.match(String(h.handle.http.reason), /waiting for the webServer service to activate/);
+      assert.equal(h.handle.http.registrations(), 0);
       // Tools and prompts still work: the plugin is fully usable without an HTTP surface.
       assert.equal(h.handle.tools.length, 23);
       assert.equal(h.handle.prompts.situation, true);
