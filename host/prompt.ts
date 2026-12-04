@@ -217,8 +217,7 @@ export function registerPrompts(
 ): PromptRegistrationResult {
   const result = { guideHint: false, situation: false, skill: false };
 
-  const systemPrompt: SystemPromptService | null =
-    (ctx.systemPrompt as SystemPromptService | undefined) ?? ((ctx.get('systemPrompt') as SystemPromptService | undefined) ?? null);
+  const systemPrompt = (ctx.get('systemPrompt') as SystemPromptService | undefined) ?? null;
   if (systemPrompt && typeof systemPrompt.section === 'function') {
     try {
       systemPrompt.section({
@@ -247,7 +246,7 @@ export function registerPrompts(
     }
   }
 
-  const skills = (ctx.skills as Context['skills']) ?? ((ctx.get('skills') as Context['skills'] | undefined) ?? null);
+  const skills = (ctx.get('skills') as Context['skills'] | undefined) ?? null;
   if (skills && typeof skills.register === 'function') {
     try {
       skills.register(makeMasterSkill(assets));

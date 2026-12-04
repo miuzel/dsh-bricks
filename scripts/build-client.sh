@@ -108,7 +108,7 @@ echo "--- 步骤 2/3：包装为 __ModuleLoader__ 注册 + 红线自检 ---"
 write_registration "$STAGE/inner.js" "$STAGE/client.js"
 check_redlines "$STAGE/client.js"
 
-echo "--- 步骤 3/3：原子发布到 dist/client.js ---"
+echo "--- 步骤 3/3：原子发布到 dist/client.js 并纳入 client 导出 ---"
 mkdir -p "$REPO_ROOT/dist"
 if [ -f "$REPO_ROOT/dist/client.js" ]; then
   OLD="$REPO_ROOT/dist/.client.prev.$$"
@@ -121,6 +121,33 @@ if [ -f "$REPO_ROOT/dist/client.js" ]; then
   rm -f "$OLD"
 else
   mv "$STAGE/client.js" "$REPO_ROOT/dist/client.js"
+fi
+
+# dist/package.json 是 `plugin_manager install_bundle` 读取的**发布形态**清单：client 半边的导出与
+# dsh.client 声明必须出现在这里，否则 profile 看不到 dist/client.js（宿主侧 host.js 仍可用）。
+# exports 是**封闭集合**（不在表内的子路径不可解析），且 cordis 以 `bundle.patch` 指向的文件作为
+# 本 bundle 的 patch 层插入，因此这里同时显式导出 `./dist/cordis.patch.yml`。
+if [ -f "$REPO_ROOT/dist/package.json" ]; then
+  node -e '
+    const fs = require("fs");
+    const f = process.argv[1];
+    const pkg = JSON.parse(fs.readFileSync(f, "utf8"));
+    pkg.exports = {
+      ".": "./host.js",
+      "./host.js": "./host.js",
+      "./client": "./client.js",
+      "./dist/cordis.patch.yml": "./cordis.patch.yml",
+      "./cordis.patch.yml": "./cordis.patch.yml",
+      "./package.json": "./package.json"
+    };
+    pkg.files = ["host.js", "client.js", "prompts", "cordis.patch.yml", "package.json"];
+    pkg.dsh = pkg.dsh || {};
+    pkg.dsh.client = { platform: "web", inject: ["@deepseek-ai/dsh-client-ui-sidebar-right"] };
+    fs.writeFileSync(f, JSON.stringify(pkg, null, 2) + "\n");
+  ' "$REPO_ROOT/dist/package.json"
+  echo "  dist/package.json  已纳入 client 导出"
+else
+  echo "⚠️  dist/package.json 不存在（先运行 bash scripts/build-host.sh 生成发布形态清单）" >&2
 fi
 
 echo ""

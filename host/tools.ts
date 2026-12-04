@@ -858,7 +858,7 @@ export function makeReportTool(brickId: string, sessionId: string): ToolDefiniti
  * refusing to load).
  */
 export function registerTools(ctx: Context, deps: ToolContextDeps): { readonly names: readonly string[] } {
-  const tools = ctx.tools ?? (ctx.get('tools') as Context['tools']);
+  const tools = ctx.get('tools') as Context['tools'];
   if (!tools || typeof tools.register !== 'function') {
     throw new BricksError('INVALID_INPUT', 'This host exposes no tools service; brick_* tools cannot be registered.', {});
   }

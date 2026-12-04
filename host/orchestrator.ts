@@ -118,7 +118,7 @@ export class Orchestrator {
   }
 
   private get workspaceRegistry(): WorkspaceRegistry {
-    const registry = this.deps.ctx.workspaceRegistry ?? (this.deps.ctx.get('workspaceRegistry') as WorkspaceRegistry | undefined);
+    const registry = this.deps.ctx.get('workspaceRegistry') as WorkspaceRegistry | undefined;
     if (!registry || typeof registry.create !== 'function') {
       throw new HostError(
         'HOST_CAPABILITY_MISSING',
@@ -129,7 +129,7 @@ export class Orchestrator {
   }
 
   private get agents(): AgentRegistry {
-    const registry = this.deps.ctx.agents ?? (this.deps.ctx.get('agents') as AgentRegistry | undefined);
+    const registry = this.deps.ctx.get('agents') as AgentRegistry | undefined;
     if (!registry || typeof registry.create !== 'function') {
       throw new HostError(
         'HOST_CAPABILITY_MISSING',
@@ -277,11 +277,11 @@ export class Orchestrator {
   /** Build the agent-scoped setup: contract context injection + exclusive report tool. */
   private makeSetup(brickId: string, sessionId: SessionId, context: SupervisorContractContext): AgentSetup {
     return (agentCtx: Context) => {
-      const tools = agentCtx.tools ?? (agentCtx.get('tools') as ToolsService | undefined);
+      const tools = agentCtx.get('tools') as ToolsService | undefined;
       if (tools && typeof tools.register === 'function') {
         tools.register(this.deps.makeReportTool(brickId, String(sessionId)));
       }
-      const systemPrompt = agentCtx.systemPrompt ?? (agentCtx.get('systemPrompt') as Context['systemPrompt']);
+      const systemPrompt = agentCtx.get('systemPrompt') as Context['systemPrompt'] | undefined;
       if (systemPrompt && typeof systemPrompt.context === 'function') {
         systemPrompt.context({
           name: 'dsh-bricks-supervisor-contract',

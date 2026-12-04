@@ -34,11 +34,16 @@ import type { AgentLike, Context, ToolsService } from './types.ts';
 export const name = 'dsh-bricks-host';
 
 /**
- * Declared, **required** services. `tools` only: it is the one service whose absence makes the
- * plugin meaningless (no tools, no guard). Everything else is looked up lazily so a headless profile
- * and a full web profile run the same code path.
+ * Declared, **required** services: `tools` (no tools, no guard) and `systemPrompt` (the prompt layer
+ * registers a guide-hint section and a situational-context provider on load).
+ *
+ * cordis is strict here: reading `ctx.<service>` for a service the plugin has not declared in
+ * `inject` throws `cannot get property "<service>" without inject`, even when the access is guarded by
+ * `??`. Declaring these two is what makes the prompt contributions unconditional, which is intended.
+ * `workspaceRegistry` / `agents` / `webServer` stay undeclared and are read through `ctx.get(...)` so a
+ * headless or CLI profile loads the same code path.
  */
-export const inject = ['tools'];
+export const inject = ['tools', 'systemPrompt'];
 
 /** Plugin configuration (from the `insert.config` block). */
 export interface BricksPluginConfig {
@@ -108,7 +113,8 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   const notifyMaster = (text: string): void => {
     const masterSession = service.readBindings().master_session_id;
     if (masterSession === null) return;
-    const agent = ctx.agents?.get(masterSession as never) as AgentLike | undefined;
+    const agents = ctx.get('agents') as { get(id: never): AgentLike | undefined } | undefined;
+    const agent = agents?.get(masterSession as never);
     agent?.followup({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-bricks-user-decision' } });
   };
 
@@ -125,7 +131,7 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   const tools = registerTools(ctx, deps);
 
   // -- write guard (hard constraint #1) ------------------------------------
-  const toolsService = ctx.tools ?? (ctx.get('tools') as ToolsService | undefined);
+  const toolsService = ctx.get('tools') as ToolsService | undefined;
   const guard = createMasterWriteGuard({ service, log });
   toolsService?.guard((execution) => guard(execution));
 

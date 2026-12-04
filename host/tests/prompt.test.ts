@@ -236,7 +236,7 @@ describe('build artifacts', () => {
     );
     const info = JSON.parse(out.trim()) as { name: string; inject: string[]; apply: string; hasDefault: boolean };
     assert.equal(info.name, 'dsh-bricks-host');
-    assert.deepEqual(info.inject, ['tools']);
+    assert.deepEqual(info.inject, ['tools', 'systemPrompt']);
     assert.equal(info.apply, 'function');
     assert.equal(info.hasDefault, false, 'cordis plugins must not rely on a default export');
   });
