@@ -177,7 +177,7 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
 });
 
 describe('hard constraint #6 — User-Only Gate', () => {
-  it('offers exactly the documented Master tools (22 after Phase 4) once activated, and no User-Only capability', () => {
+  it('offers exactly the documented Master tools (23 after Phase 4 + g-013) once activated, and no User-Only capability', () => {
     const h = createHarness();
     try {
       // Target §A: the plugin (global) *layer* offers nothing to a session — a session resolves only
@@ -189,7 +189,7 @@ describe('hard constraint #6 — User-Only Gate', () => {
       const registered = h.tools.namesIn('agent:master');
       // Pinned to the catalogue itself: a tool added without updating MASTER_TOOL_NAMES fails here.
       assert.equal(registered.length, MASTER_TOOL_NAMES.length);
-      assert.equal(registered.length, 22);
+      assert.equal(registered.length, 23);
       assert.deepEqual([...registered].sort(), [...MASTER_TOOL_NAMES].sort());
 
       // The gate is enforced by absence: no registered tool name may encode a user-only capability.

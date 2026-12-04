@@ -57,6 +57,8 @@ export const EVENT_TYPES = [
   'supervisor.bound',
   'directive.dispatched',
   'directive.reported',
+  // Layout (g-013): a brick directory was moved by the Master
+  'brick.relocated',
   // Guards & gates
   'guard.write_denied',
   'guard.override_toggled',
@@ -510,6 +512,8 @@ function describeEvent(event: BricksEvent): string {
       return `brick "${firstString(p, ['brick_id', 'id']) ?? '?'}" blocked`;
     case 'brick.unblocked':
       return `brick "${firstString(p, ['brick_id', 'id']) ?? '?'}" unblocked`;
+    case 'brick.relocated':
+      return `brick "${firstString(p, ['brick_id', 'id']) ?? '?'}" moved ${String(p['from'] ?? '?')} -> ${String(p['to'] ?? '?')}`;
     case 'guard.write_denied':
       return `write denied: ${firstString(p, ['path']) ?? '?'}`;
     case 'guard.override_toggled':

@@ -37,6 +37,7 @@
 
 import type { Actor } from '../core/events.ts';
 import type { Blueprint, Brick, Contract, Edge, Layer, Sibling } from '../core/model.ts';
+import { deriveBrickPaths } from '../core/layout.ts';
 import { BricksError } from '../core/errors.ts';
 import type { BricksService } from './service.ts';
 import type { Orchestrator } from './orchestrator.ts';
@@ -67,6 +68,7 @@ export const MASTER_TOOL_NAMES = [
   'brick_set_edge',
   'brick_propose_changes',
   'brick_provision_workspace',
+  'brick_relocate_workspace',
   'brick_bind_supervisor',
   'brick_dispatch_directive',
   'brick_inspect_brick',
@@ -283,6 +285,68 @@ export function parseLayer(raw: unknown): Layer {
   };
 }
 
+/**
+ * Apply the layout rule to a whole incoming blueprint (g-013 problem 3).
+ *
+ * `brick_init` takes a blueprint exactly as written, and the model *must not* have to spell out
+ * `L1-base/L1-1-db/database-service` by hand — nor may the rule depend on which entry point created
+ * the brick. Every brick still sitting on its conventional `bricks/<id>` default (or declaring nothing
+ * on a non-local kind) is given the derived path here; an explicit path is left exactly as written.
+ *
+ * Nested objects are shallow-copied only where they change, so the caller's record is never mutated.
+ */
+export function withLayoutPaths(blueprint: Blueprint): Blueprint {
+  const bricks = blueprint.bricks;
+  if (!Array.isArray(bricks) || !Array.isArray(blueprint.layers)) return blueprint;
+  const derived = deriveBrickPaths(bricks, blueprint.layers);
+  let changed = false;
+  const next = bricks.map((brick) => {
+    // An explicit path is honoured verbatim — including one the user wrote as `bricks/<id>`. The
+    // layout rule fills a **gap**; it never relocates a tree the caller asked for.
+    if (brick.path !== undefined) return brick;
+    const candidate = derived.get(brick.id);
+    if (candidate === undefined) return brick;
+    changed = true;
+    return { ...brick, path: candidate };
+  });
+  return changed ? { ...blueprint, bricks: next } : blueprint;
+}
+
+/**
+ * How `brick_upsert_brick` reaches `parseBrick`'s `bricks/<id>` default (g-013 problem 3).
+ *
+ * `parseBrick` cannot distinguish "the caller omitted `path`" from "the caller wrote `bricks/<id>`",
+ * because it defaults the field. This helper runs **before** parsing so the distinction is preserved:
+ * a record with no `path` gets the derived layout path *in place of* the default; a record that names
+ * any path — including `bricks/<id>` — is passed through untouched.
+ *
+ * Refuses nothing: without a readable blueprint or layer set the record is returned as-is and the
+ * engine's own validation decides.
+ */
+function withDerivedLayoutPath(
+  call: { readonly service: { readBlueprint(): { readonly bricks: readonly Brick[]; readonly layers: readonly { readonly id: string; readonly level: number; readonly title: string }[] } } },
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  if (typeof raw['path'] === 'string') return raw;
+  const id = raw['id'];
+  if (typeof id !== 'string' || id.length === 0) return raw;
+  try {
+    const blueprint = call.service.readBlueprint();
+    const layerId = raw['layer'];
+    if (typeof layerId !== 'string') return raw;
+    // Derive over the post-upsert set, so the position-in-layer prefix matches the blueprint the
+    // write will produce.
+    const others = blueprint.bricks.filter((existing) => existing.id !== id);
+    const candidate = deriveBrickPaths(
+      [...others, { id, title: typeof raw['title'] === 'string' ? raw['title'] : id, layer: layerId }],
+      blueprint.layers,
+    ).get(id);
+    return candidate === undefined ? raw : { ...raw, path: candidate };
+  } catch {
+    return raw;
+  }
+}
+
 export function parseBrick(raw: unknown): Brick {
   const r = asRecord(raw, 'brick');
   const delivery = r['delivery'] === undefined ? undefined : asRecord(r['delivery'], 'brick.delivery');
@@ -427,7 +491,7 @@ function toolSpecs(): readonly ToolSpec[] {
         required: ['blueprint'],
       },
       run: (args, exec, _deps, call) => {
-        const blueprint = asRecord(args.record('blueprint'), 'blueprint') as unknown as Blueprint;
+        const blueprint = withLayoutPaths(asRecord(args.record('blueprint'), 'blueprint') as unknown as Blueprint);
         return call.service.init({
           blueprint,
           actor: actorFor(exec),
@@ -496,7 +560,7 @@ function toolSpecs(): readonly ToolSpec[] {
         required: ['brick', 'base_revision'],
       },
       run: (args, exec, _deps, call) =>
-        call.service.upsertBrick(parseBrick(args.record('brick')), {
+        call.service.upsertBrick(parseBrick(withDerivedLayoutPath(call, asRecord(args.record('brick'), 'brick'))), {
           baseRevision: args.baseRevision(true)!,
           actor: actorFor(exec),
         }),
@@ -685,6 +749,26 @@ function toolSpecs(): readonly ToolSpec[] {
       },
       run: (args, exec, _deps, call) =>
         call.orchestrator.provision(args.string('brick_id', true)!, actorFor(exec)),
+    },
+    {
+      name: 'brick_relocate_workspace',
+      description:
+        'Move a brick\'s directory and record the new brick.path in blueprint.yaml. The directory is moved as one ' +
+        'unit (its git repository, untracked files and anything else inside it travel unchanged); the project-root ' +
+        '.dsh-brick/ control plane is never touched. Omit target_path to (re)derive the default layered layout path ' +
+        '(L1-base/L1-1-db/database-service). Refused with no side effects when the target exists, either path is ' +
+        'outside the repo or inside .dsh-brick/, or the target is inside the source.',
+      parameters: {
+        type: 'object',
+        properties: { brick_id: str, target_path: str },
+        required: ['brick_id'],
+      },
+      run: (args, exec, _deps, call) =>
+        call.orchestrator.relocateBrick(
+          args.string('brick_id', true)!,
+          args.string('target_path'),
+          actorFor(exec),
+        ),
     },
     {
       name: 'brick_bind_supervisor',

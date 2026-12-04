@@ -83,7 +83,7 @@ export class MockTools implements ToolsService {
    * Tool names registered **directly on a scope** (excluding included registries).
    *
    * This is the surface a global registration would create, and it is the one the target §A defect
-   * actually produced: `apply()` calling `ctx.tools.register()` for all 22 tools. Included per-Agent
+   * actually produced: `apply()` calling `ctx.tools.register()` for all 23 tools. Included per-Agent
    * registries are deliberately excluded here — their entries are granted, not registered on the
    * plugin layer.
    */
@@ -347,6 +347,17 @@ export class MockAgents implements AgentRegistry {
 
   get(id: SessionId): AgentLike | undefined {
     return this.lives.get(String(id));
+  }
+
+  /**
+   * Every `followup` message delivered to a live Agent, in order.
+   *
+   * A stand-in identity created by the harness (`agentOf`) is not a `MockAgent`, so it records nothing
+   * — which is itself assertable: a stand-in cannot be woken, so no notice was expected for it.
+   */
+  followupsOf(id: string): readonly UserMessage[] {
+    const live = this.lives.get(id);
+    return live instanceof MockAgent ? live.followups : [];
   }
 }
 
@@ -677,6 +688,11 @@ export function resetMockHost(): void {
  * Dispatch a waterfall event to one agent scope, exactly as cordis does: listeners are called in
  * registration order with `(request, next)`, and `next()` continues the chain (the deepest `next`
  * resolves to the service's own default).
+ *
+ * **Global listeners participate in scoped dispatch.** cordis' `EventsService._resolve` keeps a
+ * listener unless the dispatch receiver's scope filter rejects it, and an untagged (plugin-level)
+ * listener passes every filter (`dsh-scope`'s `scopeTarget`: `tag === undefined → true`). A plugin
+ * therefore reacts to per-Agent events through a plain `ctx.on(...)`, and the mock models that.
  */
 export async function emitScopedWaterfall(
   scope: string,
@@ -684,7 +700,10 @@ export async function emitScopedWaterfall(
   request: unknown,
   fallback: () => unknown = () => undefined,
 ): Promise<unknown> {
-  const chain = [...(scopeListeners.get(`${scope}::${event}`) ?? [])];
+  const chain = [
+    ...(listeners.get(event) ?? []),
+    ...(scopeListeners.get(`${scope}::${event}`) ?? []),
+  ] as ((request: unknown, next: () => Promise<unknown>) => unknown)[];
   let index = 0;
   const next = async (): Promise<unknown> => {
     const listener = chain[index++];

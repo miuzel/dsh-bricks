@@ -40,6 +40,7 @@ import {
 } from './tools.ts';
 import {
   ActivationRegistry,
+  MASTER_SKILL_NAME,
   declaredToolNames,
   liveAgentOf,
   registerActivation,
@@ -250,6 +251,10 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     const names = surfaceFor(agent);
     grant(agent, names);
     log(`activated session ${String(agent.session?.id ?? agent.id ?? '?')} via ${reason}: ${names.length} tools`);
+    // The catalogue changes for the *next* step (see `host/activation.ts` §3 and
+    // `scripts/probe-pre-step-order.mjs`). Say so to the model in the same turn, so it does not read
+    // the one-step lag as a gating policy and burn a step hunting for a way to re-inject the tools.
+    noteActivationTiming(agent, reason, names.length, log);
   });
 
   // -- write guard (hard constraint #1) ------------------------------------
@@ -391,6 +396,52 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
  * {@link ToolVisibility} and reported in the handle, in `GET /api/dsh-bricks/state` and in the startup
  * log: a profile that lost the registry must be observable, not merely still-correct-by-luck.
  */
+/**
+ * Tell the model, in its own channel, that its brick tools appear on the **next** step (g-013).
+ *
+ * The host freezes a step's tool catalogue before any plugin hook runs
+ * (`ToolStep.capture()` → `systemPrompt.assemble()` → `agent/pre-step`), so activation can only take
+ * effect one step later. That is a host loading granularity, not a policy — and a model that discovers
+ * it by hitting `unknown tool` reasonably concludes the opposite ("tools are gated; find a way to
+ * re-inject them") and wastes a step. This notice removes that guess.
+ *
+ * Delivered through `agent.followup(...)` with a `source.kind` of its own, so it is a normal,
+ * model-visible, logged message rather than a hidden mutation of the step. A host without `followup`
+ * (or a stand-in Agent) degrades silently: the notice is an aid, never a correctness dependency.
+ */
+function noteActivationTiming(
+  agent: AgentLike,
+  reason: ActivationReason,
+  toolCount: number,
+  log: (message: string) => void,
+): void {
+  if (typeof (agent as { followup?: unknown }).followup !== 'function') return;
+  const text = [
+    `[dsh-bricks] ${MASTER_SKILL_NAME} is loaded (activation: ${reason}). ${toolCount} brick_* tools are now granted to this session.`,
+    '',
+    '**They appear in your tool list starting with your next step — not this one.** The host freezes each',
+    'step\'s tool catalogue before any plugin can react to it, so the tools you see in the current step were',
+    'already decided.',
+    '',
+    'Consequences, so you do not waste a step:',
+    '- A `brick_*` call made *in this same step* fails with `unknown tool`. That is expected and says nothing',
+    '  about your permissions — do **not** look for a way to re-inject, re-enable or register the tools, and',
+    '  do not conclude the policy is "tools are gated on demand".',
+    '- Simply continue: read the blueprint with `brick_get_blueprint` from the next step onward.',
+    '',
+    'Read `prompts/master-skill.md` for the working loop.',
+  ].join('\n');
+  try {
+    agent.followup({
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'dsh-bricks-activation-notice', name: MASTER_SKILL_NAME, reason },
+    });
+  } catch (error) {
+    log(`dsh-bricks: activation notice could not be delivered (${String(error)})`);
+  }
+}
+
 function createAgentToolRegistry(
   ctx: Context,
   definitions: readonly ToolDefinition[],

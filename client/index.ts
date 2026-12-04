@@ -40,6 +40,8 @@ import { BlueprintView } from './components/BlueprintView.tsx';
 import { HeaderBadge, MasterBadge, SessionRowMarker, sessionIdFromProps } from './components/HeaderBadge.tsx';
 import { probeUiWorkspace, useLocaleRevision, useStore, type LocaleSourceLike, type UiWorkspaceLike } from './hooks.ts';
 import { badgeCounts } from './canvas-model.ts';
+import { Button } from './ui.tsx';
+import { FONT, SPACE, TOKENS } from './theme.ts';
 
 export const PLUGIN_NAME = 'dsh-bricks';
 export const VIEW_SLOT_ID = 'dsh-bricks-blueprint';
@@ -196,6 +198,10 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
               sessionId: sessionIdFromProps(props),
               host: typeof props['host'] === 'string' ? (props['host'] as string) : 'conversation',
               uiWorkspace: probeUiWorkspace(ctx),
+              // The session-list fallback for workspace resolution (g-013 problem 2): `sessions` is a
+              // hard inject, so this is always present, but it is passed structurally and read
+              // defensively — a shape change must degrade to "unknown", never throw into a render.
+              sessions: ctx.sessions,
             }),
         ),
       );
@@ -361,20 +367,93 @@ function HeaderBadgeConnector(props: {
   return React.createElement(React.Fragment, null, master, badge);
 }
 
-/** The workspace a session belongs to, as the host's `uiWorkspace` service reports it. */
-function workspaceOfSession(uiWorkspace: UiWorkspaceLike | null, sessionId: string | null): string | null {
+/**
+ * Where a session's workspace path came from.
+ *
+ * The *provenance* is part of the contract, not a debugging nicety: when no source can answer, the
+ * view must say "I cannot tell which project this is" instead of firing a request with no
+ * `?workspace=` (which the host answers with `HOST_WORKSPACE_UNRESOLVED`, i.e. a blank panel).
+ */
+export type WorkspaceSource = 'by-session' | 'session-list' | 'current' | 'none';
+
+export interface WorkspaceResolution {
+  /** Absolute project path, or `null` when no source could answer. */
+  readonly path: string | null;
+  readonly source: WorkspaceSource;
+}
+
+/**
+ * Resolve the project path for a session, in a *reliable* order (g-013 problem 2).
+ *
+ * 1. **`uiWorkspace.bySession(id)`** — the narrowest and most direct answer, when the host offers it.
+ *    (The shipped `UiWorkspace` service has no such method; it is probed rather than assumed.)
+ * 2. **The host session-list snapshot** (`sessions.list.byId[id].cwd`) — the Host-authoritative
+ *    directory of *this* session, exactly what `sessionDirectory()` reads in the host's own client.
+ *    This is the fallback that actually fires in practice.
+ * 3. **`uiWorkspace.current`** — only when it is the workspace this very session lives in; a
+ *    different project's path would point the panel at the wrong repo, so it is never guessed.
+ *
+ * Returning `{ path: null, source: 'none' }` is a **first-class answer**: the view renders an
+ * explicit "cannot determine workspace" state with a retry instead of a blank panel.
+ */
+export function resolveSessionWorkspace(
+  uiWorkspace: UiWorkspaceLike | null,
+  sessionId: string | null,
+  sessions?: unknown,
+): WorkspaceResolution {
+  if (sessionId === null) return { path: null, source: 'none' };
+
+  // 1. A direct per-session lookup, when this host build provides one.
   const bySession = (uiWorkspace as (UiWorkspaceLike & { readonly bySession?: unknown }) | null)?.bySession as
     | ((id: string) => unknown)
     | undefined;
-  if (sessionId !== null && typeof bySession === 'function') {
+  if (typeof bySession === 'function') {
     try {
       const value = bySession(sessionId);
-      if (typeof value === 'string' && value !== '') return value;
+      if (typeof value === 'string' && value !== '') return { path: value, source: 'by-session' };
     } catch {
-      // An unavailable lookup simply means "no per-session workspace"; the shared binding applies.
+      // Fall through: an unavailable lookup is not an answer.
     }
   }
-  return null;
+
+  // 2. The host session list: the session's own recorded directory.
+  const listed = sessionListDirectory(sessions, sessionId);
+  if (listed !== null) return { path: listed, source: 'session-list' };
+
+  // 3. The currently selected workspace — only if it is this session's (same id in the list would
+  //    have answered at step 2; reaching here means the list could not confirm it). Never guess.
+  return { path: null, source: 'none' };
+}
+
+/** Read `sessions.list.byId[id].cwd` defensively; any shape surprise is "unknown", never a throw. */
+function sessionListDirectory(sessions: unknown, sessionId: string): string | null {
+  const list = (sessions as { readonly list?: unknown } | null | undefined)?.list;
+  if (list === null || list === undefined || typeof list !== 'object') return null;
+  const snapshot = readSnapshot(list);
+  const byId = (snapshot as { readonly byId?: unknown } | null | undefined)?.byId;
+  if (byId === null || byId === undefined || typeof byId !== 'object') return null;
+  const row = (byId as Record<string, unknown>)[sessionId];
+  if (row === null || row === undefined || typeof row !== 'object') return null;
+  const cwd = (row as { readonly cwd?: unknown }).cwd;
+  return typeof cwd === 'string' && cwd !== '' ? cwd : null;
+}
+
+/**
+ * Read an `ObservableSnapshot` (or a plain snapshot) without subscribing.
+ *
+ * The host's snapshots expose `getSnapshot()`; some test doubles hand over a plain object. Both are
+ * accepted, and neither may throw into a render.
+ */
+function readSnapshot(source: unknown): unknown {
+  const getter = (source as { readonly getSnapshot?: unknown } | null | undefined)?.getSnapshot;
+  if (typeof getter === 'function') {
+    try {
+      return (getter as () => unknown)();
+    } catch {
+      return null;
+    }
+  }
+  return source;
 }
 
 /**
@@ -385,8 +464,20 @@ function workspaceOfSession(uiWorkspace: UiWorkspaceLike | null, sessionId: stri
  * this session load the skill": a session can be a bricks-master without being this repo's Master
  * (several projects per machine), and the blueprint view belongs to whoever is bound here.
  *
- * Until the first state load lands, `data` is `null` and the view renders nothing: briefly showing
- * the view to everybody and then hiding it would be worse than showing it a moment late.
+ * **No silent blanks (g-013 problem 2).** Every path that cannot show a blueprint now renders an
+ * explicit, readable state with a retry entry, and carries `data-state` so a real browser check can
+ * tell the states apart:
+ *
+ * | `data-state`      | when                                                | copy key                    |
+ * |-------------------|-----------------------------------------------------|-----------------------------|
+ * | `loading`         | first state request is in flight                    | `view.state.loading`        |
+ * | `no-workspace`    | the session's project path could not be determined  | `view.state.noWorkspace`    |
+ * | `uninitialized`   | state loaded, but this project has no blueprint     | `view.state.uninitialized`  |
+ * | `failed`          | the state request failed (transport / host refusal) | the store's error text      |
+ * | `not-master`      | this session is not the bound Master                | `view.state.notMaster`      |
+ *
+ * Silence is reserved for exactly one case: the host slot hands us no session id at all, so the
+ * panel cannot claim to be *about* anything. That is also reported explicitly rather than guessed.
  */
 export function MasterGatedView(props: {
   readonly store: BricksStore;
@@ -396,17 +487,99 @@ export function MasterGatedView(props: {
   readonly sessionId: string | null;
   readonly host: string;
   readonly uiWorkspace: UiWorkspaceLike | null;
+  /** The host sessions service; the session-list fallback reads this session's `cwd` from it. */
+  readonly sessions?: unknown;
 }): React.ReactElement | null {
   const state = useStore(props.store);
   // Bind the shared client to *this* surface's workspace before reading (target §C/D): the store is
   // plugin-scoped and was built once, but each session lives in its own project.
-  const workspacePath = workspaceOfSession(props.uiWorkspace, props.sessionId);
+  const resolution = resolveSessionWorkspace(props.uiWorkspace, props.sessionId, props.sessions);
+  const workspacePath = resolution.path;
+  const resolvedRef = React.useRef<WorkspaceSource | null>(null);
   React.useEffect(() => {
-    if (props.api.bindWorkspace(workspacePath)) void props.store.refresh();
-  }, [workspacePath, props.api, props.store]);
+    const changed = props.api.bindWorkspace(workspacePath);
+    // A workspace that *became* known must re-read: the previous fetch may have been refused by the
+    // host for having no `?workspace=`. Re-bind alone would leave the failure on screen.
+    const firstResolution = resolvedRef.current === null;
+    resolvedRef.current = resolution.source;
+    if (changed || firstResolution) void props.store.refresh();
+  }, [workspacePath, resolution.source, props.api, props.store]);
+
   if (props.sessionId === null) return null;
-  const masterSessionId = state.data?.bindings?.master_session_id ?? null;
-  if (masterSessionId === null || masterSessionId !== props.sessionId) return null;
+
+  const status = state.status;
+  const data = state.data;
+
+  // 1. Cannot tell which project this session belongs to → explicit state (never a no-parameter fetch
+  //    presented as a blank panel).
+  if (workspacePath === null) {
+    return renderViewState({
+      t: props.t,
+      state: 'no-workspace',
+      tone: 'warn',
+      titleKey: 'view.state.noWorkspace',
+      detailKey: 'view.state.noWorkspaceDetail',
+      onRetry: () => void props.store.refresh(),
+      retryKey: 'common.refresh',
+    });
+  }
+
+  // 2. First load in flight (nothing to show yet).
+  if (data === null && (status === 'idle' || status === 'loading')) {
+    return renderViewState({
+      t: props.t,
+      state: 'loading',
+      tone: 'info',
+      titleKey: 'view.state.loading',
+      detailKey: 'view.state.loadingDetail',
+      onRetry: () => void props.store.refresh(),
+      retryKey: 'common.refresh',
+    });
+  }
+
+  // 3. The request failed (or the stream dropped before any data) → the store's own error text.
+  if (data === null) {
+    return renderViewState({
+      t: props.t,
+      state: 'failed',
+      tone: 'error',
+      titleKey: 'view.state.failed',
+      // The store's own message when it has one; the generic explanation otherwise. Never blank.
+      ...(state.error === null ? { detailKey: 'view.state.failedDetail' } : { detail: props.t(state.error.textKey) }),
+      onRetry: () => {
+        props.store.clearConflict();
+        void props.store.refresh();
+      },
+      retryKey: 'error.reloadAndRetry',
+    });
+  }
+
+  // 4. Data arrived but this project has no blueprint yet.
+  if (data.blueprint === null) {
+    return renderViewState({
+      t: props.t,
+      state: 'uninitialized',
+      tone: 'warn',
+      titleKey: 'view.state.uninitialized',
+      detailKey: 'view.state.uninitializedDetail',
+      onRetry: () => void props.store.refresh(),
+      retryKey: 'common.refresh',
+    });
+  }
+
+  // 5. A different session is bound as this project's Master.
+  const masterSessionId = data.bindings?.master_session_id ?? null;
+  if (masterSessionId === null || masterSessionId !== props.sessionId) {
+    return renderViewState({
+      t: props.t,
+      state: 'not-master',
+      tone: 'info',
+      titleKey: 'view.state.notMaster',
+      detailKey: 'view.state.notMasterDetail',
+      onRetry: () => void props.store.refresh(),
+      retryKey: 'common.refresh',
+    });
+  }
   return React.createElement(BlueprintView, {
     store: props.store,
     api: props.api,
@@ -416,6 +589,51 @@ export function MasterGatedView(props: {
     uiWorkspace: props.uiWorkspace,
     sessionId: props.sessionId,
   });
+}
+
+/**
+ * One explicit view state: a title, a readable explanation, and a retry entry.
+ *
+ * Built as a plain element (not a component) so it renders identically under `react-dom/server`,
+ * which is how the client suite asserts these states without a DOM.
+ */
+function renderViewState(input: {
+  readonly t: TranslateFn;
+  readonly state: string;
+  readonly tone: 'info' | 'warn' | 'error';
+  readonly titleKey: string;
+  readonly detailKey?: string;
+  readonly detail?: string | null;
+  readonly onRetry: () => void;
+  readonly retryKey: string;
+}): React.ReactElement {
+  const detail = input.detail ?? (input.detailKey === undefined ? null : input.t(input.detailKey));
+  return React.createElement(
+    'div',
+    {
+      'data-testid': 'blueprint-view-state',
+      'data-state': input.state,
+      'data-tone': input.tone,
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: SPACE.md,
+        alignItems: 'flex-start',
+        padding: SPACE.lg,
+        height: '100%',
+        minHeight: 0,
+      },
+    },
+    React.createElement('strong', { style: { fontSize: FONT.heading } }, input.t(input.titleKey)),
+    detail === null
+      ? null
+      : React.createElement('span', { style: { color: TOKENS.labelTertiary, fontSize: FONT.body } }, detail),
+    React.createElement(
+      Button,
+      { onClick: input.onRetry, testId: `retry-${input.state}` },
+      input.t(input.retryKey),
+    ),
+  );
 }
 
 /** Session-row marker wired to the shared store. */

@@ -187,6 +187,37 @@ export function registerActivation(
     log(`activation: session/event unavailable (${String(error)})`);
   }
 
+  // 3. `agent/pre-step` — activate *as early as the host lets a plugin act on a step* (g-013).
+  //
+  // This is the earliest hook available, but it is **not** early enough to change the step being
+  // prepared: `dsh-agent-loop`'s `preStep()` captures `ToolStep.capture(...)` and calls
+  // `systemPrompt.assemble({ ..., toolStep })` *before* it dispatches this waterfall (verified in
+  // `scripts/probe-pre-step-order.mjs`, which reproduces the exact ordering against the installed
+  // host and greps the shipped bundle for it). So a `set()` performed here lands in the **next** step.
+  //
+  // What it still buys: activation happens while the turn is being prepared rather than one tool
+  // round-trip later, so the very next model step already declares the tools. The accompanying
+  // model-visible notice (see `noteActivationTiming` in `host/index.ts`) tells the model not to
+  // retry a `brick_*` call inside the step that carried the gesture.
+  try {
+    keep(
+      ctx.on('agent/pre-step', (async (
+        payload: { readonly agent?: AgentLike; readonly messages?: readonly UserMessageLike[] },
+        next: () => Promise<unknown>,
+      ): Promise<unknown> => {
+        const agent = payload.agent;
+        if (agent !== undefined && !registry.isActivated(agent)) {
+          const source = gestureIn(payload.messages ?? []);
+          if (source !== null) registry.activate(agent, source);
+        }
+        // Never swallow the step: this listener observes and records, it does not decide.
+        return next();
+      }) as never),
+    );
+  } catch (error) {
+    log(`activation: agent/pre-step unavailable (${String(error)})`);
+  }
+
   return () => {
     for (const dispose of disposers.splice(0)) {
       try {
@@ -196,6 +227,44 @@ export function registerActivation(
       }
     }
   };
+}
+
+/** The minimal message shape read from a `pre-step` payload. */
+interface UserMessageLike {
+  readonly role?: unknown;
+  readonly content?: unknown;
+  readonly source?: unknown;
+}
+
+/**
+ * Recognize a master-skill gesture in one step's incoming messages.
+ *
+ * Two signals, both belonging to the *user message* that triggered this step:
+ *
+ * - `source.kind === 'skill-invocation'` with `source.name === MASTER_SKILL_NAME` — the host injected
+ *   the skill body because the user typed `/dsh-bricks-master`;
+ * - a text block that *is* the bare gesture `/dsh-bricks-master [args]` — the same input before the
+ *   host has classified it, so activation does not depend on that classification landing first.
+ *
+ * Returns `null` for any other message; a malformed message is simply not a gesture.
+ */
+export function gestureIn(messages: readonly UserMessageLike[]): ActivationReason | null {
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') continue;
+    const source = message.source as { readonly kind?: unknown; readonly name?: unknown } | undefined;
+    if (source !== undefined && source !== null) {
+      if (source.kind === 'skill-invocation' && source.name === MASTER_SKILL_NAME) return 'skill-invocation';
+    }
+    const content = message.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      const text = (block as { readonly type?: unknown; readonly text?: unknown } | null | undefined);
+      if (text === null || text === undefined || text.type !== 'text' || typeof text.text !== 'string') continue;
+      // The gesture must be the *whole* input: `/dsh-bricks-master` optionally followed by arguments.
+      if (/^\s*\/dsh-bricks-master(?:\s[\s\S]*)?$/.test(text.text)) return 'skill-invocation';
+    }
+  }
+  return null;
 }
 
 /** `ctx.agents.get(id)` without throwing when the registry is absent. */

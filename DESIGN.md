@@ -340,6 +340,35 @@ integration:
 }
 ```
 
+#### 2.1 砖块目录布局（g-013）
+
+砖块目录路径由 `brick.path`（blueprint 一等字段）决定；**未显式声明时**按下面的确定性规则生成，并在
+`brick_init` / `brick_upsert_brick` / `brick_provision_workspace` 写回 `blueprint.yaml`：
+
+```
+<L<level>-<层 slug>>/<L<level>-<该层内序号>-<层 slug>-<砖块 slug>>
+```
+
+- 层 slug 与砖块 slug 均来自标题（NFKD 折叠 → 小写 → 非字母数字压成 `-`），空结果回退到 id，
+  再回退到固定词 `item`，因此段永不为空。
+- 「该层内序号」是砖块在同一层中按 blueprint 顺序的 1-based 位置；同名标题因此不会碰撞，
+  叶子目录还保留了层标记（`L1-base/L1-1-db/database-service` 单看也读得出层与归属）。
+- 极端情况下（同层位置相同等）再追加 `-2`/`-3` 后缀，保证 `brick.id → path` 是双射且重算稳定。
+- **显式写入的 `brick.path` 永远优先**：规则只填空缺，不搬动已有历史。
+- 零 Sibling 的纯内部砖块适用同一规则——布局只依赖「层 + 标题」，与依赖边无关。
+
+**重排**：`brick_relocate_workspace(brick_id, target_path?)` 将目录整体 `rename` 到新路径并更新
+`brick.path`。
+
+- **整体搬移**：目录内的一切（`.git`、其他插件目录、未跟踪文件、符号链接指向的内容）原样跟随；
+  `dsh-bricks` 不枚举、不过滤、不解释目录内容，**不为任何第三方插件目录写特例**。
+- **控制面不动**：项目根 `.dsh-brick/`（单数）在砖块路径之外，几何上不受影响；事件流只追加一条
+  `brick.relocated`。
+- **零副作用拒绝**：目标已存在、路径越界、目标位于 `.dsh-brick/` 内、目标位于自身子目录——全部
+  在任何文件系统调用之前拒绝。
+- 写守卫按 blueprint 中的 `brick.path` 判定归属（最长匹配优先），因此移动后守卫自动指向新目录；
+  `bricks/<id>` 仅作为「未声明砖块」的保守回退读取保留。
+
 #### 3. `bricks/<id>/brick.yaml`（子 Brick 独立清单）
 
 ```yaml

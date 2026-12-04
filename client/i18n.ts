@@ -85,6 +85,21 @@ export const zh: Readonly<Record<string, string>> = {
   'common.collapse': '折叠',
   'common.unknown': '未知',
 
+  // -- blueprint view states (g-013 problem 2: a blank panel is never an answer) ----
+  'view.state.loading': '正在加载蓝图…',
+  'view.state.loadingDetail': '正在向宿主读取当前工作区的蓝图状态。',
+  'view.state.noWorkspace': '无法确定此会话的工作区',
+  'view.state.noWorkspaceDetail':
+    '没有拿到该会话的项目路径，因此不会发起无参请求。请确认此会话由工作区打开，然后重试。',
+  'view.state.uninitialized': '此项目尚未初始化蓝图',
+  'view.state.uninitializedDetail':
+    '工作区已确定，但其中还没有 blueprint.yaml。请在 bricks-master 会话中运行 brick_init 初始化。',
+  'view.state.failed': '蓝图加载失败',
+  'view.state.failedDetail': '读取蓝图状态时出错，蓝图内容不可用。',
+  'view.state.notMaster': '此会话不是本项目绑定的 Master',
+  'view.state.notMasterDetail':
+    '蓝图视图只对已绑定的 bricks-master 会话开放。请切换到该项目的 Master 会话查看。',
+
   'canvas.tab': '蓝图画布',
   'canvas.integration': '集成与发布',
   'canvas.layerScale': '层级标尺',
@@ -253,6 +268,21 @@ export const en: Readonly<Record<string, string>> = {
   'common.expand': 'Expand',
   'common.collapse': 'Collapse',
   'common.unknown': 'Unknown',
+
+  // -- blueprint view states (g-013 problem 2: a blank panel is never an answer) ----
+  'view.state.loading': 'Loading blueprint…',
+  'view.state.loadingDetail': 'Reading the blueprint state of this workspace from the host.',
+  'view.state.noWorkspace': 'Cannot determine this session’s workspace',
+  'view.state.noWorkspaceDetail':
+    'The session’s project path is unknown, so no request without a workspace is sent. Open this session from its workspace, then retry.',
+  'view.state.uninitialized': 'This project has no blueprint yet',
+  'view.state.uninitializedDetail':
+    'The workspace is known, but it has no blueprint.yaml. Run brick_init in the bricks-master session to initialize it.',
+  'view.state.failed': 'Blueprint failed to load',
+  'view.state.failedDetail': 'Reading the blueprint state failed, so the blueprint is unavailable.',
+  'view.state.notMaster': 'This session is not the bound Master for this project',
+  'view.state.notMasterDetail':
+    'The blueprint view is only available to the bound bricks-master session. Switch to that project’s Master session.',
 
   'canvas.tab': 'Canvas',
   'canvas.integration': 'Integration & Releases',

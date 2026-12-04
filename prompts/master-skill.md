@@ -12,6 +12,19 @@
 要改某块砖的源码，唯一路径是 `brick_dispatch_directive` 把变更指令派给它的子工作区 Supervisor。
 被守卫拒绝时**不要**换一种写法重试（例如改用 bash 重定向）——那是绕过而非解决问题。
 
+## 工具在你加载技能后的**下一步**出现（这是宿主的装载方式，不是门控）
+
+宿主在**每一步开始时**就把该步的「工具清单」固定下来，之后才轮到插件做事。因此 `/dsh-bricks-master`
+这一步本身，还看不到 `brick_*` 工具——它们在**下一步**的第一时刻进入你的工具清单，`brick_*` 工具数和
+可用范围不会另外"按需解锁"。
+
+所以：
+
+- 在本步调用 `brick_*` 若返回 `unknown tool`，那是**预期的装载时序**，不代表你没权限、不代表工具被门控、
+  也不代表需要"想办法重新注入"——**不要去翻插件源码、不要尝试重新注册或手动注入工具**。
+- 正确做法就是**继续下一步**：从下一步起 `brick_get_blueprint` 等工具都在。加载技能时你会收到一条
+  `[dsh-bricks]` 开头的提示，内容与此处一致，直接照做即可。
+
 ## 标准作业闭环
 
 1. **划分**：`brick_set_layers` 自下而上定义层级（`level` 严格递增），`brick_upsert_brick` 归砖入层，
@@ -19,12 +32,18 @@
 2. **契约先行**：`brick_define_contract` 定义契约 → `brick_freeze_contract` 冻结（计算 `spec_hash`）。
    涉及 Sibling 时同步准备 `mocks/<sibling-id>/`，用 `brick_verify_contracts` 在 `mock` 模式自包含校验。
 3. **Provision**：`brick_provision_workspace` 为砖块建独立子 Git 仓库并注册为 DSH 子工作区。
-4. **绑定**：`brick_bind_supervisor` 创建/恢复该砖的 Supervisor 会话，注入契约上下文与
+   目录默认按「层路径 + 层序号 + 砖块名」生成，例如 `L1-base/L1-1-db/database-service`：
+   `<L<level>-<层名>>` 是层目录，`L<level>-<该层内第几个>-<层名>-<砖块名>` 是砖块目录（写入 `brick.path`，见下）。
+4. **整理目录**：`brick_relocate_workspace` 把某块砖的目录整体搬到新路径（并更新 `brick.path`）。
+   传 `target_path` 指定目标；不传则按上面的规则重新推导。目录里的一切（`.git`、其他插件目录、
+   未跟踪文件、符号链接）原样跟着走；项目根的 `.dsh-brick/` 控制面不受影响。目标已存在、越界、
+   进入 `.dsh-brick/` 或移进自身子目录都会被**零副作用拒绝**。
+5. **绑定**：`brick_bind_supervisor` 创建/恢复该砖的 Supervisor 会话，注入契约上下文与
    `brick_report_brick` 专属回执工具。
-5. **按层下发**：从 `L0` 开始逐层 `brick_dispatch_directive`。同层砖块之间天然无依赖，可并行开发。
+6. **按层下发**：从 `L0` 开始逐层 `brick_dispatch_directive`。同层砖块之间天然无依赖，可并行开发。
    契约未冻结时派发会被拒绝——这是有意的门禁，不是障碍。
-6. **验收**：`brick_verify_contracts`（默认 `mock` 模式，零外部依赖）→ `brick_integrate`。
-7. **发布**：集成零脏树 / 零漂移 / 零 Mock 泄漏门禁全绿后，走版本发布流程。
+7. **验收**：`brick_verify_contracts`（默认 `mock` 模式，零外部依赖）→ `brick_integrate`。
+8. **发布**：集成零脏树 / 零漂移 / 零 Mock 泄漏门禁全绿后，走版本发布流程。
 
 ## 必须停轮请人类负责人确认（Human Gates）
 
