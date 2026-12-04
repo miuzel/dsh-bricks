@@ -24,7 +24,6 @@
  * @module host
  */
 
-import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import type { Actor } from '../core/events.ts';
 import { BricksService, MASTER_ACTOR } from './service.ts';
@@ -55,6 +54,12 @@ import {
   type ResolvedRoot,
 } from './workspaces.ts';
 import { API_PREFIX, registerHttp } from './http.ts';
+import {
+  installModuleHooks,
+  resolveAgentToolRegistry,
+  type RegistrySource,
+  type ResolutionAttempt,
+} from './registry-resolver.ts';
 import type { AgentLike, Context, ToolDefinition, ToolsService } from './types.ts';
 
 /** Plugin id (matches the `insert` entry in `cordis.patch.yml`). */
@@ -108,6 +113,11 @@ export interface BricksPluginHandle {
   readonly activation: ActivationRegistry;
   /** The in-plugin record of which Agent may see which tools (visibility half of target §A). */
   readonly surface: ToolSurface;
+  /**
+   * Whether the host registry was actually included (g-012). `degraded` means every session inherits
+   * the brick tool names and only the in-body check refuses calls; the reasons are in `attempts`.
+   */
+  readonly toolVisibility: ToolVisibility;
   /** The tool names known to the registry (the full 22), regardless of who may see them. */
   readonly tools: readonly string[];
   readonly http: { readonly registered: boolean; readonly prefix: string; readonly reason: string | null };
@@ -206,7 +216,13 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
 
   // -- tool registration (visibility half of §A) ---------------------------
   const toolsService = ctx.get('tools') as ToolsService | undefined;
-  const hostRegistry = createAgentToolRegistry(ctx, definitions, log);
+  // Install the observational hooks *before* resolving: from here on, whatever the running host
+  // resolves for `dsh-tools/pipeline` is recorded and preferred over any anchor guess (g-012).
+  const hooksInstalled = installModuleHooks();
+  const toolRegistry = createAgentToolRegistry(ctx, definitions, log);
+  const hostRegistry = toolRegistry.registry;
+  const toolVisibility = toolRegistry.visibility;
+  if (!hooksInstalled) log('module resolve hooks unavailable (Node without module.registerHooks); anchor resolution only');
 
   const grant = (agent: AgentLike, names: readonly string[]): void => {
     surface.grant(agent, names);
@@ -306,6 +322,7 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
         };
       },
       notifyMaster,
+      toolVisibility,
     },
     log,
   );
@@ -313,6 +330,8 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
 
   log(
     `ready: tools=${definitions.length} (lazy until dsh-bricks-master loads) ` +
+      `visibility=${toolVisibility.toolVisibility}` +
+      `${toolVisibility.source === null ? '' : ` (via ${toolVisibility.source})`} ` +
       `root=${pluginRoot ?? '(per-workspace)'} http=${http.registered ? API_PREFIX : 'off'}`,
   );
 
@@ -332,6 +351,7 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     roots,
     activation,
     surface,
+    toolVisibility,
     tools: definitions.map((d) => d.name),
     http,
     prompts,
@@ -363,63 +383,133 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
  *
  * `AgentToolRegistry` is the verified host primitive (`dsh-tools/pipeline`): tools registered into it
  * reach only the Agents that `set()` them, and `ctx.tools.include()` makes those tools appear as
- * ordinary inherited tools (so restrictions and catalogues keep working). It is imported lazily by
- * name so a profile without the package still loads the plugin — in that case visibility is not
- * gated, but the in-body activation check still refuses every unauthorized call.
+ * ordinary inherited tools (so restrictions and catalogues keep working).
+ *
+ * g-012: the class is located by {@link resolveAgentToolRegistry} (module hooks first, then profile /
+ * installation / entry anchors) instead of a bare `createRequire(import.meta.url)`, which found
+ * nothing once the plugin was linked into a profile. Whatever the outcome, it is recorded as a
+ * {@link ToolVisibility} and reported in the handle, in `GET /api/dsh-bricks/state` and in the startup
+ * log: a profile that lost the registry must be observable, not merely still-correct-by-luck.
  */
 function createAgentToolRegistry(
   ctx: Context,
   definitions: readonly ToolDefinition[],
   log: (message: string) => void,
-): { set(agent: AgentLike, names: readonly string[]): void } | null {
+): { registry: AgentToolRegistryLike | null; visibility: ToolVisibility } {
+  /** One loud, structured record for every way this can fail — never a silent `null`. */
+  const degrade = (
+    reasons: readonly string[],
+    attempts: readonly ResolutionAttempt[],
+  ): { registry: null; visibility: ToolVisibility } => {
+    const visibility: ToolVisibility = {
+      toolVisibility: 'degraded',
+      reason: reasons.join('; ') || 'unknown',
+      source: null,
+      modulePath: null,
+      attempts,
+    };
+    log(
+      'TOOL VISIBILITY DEGRADED — per-Agent gating is OFF: the brick_* tool names are inherited by every ' +
+        `session and only the in-body TOOL_NOT_ACTIVATED check refuses calls. ${visibility.reason}`,
+    );
+    return { registry: null, visibility };
+  };
+
   const injected = ctx.get('agentToolRegistryFactory') as
     | ((defs: readonly ToolDefinition[]) => AgentToolRegistryLike | null)
     | undefined;
-  const factory = injected ?? defaultAgentToolRegistryFactory;
+
+  let registry: AgentToolRegistryLike | null = null;
+  let source: ToolVisibility['source'] = null;
+  let modulePath: string | null = null;
+  let attempts: readonly ResolutionAttempt[] = [];
+
+  if (injected !== undefined) {
+    // A host that hands us a factory is authoritative: the resolver is not consulted at all.
+    try {
+      registry = injected(definitions);
+      source = 'injected';
+    } catch (error) {
+      return degrade([`injected agentToolRegistryFactory threw: ${String(error)}`], attempts);
+    }
+    if (registry === null) return degrade(['injected agentToolRegistryFactory returned null'], attempts);
+  } else {
+    // An explicit installation / executable override may come from the host (diagnostics, tests) —
+    // never from cwd. Absent, the resolver derives the running installation from `process.execPath`.
+    const override = ctx.get('dshBricksInstallationDir') as string | undefined;
+    // `null` is meaningful (derive no installation), so it is forwarded as-is rather than dropped.
+    const execPathOverride = ctx.get('dshBricksExecPath') as string | null | undefined;
+    // `observedPaths` is a documented injection point: tests isolate the process-wide observation
+    // list; production passes nothing and sees whatever the hooks recorded.
+    const observed = ctx.get('dshBricksObservedPaths') as readonly string[] | undefined;
+    const resolution = resolveAgentToolRegistry({
+      ctx,
+      entryUrl: import.meta.url,
+      ...(Array.isArray(observed) ? { observedPaths: observed } : {}),
+      ...(typeof override === 'string' && override.length > 0 ? { installationDir: override } : {}),
+      ...(execPathOverride === null || typeof execPathOverride === 'string' ? { execPath: execPathOverride } : {}),
+    });
+    attempts = resolution.attempts;
+    if (resolution.ctor === null) {
+      return degrade(
+        [
+          'no AgentToolRegistry reachable',
+          ...resolution.attempts.map((a) => `${a.source}${a.anchor === null ? '' : ` (${a.anchor})`}: ${a.reason}`),
+        ],
+        attempts,
+      );
+    }
+    try {
+      const built = new resolution.ctor();
+      for (const definition of definitions) built.register(definition as never);
+      registry = built as unknown as AgentToolRegistryLike;
+      source = resolution.source;
+      modulePath = resolution.modulePath;
+    } catch (error) {
+      return degrade(
+        [`building AgentToolRegistry from ${String(resolution.modulePath)} failed: ${String(error)}`],
+        attempts,
+      );
+    }
+  }
+
   try {
-    const registry = factory(definitions);
-    if (registry === null) return null;
     const tools = ctx.get('tools') as { include?: (source: unknown) => unknown } | undefined;
     if (tools === undefined || typeof tools.include !== 'function') {
-      log('tools.include unavailable: brick tools are gated by the in-body activation check only');
-      return null;
+      return degrade(['ctx.tools.include is unavailable in this profile'], attempts);
     }
     tools.include(registry);
-    return registry;
+    const visibility: ToolVisibility = { toolVisibility: 'enforced', reason: null, source, modulePath, attempts };
+    log(`tool visibility enforced (registry via ${String(source)}${modulePath === null ? '' : ` at ${modulePath}`})`);
+    return { registry, visibility };
   } catch (error) {
-    log(`per-agent tool registry unavailable (${String(error)}); in-body gate still applies`);
-    return null;
+    return degrade([`ctx.tools.include(registry) threw: ${String(error)}`], attempts);
   }
+}
+
+/**
+ * Whether tool visibility is actually gated, and if not, why.
+ *
+ * `enforced` means the per-Agent registry was included: a session that never loaded the skill sees
+ * no `brick_*` tool at all. `degraded` means it was not — the in-body `TOOL_NOT_ACTIVATED` check still
+ * refuses every call (safety is intact), but the tool names are advertised to every session. This
+ * value is surfaced on {@link BricksPluginHandle.toolVisibility}, in `GET /state` and in the log.
+ */
+export interface ToolVisibility {
+  readonly toolVisibility: 'enforced' | 'degraded';
+  /** `null` when enforced; otherwise the concatenated reasons every strategy gave. */
+  readonly reason: string | null;
+  /** Which strategy supplied the registry (`null` when degraded). */
+  readonly source: RegistrySource | null;
+  /** Absolute path of the module the class came from (`null` for `injected` / degraded). */
+  readonly modulePath: string | null;
+  /** Every strategy tried, with its anchor and its failure reason (empty for `injected`). */
+  readonly attempts: readonly ResolutionAttempt[];
 }
 
 /** The subset of the host's `AgentToolRegistry` this plugin uses. */
 export interface AgentToolRegistryLike {
   set(agent: AgentLike, names: readonly string[]): void;
-}
-
-/**
- * Default factory: build a real `AgentToolRegistry` when the host package is resolvable.
- *
- * `createRequire` is used instead of a static `import` because the plugin is shipped without a
- * dependency on `@deepseek-ai/*` (zero third-party dependencies is a hard constraint); when the
- * package is absent we degrade to the in-body gate rather than failing the whole plugin load.
- */
-function defaultAgentToolRegistryFactory(definitions: readonly ToolDefinition[]): AgentToolRegistryLike | null {
-  try {
-    const require = createRequire(import.meta.url);
-    const pipeline = require('@deepseek-ai/dsh-tools/pipeline') as {
-      AgentToolRegistry?: new () => {
-        register(tool: ToolDefinition): () => void;
-        set(agent: AgentLike, names: readonly string[]): void;
-      };
-    };
-    if (typeof pipeline.AgentToolRegistry !== 'function') return null;
-    const registry = new pipeline.AgentToolRegistry();
-    for (const definition of definitions) registry.register(definition as never);
-    return registry;
-  } catch {
-    return null;
-  }
 }
 
 /** Restore activation for a resumed Agent from the tools its last request declared. */
