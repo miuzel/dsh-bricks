@@ -12,6 +12,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
+import { activateServices } from './mock-host.ts';
 import { API_PREFIX, describeRoutes, USER_ONLY_ROUTES } from '../http.ts';
 
 const MASTER = 'session-master';
@@ -85,6 +86,54 @@ describe('headless degradation (no webServer)', () => {
 });
 
 describe('single-prefix REST surface', () => {
+  /**
+   * The ordering the real web profile actually has, found only by running it (g-015).
+   *
+   * `dsh-base` + `dsh-web-app` compose this plugin's row *before* the `webserver` row, and that row
+   * is itself gated on `webStartup`, so `ctx.get('webServer')` reads `undefined` during `apply`. The
+   * old code treated that as "headless" and never registered anything: the live instance served the
+   * UI while logging `HTTP surface disabled: … (headless)`, and the blueprint view had no API.
+   *
+   * This test reproduces the ordering (no webServer at apply, delivered afterwards) and requires the
+   * registration to happen once the service appears.
+   */
+  it('defers registration when webServer activates after apply (the real web-profile ordering)', async () => {
+    const h = createHarness({ headless: true, deferredWebServer: true });
+    try {
+      assert.equal(h.handle.http.registered, false, 'nothing is registered before the service exists');
+      assert.equal(h.handle.http.deferred, true, 'a late webServer must be awaited, not declared headless');
+      assert.match(String(h.handle.http.reason), /deferred/);
+      assert.equal(h.webServer.routes.length, 0);
+
+      // The webserver service activates.
+      activateServices(undefined, { webServer: h.webServer });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const routes = h.webServer.routes.filter((route) => route.path === API_PREFIX);
+      assert.equal(routes.length, 1, `exactly one ${API_PREFIX} route must be registered after activation`);
+
+      // And it actually serves: the deferred handler is the real one.
+      const res = await h.webServer.request('GET', `${API_PREFIX}/state`);
+      assert.equal(res.statusCode, 200);
+      assert.equal((res.json() as { initialized: boolean }).initialized, false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('stays headless when no webServer ever appears (the CLI contract is unchanged)', async () => {
+    const h = createHarness({ headless: true, deferredWebServer: true });
+    try {
+      // Nothing activates; give the microtask queue a turn to prove nothing fires spuriously.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(h.webServer.routes.length, 0);
+      assert.equal(h.handle.http.registered, false);
+      assert.equal(h.handle.tools.length, 23, 'tools keep working without an HTTP surface');
+    } finally {
+      h.dispose();
+    }
+  });
+
   it('registers exactly one prefix route at /api/dsh-bricks', () => {
     const h = createHarness();
     try {

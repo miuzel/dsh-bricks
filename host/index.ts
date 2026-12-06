@@ -54,7 +54,7 @@ import {
   unresolvedWorkspaceError,
   type ResolvedRoot,
 } from './workspaces.ts';
-import { API_PREFIX, registerHttp } from './http.ts';
+import { API_PREFIX, registerHttp, type HttpRegistration } from './http.ts';
 import { createMessageSequence, makeMessageId } from './message-id.ts';
 import {
   installModuleHooks,
@@ -122,7 +122,12 @@ export interface BricksPluginHandle {
   readonly toolVisibility: ToolVisibility;
   /** The tool names known to the registry (the full 22), regardless of who may see them. */
   readonly tools: readonly string[];
-  readonly http: { readonly registered: boolean; readonly prefix: string; readonly reason: string | null };
+  /**
+   * The HTTP surface as it stood when `apply` returned. A web profile may still be waiting for its
+   * `webserver` to activate, in which case `registered` is false and `deferred` is true — that is a
+   * live surface, not a headless profile, and the distinction is deliberately visible here.
+   */
+  readonly http: HttpRegistration;
   readonly prompts: { readonly guideHint: boolean; readonly situation: boolean; readonly skill: boolean };
   /** Resolve the root an operation in `workspace` would use (diagnostics; throws when unresolvable). */
   readonly resolveRootFor: (workspace: string | undefined | null) => ResolvedRoot;
@@ -350,13 +355,22 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     },
     log,
   );
-  if (!http.registered) log(`HTTP surface disabled: ${http.reason ?? 'unknown reason'}`);
+  // A deferred registration is NOT a disabled surface: the web profile's `webserver` simply had not
+  // activated yet. Saying "disabled: … (headless)" there was actively misleading in a real profile.
+  if (!http.registered) {
+    log(
+      http.deferred === true
+        ? `HTTP surface active (${API_PREFIX}) — registration deferred until the webServer service activates`
+        : `HTTP surface disabled: ${http.reason ?? 'unknown reason'}`,
+    );
+  }
 
   log(
     `ready: tools=${definitions.length} (lazy until dsh-bricks-master loads) ` +
       `visibility=${toolVisibility.toolVisibility}` +
       `${toolVisibility.source === null ? '' : ` (via ${toolVisibility.source})`} ` +
-      `root=${pluginRoot ?? '(per-workspace)'} http=${http.registered ? API_PREFIX : 'off'}`,
+      `root=${pluginRoot ?? '(per-workspace)'} ` +
+      `http=${http.registered ? API_PREFIX : http.deferred === true ? `${API_PREFIX} (deferred)` : 'off'}`,
   );
 
   return {

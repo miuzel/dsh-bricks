@@ -68,6 +68,11 @@ export interface Harness {
 export interface HarnessOptions {
   /** Omit `webServer` to simulate a headless profile. */
   readonly headless?: boolean;
+  /**
+   * Simulate the **web-profile ordering** (g-015): no `webServer` at `apply`, delivered later via
+   * the mock's `activateServices`. Implies `headless: true` for the initial context.
+   */
+  readonly deferredWebServer?: boolean;
   /** Absolute root override (defaults to a fresh temp dir). */
   readonly root?: string;
   /**
@@ -286,7 +291,13 @@ export function createHarness(options: HarnessOptions = {}): Harness {
           }),
     },
   };
-  const ctx = makeContext({ ...parts, ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}) });
+  const ctx = makeContext({
+    ...parts,
+    ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+    // The web-profile ordering (g-015): give the context a real `inject` so the plugin can wait for
+    // a `webServer` that activates after `apply` instead of declaring the profile headless.
+    ...(options.deferredWebServer === true ? { inject: true } : {}),
+  });
 
   const handle = apply(ctx, {
     // Absolute root: deterministic and independent of cwd. `perWorkspaceRoot` drops it so the

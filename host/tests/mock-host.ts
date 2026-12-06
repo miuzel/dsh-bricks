@@ -661,6 +661,15 @@ export interface ContextParts {
   readonly scope?: string;
   /** cordis' loader include root (the profile `cordis.yml` URL); read by the g-012 resolver. */
   readonly baseUrl?: unknown;
+  /**
+   * Make this context answer `ctx.inject(deps, cb)` the way cordis does (g-015).
+   *
+   * When present, `inject` is offered on the context and the callback fires **later**, only once
+   * every requested name reads non-undefined from the *latest* parts for this scope — which is what
+   * lets a test reproduce "the webserver activates after `apply`" (the real ordering in a web
+   * profile) instead of asserting against a context that was conveniently complete from the start.
+   */
+  readonly inject?: boolean;
 }
 
 const listeners = new Map<string, Set<(...args: never[]) => void>>();
@@ -755,7 +764,66 @@ export function makeContext(parts: ContextParts): Context {
       };
     },
   };
+  if (parts.inject === true) {
+    // A waiting `inject` callback is retried whenever the parts for this scope change, mirroring
+    // cordis' "start once the dependencies are available" semantics.
+    const waiting: { readonly deps: readonly string[]; readonly callback: (scope: Context) => void }[] = [];
+    const flush = (): void => {
+      for (let i = waiting.length - 1; i >= 0; i -= 1) {
+        const entry = waiting[i]!;
+        const current = read() as ContextParts;
+        const ready = entry.deps.every((dep) => {
+          const value =
+            dep === 'webServer'
+              ? current.webServer
+              : dep === 'tools'
+                ? current.tools
+                : dep === 'agents'
+                  ? current.agents
+                  : dep === 'systemPrompt'
+                    ? current.systemPrompt
+                    : dep === 'skills'
+                      ? current.skills
+                      : current.services?.[dep];
+          return value !== undefined && value !== null;
+        });
+        if (ready) {
+          waiting.splice(i, 1);
+          entry.callback(ctx);
+        }
+      }
+    };
+    injectPending.set(key, { waiting, flush });
+    Object.assign(ctx, {
+      inject(deps: readonly string[], callback: (scope: Context) => void) {
+        waiting.push({ deps, callback });
+        // Defer to a microtask, never run synchronously: the whole point is the ordering case.
+        queueMicrotask(flush);
+        return undefined;
+      },
+    });
+  }
   return ctx;
+}
+
+/**
+ * Pending `ctx.inject` callbacks per scope, so a test can deliver services **after** `apply`.
+ *
+ * `activateServices(scope, parts)` merges new parts into the scope and re-runs any callback whose
+ * dependencies are now satisfied.
+ */
+export const injectPending = new Map<
+  string,
+  { readonly waiting: { readonly deps: readonly string[]; readonly callback: (scope: Context) => void }[]; readonly flush: () => void }
+>();
+
+/** Merge `added` into the parts for `scope`, then satisfy any waiting `inject` callbacks. */
+export function activateServices(scope: string | undefined, added: Partial<ContextParts>): void {
+  const key = scope ?? GLOBAL_SCOPE;
+  const latest = contextRegistry.get(key);
+  if (latest === undefined) return;
+  contextRegistry.set(key, { ...latest, ...added });
+  injectPending.get(key)?.flush();
 }
 
 /** Deliver one `session/event` to every registered listener (the host's own notification path). */

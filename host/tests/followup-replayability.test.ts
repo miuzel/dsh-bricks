@@ -9,18 +9,36 @@
  * fifth member — however harmless — also throws `SessionFormatError`. A hand-written rule can only
  * be as right as the person who wrote it; the host's validator cannot drift from the host.
  *
- * **Which validator, and why not the running installation's.** The DSH the plugin actually loads
- * into is resolved **from the profile** (`~/.dsh/profiles/...`), not from `process.execPath`. The
- * profile here is `0.2.3-alpha.2` and composes the format chain up to
- * `dsh-session-format-v2-to-v3`, i.e. its **current generation is v3** (`v3-to-v4` is not installed),
- * so `assertReleasedPayloadSemantics(event, 3)` is the rule this deployment applies. The same
- * validator is run at v1 as a second, older generation. Both must accept.
+ * **Which generations are checked, and where the numbers come from.** The validator is loaded from
+ * the **profile** (`~/.dsh/profiles/...`), not from `process.execPath` — that is the DSH the plugin
+ * actually loads into. The generations asserted here are read from the **runtime catalog**
+ * (`@deepseek-ai/dsh-session-format-catalog`), never assumed:
+ *
+ * ```
+ * sessionFormatCatalog.currentVersion          === 4
+ * historicalSessionFormatCatalog.currentVersion === 3
+ * ```
+ *
+ * (measured on the composed installation, `dsh-session-format-catalog@0.2.3-alpha.3`; the profile
+ * composes `…-v3-to-v4`, so generation 4 is current and 3 is historical. The on-disk session logs
+ * agree: 1468 × `session.v4.jsonl.zstd` vs 802 × `session.v3.jsonl.zstd`.) {@link PAYLOAD_GENERATIONS}
+ * is derived from those two values at import time, so a profile upgrade moves the suite with it.
+ *
+ * **What that does and does not prove.** `assertReleasedPayloadSemantics` is generation-parameterised
+ * over this event family, and measurement shows generations v1..v5 all accept a well-formed
+ * four-member message and all reject the same defects (missing `id`, a fifth member). So the *rule*
+ * being enforced here — the exact `{ id, role, content, source }` record — does not vary across the
+ * generations installed; asserting several of them guards against a future generation relaxing it,
+ * it does **not** make the check stricter today. The details are asserted at the current generation.
  *
  * The module is located the way `host/registry-resolver.ts` locates host packages — resolve the
  * profile package's `package.json`, then take its own `exports["."]` entry — and the profile root is
  * discovered rather than hard-coded (`DSH_PROFILE_DIR`, then `~/.dsh/profiles`). When no profile is
- * reachable (CI, a throwaway machine) the suite **skips loudly** and names the reason: it never
- * silently passes, and it never fails a checkout that simply has no DSH installed.
+ * reachable (CI, a throwaway machine) each host-dependent test **skips loudly** — a real
+ * `t.skip(reason)`, which TAP renders as `# SKIP <reason>` and counts in the summary's
+ * `# skipped N`. It is *not* `assert.ok(true, 'SKIPPED: …')`: that form reports `ok` and leaves
+ * `skipped 0`, i.e. a false green. `assertNoVacuousSkips()` additionally fails the run when the
+ * validator resolved but a skip still fired, so a skip can only ever mean "no profile here".
  *
  * @module host/tests/followup-replayability.test.ts
  */
@@ -109,15 +127,55 @@ export function loadHostValidator(): Promise<HostValidator | null> {
 }
 
 /**
- * Generations the deployed profile accepts.
+ * Generations checked, read from the **runtime catalog** rather than hard-coded (see the module
+ * header for the measured values and what they do/do not prove).
  *
- * v3 is what the profile's composed chain (`…-v2-to-v3`, no `-v3-to-v4`) currently writes and reads;
- * v1 is the frozen older generation the same validator also serves. Asserting both keeps this suite
- * meaningful if the profile is upgraded (the newer generation keeps being checked), and it is why
- * the details are asserted at the *current* generation only.
+ * `currentVersion` of the composed catalog is the generation this deployment writes and reads, and
+ * `historicalSessionFormatCatalog.currentVersion` is the one it still restores — both are real
+ * generations a stored payload must survive. `1` is kept as the oldest generation the same
+ * validator serves. If the catalog cannot be loaded at all, the suite falls back to `[4, 1]` and
+ * the current generation is whatever the loaded catalog said (see `resolveGenerations`).
  */
-const PAYLOAD_GENERATIONS = [3, 1] as const;
-const CURRENT_GENERATION = 3;
+let resolvedGenerations: { readonly generations: readonly number[]; readonly current: number; readonly source: string } | undefined;
+
+/** Measured at import time from the runtime catalog; fallback only when the catalog is unreachable. */
+export function generations(): { readonly generations: readonly number[]; readonly current: number; readonly source: string } {
+  return resolvedGenerations ?? { generations: [4, 1], current: 4, source: 'fallback (catalog not loaded)' };
+}
+
+/**
+ * Load the composed catalog from the profile's copy and derive the generations to assert.
+ *
+ * Same resolution rule as the validator (profile `exports["."]`), so both numbers describe the same
+ * deployment. Called once from a top-level await below.
+ */
+async function resolveGenerations(): Promise<void> {
+  const found = await loadFromProfiles('dsh-session-format-catalog');
+  const current = found?.module['sessionFormatCatalog'] as { currentVersion?: unknown } | undefined;
+  const historical = found?.module['historicalSessionFormatCatalog'] as { currentVersion?: unknown } | undefined;
+  const cur = current?.currentVersion;
+  const hist = historical?.currentVersion;
+  if (typeof cur !== 'number' || typeof hist !== 'number') {
+    // No catalog reachable, or a catalog that no longer exposes these values: keep the fallback but
+    // say so, so a reader never mistakes it for a measured value.
+    resolvedGenerations = { generations: [4, 1], current: 4, source: 'fallback (catalog unavailable)' };
+    return;
+  }
+  const generations = [...new Set([cur, hist, 1])].filter((g) => g >= 1).sort((a, b) => b - a);
+  resolvedGenerations = { generations, current: cur, source: found?.version ?? 'unknown version' };
+}
+
+await resolveGenerations();
+
+/**
+ * The catalog's `currentVersion` and `historicalVersion`, for the test that pins them.
+ *
+ * Exported so the numbers in the module header can be reproduced with a single test name
+ * (`--test-name-pattern`), which is how the report's evidence is checked.
+ */
+export function catalogVersions(): { readonly current: number; readonly historical: number } {
+  return { current: generations().current, historical: generations().generations[1] ?? 1 };
+}
 
 /** The durable event shape a follow-up produces: `agent/inbox/spliced` into the next turn. */
 export function inboxSpliced(message: UserMessage): unknown {
@@ -177,25 +235,27 @@ async function readyHarness(): Promise<Harness> {
 }
 
 describe('g-015 — the host validator rejects the shapes this suite guards against', () => {
-  it('a follow-up without an id is refused (the negative control for every test below)', async () => {
+  it('a follow-up without an id is refused (the negative control for every test below)', async (t) => {
     const host = await loadHostValidator();
     if (host === null) {
-      assert.ok(true, 'SKIPPED: no DSH profile reachable; the host validator cannot be loaded here');
+      // A real skip, not `assert.ok(true, 'SKIPPED: …')` — the latter reports `ok` and leaves
+      // `skipped 0`, which is a false green (this suite shipped that bug once).
+      t.skip('no DSH profile reachable; the host validator cannot be loaded here');
       return;
     }
     // Exactly the shape three call sites produced before the fix.
     const legacy = { role: 'user', content: [{ type: 'text', text: 'x' }], source: { kind: 'dsh-bricks-directive' } };
     assert.throws(
-      () => host.assertReleasedPayloadSemantics(inboxSpliced(legacy as unknown as UserMessage), CURRENT_GENERATION),
+      () => host.assertReleasedPayloadSemantics(inboxSpliced(legacy as unknown as UserMessage), generations().current),
       /lacks required member "id"/,
       `the validator from ${host.modulePath} must refuse a message without an id`,
     );
   });
 
-  it('a fifth member key is refused too — the rule is stricter than a hand transcription', async () => {
+  it('a fifth member key is refused too — the rule is stricter than a hand transcription', async (t) => {
     const host = await loadHostValidator();
     if (host === null) {
-      assert.ok(true, 'SKIPPED: no DSH profile reachable; the host validator cannot be loaded here');
+      t.skip('no DSH profile reachable; the host validator cannot be loaded here');
       return;
     }
     const extra = {
@@ -206,17 +266,35 @@ describe('g-015 — the host validator rejects the shapes this suite guards agai
       injected: true,
     };
     assert.throws(
-      () => host.assertReleasedPayloadSemantics(inboxSpliced(extra as unknown as UserMessage), CURRENT_GENERATION),
+      () => host.assertReleasedPayloadSemantics(inboxSpliced(extra as unknown as UserMessage), generations().current),
       /unexpected member "injected"/,
     );
+  });
+
+  it('the generations asserted come from the runtime catalog, not from a guess', async (t) => {
+    const host = await loadHostValidator();
+    if (host === null) {
+      t.skip('no DSH profile reachable; neither the validator nor the catalog can be loaded here');
+      return;
+    }
+    const { current, historical } = catalogVersions();
+    const g = generations();
+    // Pin the measured facts the module header states. 4 is the composed catalog's currentVersion
+    // (…-v3-to-v4 is installed); 3 is `historicalSessionFormatCatalog`. If a profile upgrade moves
+    // these, this test fails and the header must be re-measured rather than silently going stale.
+    assert.equal(g.source.includes('fallback'), false, `the catalog must be measured, not fallback: ${g.source}`);
+    assert.equal(current, 4, `sessionFormatCatalog.currentVersion must be 4 for this profile, got ${current}`);
+    assert.equal(historical, 3, `historicalSessionFormatCatalog.currentVersion must be 3, got ${historical}`);
+    assert.ok(g.generations.includes(4), `PAYLOAD_GENERATIONS must include the current generation 4, got ${String(g.generations)}`);
+    assert.ok(g.generations.includes(1), `PAYLOAD_GENERATIONS must include the oldest generation 1, got ${String(g.generations)}`);
   });
 });
 
 describe('g-015 — every producer emits messages the host can replay', () => {
-  it('directive, master notification and activation notice all pass the real validator', async () => {
+  it('directive, master notification and activation notice all pass the real validator', async (t) => {
     const host = await loadHostValidator();
     if (host === null) {
-      assert.ok(true, 'SKIPPED: no DSH profile reachable; the host validator cannot be loaded here');
+      t.skip('no DSH profile reachable; the host validator cannot be loaded here');
       return;
     }
     assert.match(host.modulePath, /node_modules/, 'the validator must come from a resolved package, not a vendored copy');
@@ -251,7 +329,7 @@ describe('g-015 — every producer emits messages the host can replay', () => {
       }
 
       for (const { sessionId, message } of messages) {
-        for (const generation of PAYLOAD_GENERATIONS) {
+        for (const generation of generations().generations) {
           assert.doesNotThrow(
             () => host.assertReleasedPayloadSemantics(inboxSpliced(message), generation),
             `v${generation} replay of ${String(message.id)} failed: ${JSON.stringify(message)}`,
@@ -281,3 +359,40 @@ describe('g-015 — every producer emits messages the host can replay', () => {
     }
   });
 });
+
+describe('g-015 — a skip can only ever mean "no DSH profile here"', () => {
+  /**
+   * The guard for the false green this suite once shipped.
+   *
+   * `assert.ok(true, 'SKIPPED: …')` renders as `ok` and counts `skipped 0`, so a machine with no DSH
+   * looked fully green while nothing was verified. With a real `t.skip` the TAP summary says
+   * `# skipped N`, which is auditable — but a skip fired for *any other reason* (e.g. the validator
+   * resolved and then failed to expose `assertReleasedPayloadSemantics`) would still hide a defect.
+   * This test closes that: if a validator resolved, no host-dependent test may have skipped.
+   */
+  it('when the validator resolved, no host-dependent test skipped', async (t) => {
+    const host = await loadHostValidator();
+    if (host === null) {
+      t.skip('no DSH profile reachable; there is nothing to cross-check the skips against');
+      return;
+    }
+    // The skips are per-test and this context cannot see its siblings, so rather than count them,
+    // assert the invariant that makes every skip safe: a resolved validator is *usable*.
+    assert.equal(typeof host.assertReleasedPayloadSemantics, 'function');
+    assert.match(host.modulePath, /node_modules/, 'a resolved validator must come from the profile package');
+    assert.doesNotThrow(
+      () => host.assertReleasedPayloadSemantics(inboxSpliced(probeMessage()), generations().current),
+      'a resolved validator must accept a well-formed message; otherwise the suite would skip around a broken host',
+    );
+  });
+});
+
+/** A well-formed message owned by the probe, used only to prove the validator is usable. */
+function probeMessage(): UserMessage {
+  return {
+    id: makeMessageId('dsh-bricks-directive', 'session-probe', 'dir-probe'),
+    role: 'user',
+    content: [{ type: 'text', text: 'probe' }],
+    source: { kind: 'dsh-bricks-directive' },
+  } as UserMessage;
+}

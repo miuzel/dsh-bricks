@@ -522,6 +522,12 @@ export interface HttpRegistration {
   readonly prefix: string;
   /** Why nothing was registered (headless profiles simply have no webServer). */
   readonly reason: string | null;
+  /**
+   * Distinguishes "the profile has no webServer at all" (headless) from "the webServer service
+   * exists but had not activated yet when `apply` ran" (a web profile, deferred through
+   * `ctx.inject`). Only the former is a terminal state.
+   */
+  readonly deferred?: boolean;
 }
 
 /**
@@ -530,6 +536,19 @@ export interface HttpRegistration {
  * Returning `registered: false` instead of throwing is the headless contract: a CLI/headless
  * profile has no `webServer`, and that must not prevent the plugin from loading or its tools from
  * working.
+ *
+ * **Why the deferred branch exists.** Cordis services activate in dependency order, and
+ * `dsh-host-webserver` is created inside the `web-app` bundle's insert list *after* this plugin's
+ * entry, gated on `webStartup`. A bare `ctx.get('webServer')` therefore reads `undefined` during
+ * `apply` in a perfectly ordinary web profile — observed on a real isolated profile, where the
+ * plugin logged `HTTP surface disabled: no webServer in this profile (headless)` while the very
+ * same profile served the UI on the next port. The UI then never got its blueprint view or its
+ * bricks REST/SSE surface, and there was nothing to notice: the log line claimed *headless*, which
+ * is true of a CLI profile but a lie here.
+ *
+ * The host's own `dsh-api-gateway` solves the same ordering problem the same way —
+ * `ctx.inject(['connection', 'webServer'], cb)`. A profile that genuinely has no webServer simply
+ * never fires that callback, so the headless contract is unchanged.
  */
 export function registerHttp(
   ctx: Context,
@@ -538,8 +557,42 @@ export function registerHttp(
 ): HttpRegistration {
   const webServer = (ctx.get('webServer') as WebServer | undefined) ?? null;
   if (webServer === null || typeof webServer.register !== 'function') {
+    // Not activated yet — or absent for good. Ask cordis to run the registration once it is; if the
+    // service never appears this callback never runs, exactly like the old headless branch.
+    const inject = ctx.inject;
+    if (typeof inject === 'function') {
+      try {
+        // `inject` starts a child fiber; cordis may restart it if the webServer service reloads.
+        // Registering the same prefix twice would make the host reject the second call, so the
+        // deferred path is idempotent per registration attempt.
+        let done = false;
+        inject.call(ctx, ['webServer'], (scope: Context) => {
+          if (done) return;
+          const late = (scope.get('webServer') as WebServer | undefined) ?? null;
+          if (late === null || typeof late.register !== 'function') return;
+          done = true;
+          const result = registerOn(late, dispatch, log);
+          if (!result.registered) {
+            log(`dsh-bricks: deferred ${API_PREFIX} registration failed: ${result.reason ?? 'unknown reason'}`);
+          }
+        });
+        return {
+          registered: false,
+          deferred: true,
+          prefix: API_PREFIX,
+          reason: 'webServer had not activated at apply time; registration deferred via ctx.inject',
+        };
+      } catch (error) {
+        return { registered: false, prefix: API_PREFIX, reason: `deferred registration unavailable: ${String(error)}` };
+      }
+    }
     return { registered: false, prefix: API_PREFIX, reason: 'no webServer in this profile (headless)' };
   }
+  return registerOn(webServer, dispatch, log);
+}
+
+/** The actual `webServer.register` call, shared by the immediate and deferred paths. */
+function registerOn(webServer: WebServer, dispatch: HttpDispatchDeps, log: (message: string) => void): HttpRegistration {
   try {
     webServer.register({
       kind: 'prefix',
