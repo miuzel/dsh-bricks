@@ -124,3 +124,20 @@ probe-real-machine.sh: PASS
 - **SIGKILL of a build leaves at most a `.dist-next.*` / `.dist-prev.*` / `.dist.lock` behind**, all
   gitignored, and none of them can wedge the next build: `flock` is released by process death and the
   scratch names are unique per process.
+
+## An unrelated flake, recorded so it is not mistaken for this goal
+
+While stress-testing (two `npm run test:everything` at once, 8 pairs), 2 of 16 runs failed — both in
+`core/` (`layout.test.ts:323` and `brick_relocate_workspace`), never in the publish path:
+
+```
+AssertionError: every file, mode and link target is identical
+  - { kind: 'file', path: '.git/objects/maintenance.lock', sha256: 'e3b0…' }
+```
+
+`git` writes `.git/objects/maintenance.lock` for the duration of a background `gc`/`maintenance` run.
+The test compares a whole `.git` tree before and after `moveBrickDirectory`, so a maintenance job that
+starts in between makes the snapshot differ. `core/` is **untouched by this attempt**
+(`git diff 985f1cd HEAD --stat -- core/` is empty), the collision needs two concurrent full suites to
+show up, and it is not affected by, nor fixed by, anything here. Recorded rather than silently
+retried: the fix (ignore or wait out `*.lock` under `.git/objects`) belongs to that test's owner.
