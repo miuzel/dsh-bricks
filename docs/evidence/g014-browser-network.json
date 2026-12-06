@@ -1,0 +1,193 @@
+{
+  "capturedAt": "2026-12-04T23:41+08:00",
+  "instance": "isolated profile (tmp/dsh-home) linked to this worktree's dist/, http://127.0.0.1:3187, final build (store fix included)",
+  "browser": "Chrome 158 via Kimi WebBridge (Windows host)",
+  "requests": [
+    {
+      "method": "GET",
+      "url": "/api/dsh-bricks/state?workspace=<ws-demo>",
+      "status": 200,
+      "mimeType": "application/json",
+      "note": "two requests: the view's first read and a re-read after the workspace bound"
+    },
+    {
+      "method": "GET",
+      "url": "/api/dsh-bricks/events?workspace=<ws-demo>",
+      "status": 200,
+      "mimeType": "text/event-stream",
+      "note": "SSE stayed open; frames 'event: retry' + 'event: hello {revision: 9}'"
+    }
+  ],
+  "stateResponse": {
+    "initialized": true,
+    "rootDir": "/home/miuzel/workspace/personal/dsh-bricks/.worktrees/g-014-att-01/tmp/ws-demo/.dsh-brick-project",
+    "blueprint": {
+      "schema_version": 1,
+      "revision": 9,
+      "structure": {
+        "id": "demo-platform",
+        "title": "Demo platform",
+        "version": "0.1.0"
+      },
+      "layers": [
+        {
+          "id": "L0",
+          "level": 0,
+          "title": "Hardware"
+        },
+        {
+          "id": "L1",
+          "level": 1,
+          "title": "Kernel"
+        },
+        {
+          "id": "L2",
+          "level": 2,
+          "title": "Application"
+        }
+      ],
+      "bricks": [
+        {
+          "id": "board",
+          "title": "Board",
+          "layer": "L0",
+          "kind": "local",
+          "path": "bricks/board",
+          "version": "0.1.0",
+          "status": "active"
+        },
+        {
+          "id": "cpu",
+          "title": "Cpu",
+          "layer": "L1",
+          "kind": "local",
+          "path": "bricks/cpu",
+          "version": "0.1.0",
+          "status": "active"
+        },
+        {
+          "id": "app",
+          "title": "App",
+          "layer": "L2",
+          "kind": "local",
+          "path": "bricks/app",
+          "version": "0.1.0",
+          "status": "active"
+        }
+      ],
+      "siblings": [],
+      "contracts": [
+        {
+          "id": "board/bus",
+          "provider": "board",
+          "version": "1.0.0",
+          "kind": "ts-api",
+          "spec_path": "contracts/board__bus.md",
+          "verify_cmd": "node -e \"process.exit(0)\"",
+          "status": "draft"
+        },
+        {
+          "id": "cpu/isa",
+          "provider": "cpu",
+          "version": "1.0.0",
+          "kind": "ts-api",
+          "spec_path": "contracts/cpu__isa.md",
+          "verify_cmd": "node -e \"process.exit(0)\"",
+          "status": "draft"
+        },
+        {
+          "id": "app/cli",
+          "provider": "app",
+          "version": "1.0.0",
+          "kind": "cli",
+          "spec_path": "contracts/app__cli.md",
+          "verify_cmd": "node -e \"process.exit(0)\"",
+          "status": "draft"
+        }
+      ],
+      "edges": [
+        {
+          "id": "e-cpu-board",
+          "from": "cpu",
+          "to": "board",
+          "contract_id": "board/bus",
+          "version_range": "^1.0.0"
+        },
+        {
+          "id": "e-app-cpu",
+          "from": "app",
+          "to": "cpu",
+          "contract_id": "cpu/isa",
+          "version_range": "^1.0.0"
+        }
+      ]
+    },
+    "config": {
+      "schema_version": 1,
+      "edit_mode": "proposal-on-breaking",
+      "write_guard": {
+        "enabled": true,
+        "allow_paths": []
+      },
+      "supervisor": {
+        "default_agent_preset": null,
+        "auto_init_dsh_graph": false
+      },
+      "registry": {
+        "local_dir": "~/.dsh-bricks/registry"
+      },
+      "integration": {
+        "allow_workspace_link_on_release": false
+      }
+    },
+    "bindings": {
+      "master_session_id": null,
+      "bricks": {}
+    },
+    "proposals": [],
+    "pendingApprovals": [],
+    "pendingQuestions": [],
+    "activity": [],
+    "contractDrift": {
+      "board/bus": false,
+      "cpu/isa": false,
+      "app/cli": false
+    }
+  },
+  "rendered": {
+    "layers": [
+      "L0:Hardware(level 0)",
+      "L1:Kernel(level 1)",
+      "L2:Application(level 2)"
+    ],
+    "bricks": [
+      "board@L0",
+      "cpu@L1",
+      "app@L2"
+    ],
+    "edges": [
+      "e-cpu-board cpu->board (board/bus)",
+      "e-app-cpu app->cpu (cpu/isa)"
+    ],
+    "domText": [
+      "Demo platform",
+      "demo-platform",
+      "rev 9",
+      "蓝图画布",
+      "L2 Application 1 块",
+      "App 本地砖块 开发中 v0.1.0",
+      "L1 Kernel",
+      "Cpu",
+      "L0 Hardware",
+      "Board",
+      "cpu/isa@^1.0.0",
+      "board/bus@^1.0.0"
+    ]
+  },
+  "serverLog": [
+    "[dsh-bricks] dsh-bricks: HTTP surface PENDING — no active webServer at apply; watching for its activation (approval routes are UNAVAILABLE until it registers)",
+    "[dsh-bricks] HTTP surface not registered: waiting for the webServer service to activate (state=pending)",
+    "[dsh-bricks] ready: tools=23 ... http=pending(retrying)",
+    "[dsh-bricks] dsh-bricks: registered /api/dsh-bricks (REST + SSE); webServer activated after apply (service watch); User-Only approval routes are live"
+  ]
+}

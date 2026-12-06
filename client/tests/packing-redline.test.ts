@@ -257,6 +257,30 @@ describe('mount contract', () => {
     assert.doesNotThrow(() => mod.apply(ctx));
     assert.ok(seats.length > 0, 'the view still mounts when locale is unavailable');
   });
+
+  it('keeps the diagnostic store list bounded when apply() runs again', () => {
+    // The host re-runs `apply()` when a required client service changes epoch, and nothing reads
+    // `globalThis.__dshBricks.stores` — so it must not grow without limit. `apply()` used to
+    // `unshift` forever; a few hundred re-mounts leaked a few hundred stores.
+    const mod = loadBundleWithFakeRequire();
+    // The bundle records into *its own* `globalThis` (a browser's window), which this vm keeps in the
+    // sandbox object — asserting on the test realm's global would silently observe nothing.
+    const registry = mod.globals as { __dshBricks?: { stores: unknown[] } };
+    delete registry.__dshBricks;
+    const seats: { name: string; seat: Record<string, unknown> }[] = [];
+    for (let run = 0; run < 12; run += 1) {
+      assert.doesNotThrow(() => mod.apply(makeFakeCtx(seats)));
+    }
+    // Assert the *bound* itself, never a copy of the constant: the point is "it does not grow",
+    // and a test that restates `5` would have to be edited whenever the window size is tuned.
+    const stores = registry.__dshBricks?.stores ?? [];
+    assert.ok(stores.length > 0, 'apply() still records the store for diagnostics');
+    assert.ok(stores.length <= 8, `the diagnostic list must stay bounded, got ${stores.length}`);
+    const again = stores.length;
+    for (let run = 0; run < 12; run += 1) assert.doesNotThrow(() => mod.apply(makeFakeCtx(seats)));
+    assert.equal((registry.__dshBricks?.stores ?? []).length, again, 'more re-runs add nothing once the window is full');
+    delete registry.__dshBricks;
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -273,6 +297,8 @@ function loadBundleWithFakeRequire(): {
   readonly name: string;
   readonly inject: readonly string[];
   readonly apply: (ctx: unknown) => void;
+  /** The bundle's `globalThis` (its vm context): where `__dshBricks.stores` is actually recorded. */
+  readonly globals: Record<string, unknown>;
   readonly default?: unknown;
 } {
   // Typed via a holder: TS narrows a `let x = null` to `never` inside the vm callback.
@@ -289,7 +315,12 @@ function loadBundleWithFakeRequire(): {
   assert.ok(registered !== null, 'bundle did not register');
   // Use the real Node resolver for `react`, exactly as a browser would for a table word.
   const nodeRequire = createRequire(join(ROOT, 'client', 'index.js'));
-  return (registered as FakeRegistration).factory((specifier: string) => nodeRequire(specifier)) as never;
+  const mod = (registered as FakeRegistration).factory((specifier: string) => nodeRequire(specifier)) as {
+    globals?: unknown;
+  };
+  // `apply()` writes diagnostics through the bundle's own `globalThis` (a browser's `window`), which
+  // in this vm is the sandbox object — NOT the test realm's global.
+  return Object.assign(mod, { globals: sandbox }) as never;
 }
 
 /** A fake cordis client context that records every registered seat. */

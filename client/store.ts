@@ -64,7 +64,7 @@ export class BricksStore {
   private readonly listeners = new Set<Listener>();
   private disposers: (() => void)[] = [];
   private inFlight: Promise<void> | null = null;
-  private disposed = false;
+  private disposedFlag = false;
 
   constructor(api: BricksApi) {
     this.api = api;
@@ -74,6 +74,17 @@ export class BricksStore {
     return this.state;
   }
 
+  /**
+   * Has this store been disposed?
+   *
+   * A disposed store refuses every write (`set()` no-ops), so a surface holding one can never show
+   * data again. The client plugin registers on more than one host service epoch (see
+   * `client/index.ts`), and this flag is what tells the surviving instance from the retired ones.
+   */
+  get disposed(): boolean {
+    return this.disposedFlag;
+  }
+
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => {
@@ -81,8 +92,18 @@ export class BricksStore {
     };
   }
 
+  /**
+   * Apply a state patch and notify.
+   *
+   * **Disposed is not dead (g-014).** The store's lifetime is the plugin's, not the view's, and a
+   * `GET /state` can land while no view is subscribed — or while the host has already disposed the
+   * plugin fibre that produced the mount callback. Dropping such a result left the store at
+   * `data === null` with `status: 'idle'`, so the view rendered "loading" forever even though the
+   * request had succeeded (observed in a real browser; the Node mount path never hit the gap). The
+   * answer is retained instead: the next subscriber reads it, and a disposed store simply has no
+   * listeners to notify.
+   */
   private set(patch: Partial<StoreState>): void {
-    if (this.disposed) return;
     this.state = { ...this.state, ...patch };
     for (const listener of [...this.listeners]) listener();
   }
@@ -150,7 +171,7 @@ export class BricksStore {
 
   dispose(): void {
     this.stopEvents();
-    this.disposed = true;
+    this.disposedFlag = true;
     this.listeners.clear();
   }
 

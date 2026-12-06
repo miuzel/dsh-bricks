@@ -50,6 +50,8 @@ export const SIDEBAR_TAB_ID = 'dsh-bricks';
 export const SIDEBAR_TAB_KIND = 'dsh-bricks';
 export const SIDEBAR_GUIDE_ORDER = 21;
 export const VIEW_ORDER = 82;
+/** How many diagnostic store references `globalThis.__dshBricks.stores` keeps (newest first). */
+export const DIAGNOSTIC_STORE_LIMIT = 5;
 
 /** The subset of the cordis client context this plugin touches. */
 export interface ClientContextLike {
@@ -127,7 +129,6 @@ export function resolveWorkspaceFrom(ctx: ClientContextLike, override?: () => st
   return null;
 }
 
-
 export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlugin {
   return {
     name: PLUGIN_NAME,
@@ -171,6 +172,17 @@ export function createClientPlugin(options: ClientPluginOptions = {}): ClientPlu
       const workspace = resolveWorkspaceFrom(ctx, options.resolveWorkspace);
       const api = options.apiFactory === undefined ? new BricksApi({ workspace }) : options.apiFactory(workspace);
       const store: BricksStore = createStore(api);
+      // Diagnostics only (never read by the UI): `apply()` can run more than once — the real host
+      // re-runs it when a required client service changes epoch — so a browser session has several
+      // stores and no way to tell which one its view is reading. Record them, newest first.
+      // Bounded: `apply()` re-running (a client-service epoch change) must not grow this without
+      // limit. Nobody reads the list, so keeping the last few costs nothing and keeps the window tidy.
+      const registry = globalThis as { __dshBricks?: { stores: BricksStore[] } };
+      if (registry.__dshBricks === undefined) registry.__dshBricks = { stores: [] };
+      registry.__dshBricks.stores.unshift(store);
+      if (registry.__dshBricks.stores.length > DIAGNOSTIC_STORE_LIMIT) {
+        registry.__dshBricks.stores.length = DIAGNOSTIC_STORE_LIMIT;
+      }
 
       const t = (key: string, params?: Readonly<Record<string, string | number>>): string => runtime.t(key, params);
 
