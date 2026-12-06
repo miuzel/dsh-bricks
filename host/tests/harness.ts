@@ -8,7 +8,7 @@
  * @module host/tests/harness
  */
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Blueprint, Brick } from '../../core/model.ts';
@@ -460,4 +460,94 @@ export function writeSpec(root: string, relativePath: string, content: string): 
   const absolute = join(root, relativePath);
   mkdirSync(dirname(absolute), { recursive: true });
   writeFileSync(absolute, content, 'utf8');
+}
+
+/**
+ * `brick_publish` needs a *publishable* project, and building one is ~60 lines of fixtures: a real
+ * git repo per brick (git-archive cleanliness), a delivery declaration, an isolated registry, a
+ * frozen contract and the legal lifecycle walk `active → verifying → ready`.
+ *
+ * g-014 reuses it from here so the *timing* suite can call the real `brick_publish` tool instead of
+ * re-deriving what the tool would have answered (the previous test asserted the pure function and
+ * never touched the tool — which is exactly why a wiring mutation went undetected). `pack.test.ts`
+ * keeps its own copy on purpose: tools under test and their fixtures stay in one file there.
+ */
+export async function bootPublishable(
+  options: HarnessOptions = {},
+): Promise<{ harness: Harness; registry: string; root: string }> {
+  const harness = createHarness(options);
+  const registry = join(harness.root, '..', `registry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  mkdirSync(registry, { recursive: true });
+
+  const asRecord = (value: unknown): Record<string, unknown> => {
+    if (typeof value !== 'object' || value === null) throw new Error(`expected an object, got ${String(value)}`);
+    return value as Record<string, unknown>;
+  };
+
+  const blueprint = layeredBlueprintFixture();
+  for (const contract of blueprint.contracts) {
+    writeSpec(harness.root, contract.spec_path, `# ${contract.id}\n\nContract spec for ${contract.id}.\n`);
+  }
+  await harness.call('brick_init', { blueprint });
+  const configPath = join(harness.root, '.dsh-brick/config.yaml');
+  writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
+
+  const boardPath = harness.handle.service.readBlueprint().bricks.find((b) => b.id === 'board')!.path!;
+  const board = join(harness.root, boardPath);
+  mkdirSync(board, { recursive: true });
+  writeFileSync(join(board, 'index.mjs'), 'export const bus = 1;\n');
+  const { execFileSync } = await import('node:child_process');
+  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
+  execFileSync('git', ['-C', board, 'init', '--quiet', '--initial-branch=main'], { env: gitEnv });
+  execFileSync('git', ['-C', board, 'add', '-A'], { env: gitEnv });
+  execFileSync(
+    'git',
+    ['-C', board, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '--quiet', '--no-gpg-sign', '-m', 'init'],
+    { env: gitEnv },
+  );
+
+  {
+    const current = harness.handle.service.readBlueprint();
+    const declared: Blueprint = {
+      ...current,
+      bricks: current.bricks.map((b) =>
+        b.id === 'board' ? { ...b, delivery: { mode: 'git-archive' as const, mount_to: 'integration/vendor/board' } } : b,
+      ),
+    };
+    const applied = asRecord(
+      await harness.call('brick_upsert_brick', {
+        brick: declared.bricks.find((b) => b.id === 'board'),
+        base_revision: current.revision,
+      }),
+    );
+    if (asRecord(applied['outcome'])['kind'] !== 'applied') {
+      throw new Error(`declaring board's delivery failed: ${JSON.stringify(applied).slice(0, 300)}`);
+    }
+  }
+
+  let revision = harness.handle.service.readBlueprint().revision;
+  for (const contract of harness.handle.service.readBlueprint().contracts.slice(0, 1)) {
+    const frozen = asRecord(await harness.call('brick_freeze_contract', { contract_id: contract.id, base_revision: revision }));
+    revision = Number(frozen['revision']);
+  }
+  for (const status of ['verifying', 'ready'] as const) {
+    const current = harness.handle.service.readBlueprint();
+    const next: Blueprint = {
+      ...current,
+      bricks: current.bricks.map((b) => (b.id === 'board' ? { ...b, status } : b)),
+    };
+    const applied = asRecord(
+      await harness.call('brick_upsert_brick', {
+        brick: next.bricks.find((b) => b.id === 'board'),
+        base_revision: current.revision,
+      }),
+    );
+    if (asRecord(applied['outcome'])['kind'] !== 'applied') {
+      throw new Error(`stepping board to ${status} failed: ${JSON.stringify(applied).slice(0, 400)}`);
+    }
+  }
+  if (harness.handle.service.readBlueprint().bricks.find((b) => b.id === 'board')!.status !== 'ready') {
+    throw new Error('bootPublishable: board did not reach `ready`');
+  }
+  return { harness, registry, root: harness.root };
 }

@@ -77,6 +77,11 @@ case_run 'M6 giving up reported as registered'              host/http.ts "    fi
 case_run 'M7 registration missing from tool-visibility'     host/http.ts "writeJson(res, 200, { ...visibility, http: deps.httpStatus?.() ?? 'unknown' });=>writeJson(res, 200, visibility);"
 case_run 'M8 plugin dispose does not stop registration'      host/index.ts '      http.stop();=>'
 case_run 'M9 headless profile arms a retry timer anyway'     host/http.ts "  if (opts.poll === false) {=>  if (false) {"
+# M10 is the wiring mutation a review found unpinned: M4 breaks the pure function, which every
+# suite exercises directly, while this one leaves `describePublishApproval` intact and only lies about
+# the *state* fed into it — `brick_publish` then offers a route the surface never served (404).
+# Only a case that calls the real tool in a pending surface can see it.
+case_run 'M10 brick_publish always told the surface is registered' host/index.ts "    httpRoutes: () => http.status(),=>    httpRoutes: () => 'registered' as const,"
 
 echo "--- restoring pristine sources"
 cp -R "$SCRATCH/src/host/." "$REPO/host/"
@@ -85,4 +90,4 @@ echo "killed=$killed survived=$survived setup_failed=$failed_setup"
 if git diff --quiet -- host; then
   echo "WARNING: host/ shows no changes — the pre-run tree was not a g-014 tree?"
 fi
-[ "$survived" -eq 0 ] && [ "$failed_setup" -eq 0 ] && [ "$killed" -ge 9 ]
+[ "$survived" -eq 0 ] && [ "$failed_setup" -eq 0 ] && [ "$killed" -ge 10 ]

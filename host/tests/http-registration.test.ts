@@ -29,7 +29,7 @@ import {
 } from '../http.ts';
 import { describePublishApproval } from '../tools.ts';
 import { MockWebServer, makeContext, type ContextParts } from './mock-host.ts';
-import { createHarness } from './harness.ts';
+import { bootPublishable, createHarness } from './harness.ts';
 import type { Context } from '../types.ts';
 
 /** Minimal dispatch deps: `/state` proves a route ran, `tool-visibility` proves the diagnostics block. */
@@ -504,7 +504,49 @@ describe('g-014: the whole plugin survives the late-activation ordering', () => 
       h.dispose();
     }
   });
+
+  /**
+   * The test above only asks the *pure function* what it would answer. That left the wiring —
+   * `host/index.ts`'s `httpRoutes: () => http.status()` feeding `brick_publish`'s result — unpinned:
+   * making that thunk always answer `'registered'` kept every suite green (found in review). This
+   * case closes the gap by calling the **real tool** in both surface states.
+   */
+  it('the real brick_publish tool degrades honestly while pending and names the live route once registered', async () => {
+    const { harness: h } = await bootPublishable({ deferWebServer: true });
+    try {
+      assert.equal(h.handle.http.status(), 'pending', 'apply ran before the web-app row');
+      assert.equal(h.webServer.routes.length, 0);
+
+      const pending = asRecord(await h.call('brick_publish', { brick_id: 'board' }));
+      assert.equal(asRecord(pending['request'])['status'], 'pending', 'the request is recorded regardless');
+      assert.equal(pending['approval_route'], null, 'no address may be offered while the surface 404s');
+      assert.equal(pending['http'], 'pending');
+      assert.match(String(pending['note']), /APPROVAL ROUTE IS CURRENTLY UNAVAILABLE/);
+
+      h.deferred!.provide(); // the web-app row finishes activating
+      assert.equal(h.handle.http.status(), 'registered');
+
+      const registered = asRecord(await h.call('brick_publish', { brick_id: 'board' }));
+      assert.equal(
+        registered['approval_route'],
+        `POST ${API_PREFIX}/bricks/board/publish/approve`,
+        'the offered address is the one the surface really serves',
+      );
+      assert.equal(registered['http'], 'registered');
+      // And that address is not a promise: the route table behind it exists now.
+      assert.equal(h.webServer.routes.length, 1);
+      assert.equal(h.webServer.routes[0]!.path, API_PREFIX);
+    } finally {
+      h.dispose();
+    }
+  });
 });
+
+/** Narrowing helper for tool results (a tool answers a plain object or `{ ok: false, code }`). */
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) throw new Error(`expected an object, got ${String(value)}`);
+  return value as Record<string, unknown>;
+}
 
 /** Poll a predicate on a real timer (bounded) — the only place this suite waits on real time. */
 async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {

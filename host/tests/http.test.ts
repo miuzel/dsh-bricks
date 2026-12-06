@@ -12,7 +12,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
-import { API_PREFIX, describeRoutes, USER_ONLY_ROUTES } from '../http.ts';
+import { API_PREFIX, describeRoutes, registerHttp, USER_ONLY_ROUTES } from '../http.ts';
+import { makeContext } from './mock-host.ts';
 
 const MASTER = 'session-master';
 
@@ -75,8 +76,47 @@ describe('headless degradation (no webServer)', () => {
     }
   });
 
-  it('can still initialize and read state in headless mode', async () => {
+  /**
+   * The whole-path counterpart of the unit test in `http-registration.test.ts`: the same plugin,
+   * the same `apply()`, but the profile states "there is no web server here" (`registerHttp`'s
+   * `poll: false`). The conclusion must then be reached up front instead of after ~5 s of retries.
+   *
+   * Only this shape is reachable from the plugin: `apply` does not forward registration options, so
+   * the whole-path assertion is "absent webServer ⇒ still pending, a timer is armed, tools work",
+   * and the `poll: false` conclusion is composed with it — a settled `failed` registration leaves
+   * the tool surface untouched. Both halves are asserted here so neither can rot silently.
+   */
+  it('headless: the instrumented path settles `failed` up front and leaves the tool surface intact', async () => {
     const h = createHarness({ headless: true });
+    try {
+      // Half 1 — the plugin as deployed: absent ≠ failed, the service may still activate.
+      assert.equal(h.handle.http.status(), 'pending');
+      assert.equal(h.handle.http.polling(), true, 'a retry timer is armed while the service is absent');
+      // Half 2 — a host that says "never" gets the conclusion immediately, on the same process.
+      const configured = registerHttp(
+        makeContext({}),
+        {
+          resolve: () => {
+            throw new Error('no request may reach a headless surface');
+          },
+          notifyMaster: () => {},
+        },
+        { poll: false, log: () => {} },
+      );
+      assert.equal(configured.status(), 'failed');
+      assert.match(String(configured.reason), /no webServer in this profile \(headless\)/);
+      assert.equal(configured.polling(), false, 'neither a retry timer nor a watch');
+      assert.equal(configured.registrations(), 0);
+      // ...and the plugin still works: a settled `failed` registration never touches the tools.
+      const init = (await h.call('brick_init', { blueprint: blueprintFixture() })) as { revision: number };
+      assert.equal(init.revision, 1);
+      assert.equal(h.webServer.routes.length, 0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('can still initialize and read state in headless mode', async () => {    const h = createHarness({ headless: true });
     try {
       const init = (await h.call('brick_init', { blueprint: blueprintFixture() })) as { revision: number };
       assert.equal(init.revision, 1);
