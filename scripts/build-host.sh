@@ -143,20 +143,51 @@ node -e '
 ' "$STAGE_ROOT/package.json"
 cp "$REPO_ROOT/cordis.patch.yml" "$STAGE_ROOT/cordis.patch.yml"
 
-# 原子切换：一次 rename 完成，读者要么看到完整旧树，要么看到完整新树。
-if [ -e "$DIST" ]; then
-  OLD="$REPO_ROOT/dist.prev.$$"
-  mv "$DIST" "$OLD"
-  if ! mv "$STAGE_ROOT" "$DIST"; then
-    # 第二次 rename 失败 ⇒ 回滚，恢复逐字节完好的旧树，绝不留下「dist 不存在」。
-    mv "$OLD" "$DIST"
-    echo "❌ 发布失败：已回滚为旧 dist/。" >&2
-    exit 1
+# 原子发布：**逐个条目** rename，而不是整树替换 dist/。
+#
+# 旧实现 `mv "$DIST" dist.prev.$$` 后 `mv 暂存 dist/` 会把整个 dist/ 换掉，于是 dist/client.js
+# ——由 build-client.sh 产出、与本次构建无关的另一个半边——被一并丢弃。实测：跑一次
+# `bash scripts/build-host.sh`，dist/client.js 立即消失，而脚本退出码是 0、`git status` 也看不见
+# （dist/ 被 .gitignore 忽略），下一次 `build-client.sh --check` 才报「不存在」。
+# 而 `npm test`（host 套件）里的 build-artifact 用例会调用本脚本，所以**跑测试就会删掉构建产物**。
+#
+# 逐条目 rename 保留原承诺：每个条目要么是旧的、要么是新的，绝不会是半个文件；宿主读 host.js
+# 时只会看到完整产物。dist/ 里不属于本半边的条目（client.js、client 写进 package.json 的导出）
+# 原样保留。
+mkdir -p "$DIST"
+for entry in "$STAGE_ROOT"/* "$STAGE_ROOT"/.[!.]*; do
+  [ -e "$entry" ] || continue
+  name="$(basename "$entry")"
+  if [ "$name" = "package.json" ] && [ -f "$DIST/package.json" ]; then
+    # package.json 是**两个半边共用**的发布清单：build-client.sh 已经把 client 导出写了进去。
+    # 整份覆盖会悄悄抹掉那部分，所以这里只合并宿主侧的字段（与 build-client.sh 的追加式写法对称）。
+    node -e '
+      const fs = require("fs");
+      const [staged, live] = process.argv.slice(1);
+      const next = JSON.parse(fs.readFileSync(staged, "utf8"));
+      const prev = JSON.parse(fs.readFileSync(live, "utf8"));
+      const merged = { ...next };
+      // 保留 client 半边写入的键，宿主半边不负责它们。
+      for (const key of ["exports", "dsh"]) {
+        if (prev[key] !== undefined) merged[key] = { ...(next[key] ?? {}), ...prev[key] };
+      }
+      fs.writeFileSync(live, JSON.stringify(merged, null, 2) + "\n");
+    ' "$entry" "$DIST/package.json"
+    continue
   fi
-  rm -rf "$OLD"
-else
-  mv "$STAGE_ROOT" "$DIST"
-fi
+  OLD_ENTRY="$REPO_ROOT/.dist-entry.$$.$name"
+  if [ -e "$DIST/$name" ]; then
+    mv "$DIST/$name" "$OLD_ENTRY"
+    if ! mv "$entry" "$DIST/$name"; then
+      mv "$OLD_ENTRY" "$DIST/$name"
+      echo "❌ 发布失败：$name 已回滚。" >&2
+      exit 1
+    fi
+    rm -rf "$OLD_ENTRY"
+  else
+    mv "$entry" "$DIST/$name"
+  fi
+done
 
 echo ""
 echo "=== 构建完成 ==="

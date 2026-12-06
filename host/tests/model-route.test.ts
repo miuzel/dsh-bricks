@@ -276,6 +276,120 @@ describe('g-015 — fail loud before any doomed session exists', () => {
       h.dispose();
     }
   });
+
+  /*
+   * The **bind-resume** path (`orchestrator.ts`: `previous !== null && not live ⇒ agents.resume`).
+   *
+   * It is the original defect's other trigger shape, and it had no test: mutating that `resume` call to
+   * drop its `agentOptions` left all 193 host tests green while the supervisor resumed into
+   * `has no provider/model` and `turns = 0`. The dispatch-resume path above is a different call site and
+   * cannot stand in for this one — that is exactly how the gap survived a review of "the resume path".
+   *
+   * `bindSupervisor` is reached with `previous !== null` only through a **second** `brick_bind_supervisor`
+   * call on an already-bound brick whose Agent has died (a DSH restart with the binding file intact),
+   * so that is what these drive.
+   */
+  it('② re-binding an already-bound brick resumes the session with a route and runs a turn', async () => {
+    const h = await readyHarness();
+    try {
+      const first = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as {
+        sessionId: string;
+        created: boolean;
+      };
+      assert.equal(first.created, true);
+
+      // Restart: the durable binding and its session id survive, the live Agent does not.
+      await killLiveAgent(h, first.sessionId);
+      assert.equal(h.agents.get(first.sessionId as never), undefined);
+      assert.equal(h.agents.resumed.length, 0);
+
+      const second = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as {
+        sessionId: string;
+        created: boolean;
+      };
+      // Same session (the binding is the identity), and it reports itself as created because the
+      // Agent had to come back — that is the resume branch, not a fresh create.
+      assert.equal(second.sessionId, first.sessionId, 're-binding must reuse the recorded session, not mint a new one');
+      assert.equal(h.agents.resumed.length, 1, 'the cold supervisor must be resumed');
+      assert.equal(
+        h.agents.created.filter((entry) => entry.sessionId === first.sessionId).length,
+        1,
+        'no second agents.create for this session — a new session here would orphan the bound one',
+      );
+      // The call that actually ran is the resume branch, and it carried the route (not just the
+      // create did — this is the assertion the missing test was for).
+      assert.deepEqual(
+        h.agents.resumedRecords.map((entry) => [entry.sessionId, entry.model]),
+        [[first.sessionId, { provider: 'deepseek-official', model: 'deepseek-flash' }]],
+        'agents.resume must receive agentOptions {provider, model}, recorded on the resume call itself',
+      );
+
+      const live = h.agents.lives.get(second.sessionId);
+      assert.ok(live, 'the supervisor must be live again after re-binding');
+      // The route, before the symptom: `resume({ resumeSessionId, setup })` leaves this null and the
+      // next step dies in preStep with `has no provider/model`.
+      assert.deepEqual(
+        live.modelSelection,
+        { provider: 'deepseek-official', model: 'deepseek-flash' },
+        'agents.resume must receive agentOptions too — omitting it resumes into `has no provider/model`',
+      );
+
+      // And the session really works: a directive delivered after the restart runs a turn.
+      const dispatched = assertSucceeded<{ woken: boolean }>(await h.call('brick_dispatch_directive', {
+        brick_id: 'foundation',
+        title: 'After restart',
+        instructions: 'Continue the work you were bound to.',
+      }, MASTER));
+      assert.equal(dispatched.woken, true);
+      assert.equal(live.turns, 1, 'a turn must actually start after the rebind-resume');
+      assert.equal(live.lastTurnError, null);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('② re-bind keeps following a default-model change made after the first bind (resume uses the accessor)', async () => {
+    const h = await readyHarness();
+    try {
+      const first = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
+      await killLiveAgent(h, first.sessionId);
+
+      const defaults = h.agentDefaultModel;
+      assert.ok(defaults);
+      defaults.selection = { provider: 'other-provider', model: 'other-model' };
+
+      await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER);
+      const live = h.agents.lives.get(first.sessionId);
+      assert.ok(live);
+      // A resumed session takes the CURRENT default, not the one captured at the first bind.
+      assert.deepEqual(live.modelSelection, { provider: 'other-provider', model: 'other-model' });
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('② re-binding a dead session fails loud when no route can be resolved', async () => {
+    const h = await readyHarness();
+    try {
+      const first = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as { sessionId: string };
+      await killLiveAgent(h, first.sessionId);
+      const defaults = h.agentDefaultModel;
+      assert.ok(defaults);
+      defaults.selection = {};
+
+      const result = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as {
+        ok: false;
+        code: string;
+      };
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'MODEL_SELECTION_UNAVAILABLE');
+      // The refusal happens before the resume: nothing is brought back with an unresolvable route.
+      assert.equal(h.agents.resumed.length, 0, 'no resume may be attempted without a route');
+      assert.equal(h.agents.get(first.sessionId as never), undefined, 'the dead session must stay dead, not half-live');
+    } finally {
+      h.dispose();
+    }
+  });
 });
 
 describe('g-015 — the Mock Host reproduces the host preStep refusal (defect is unit-testable)', () => {

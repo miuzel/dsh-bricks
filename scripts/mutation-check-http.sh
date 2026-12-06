@@ -7,7 +7,11 @@
 # stays green means the assertion is decorative, so this script exits non-zero.
 #
 # **The working tree is never left mutated.** Every mutated file is restored from a snapshot taken up
-# front, and the snapshot is compared back at the end (`git diff` must be the pre-run diff).
+# front, and the restored tree is compared to that snapshot **by checksum** at the end.
+#
+# Not `git diff --quiet`: on a clean tree a perfectly restored file is byte-identical to HEAD, so that
+# check was a guaranteed false positive ("the pre-run tree was not a g-014 tree?") even when the restore
+# worked. It only ever said "nothing restored == HEAD", which was never the question.
 #
 # Usage: bash scripts/mutation-check-http.sh
 set -uo pipefail
@@ -85,9 +89,23 @@ case_run 'M10 brick_publish always told the surface is registered' host/index.ts
 
 echo "--- restoring pristine sources"
 cp -R "$SCRATCH/src/host/." "$REPO/host/"
+
+# Compare every restored file against the pre-run snapshot by content, not by git status: the question
+# is "is the tree identical to what it was when we started", and `git diff` cannot answer it (a clean
+# tree has no diff whether or not the restore worked). `diff -r` walks both sides — files present in
+# only one of them count as a mismatch too, so a restore that dropped a file is caught.
+restore_ok=1
+if ! diff -r "$SCRATCH/src/host" "$REPO/host" >/dev/null 2>&1; then
+  restore_ok=0
+  echo "❌ restore mismatch — these differ from the pre-run snapshot:" >&2
+  diff -rq "$SCRATCH/src/host" "$REPO/host" 2>&1 | sed 's/^/   /' >&2
+fi
+snapshot_files=$(find "$SCRATCH/src/host" -type f | wc -l)
 rm -rf "$SCRATCH"
 echo "killed=$killed survived=$survived setup_failed=$failed_setup"
-if git diff --quiet -- host; then
-  echo "WARNING: host/ shows no changes — the pre-run tree was not a g-014 tree?"
+if [ "$restore_ok" = "1" ]; then
+  echo "restore=verified ($snapshot_files files identical to the pre-run snapshot)"
+else
+  echo "restore=FAILED"
 fi
-[ "$survived" -eq 0 ] && [ "$failed_setup" -eq 0 ] && [ "$killed" -ge 10 ]
+[ "$survived" -eq 0 ] && [ "$failed_setup" -eq 0 ] && [ "$killed" -ge 10 ] && [ "$restore_ok" = "1" ]

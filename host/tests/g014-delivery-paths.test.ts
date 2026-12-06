@@ -14,29 +14,46 @@
  *    red state has never been observed is decoration; this suite is where that observation is made
  *    reproducible instead of a one-off shell command in a report.
  *
- * The full deletion pass is too slow for every run (17 rows × a `git diff`, in the main suite), so it
- * is **sampled**: one path from each delivery group (client fix, host wiring, evidence asset, probe
- * script) plus both anchor-less-but-present rows is exercised every run, while
- * `DSH_G014_GUARD_FULL=1` deletes all 17. Both modes must come out green, and both must show every
- * deletion turning red — a sample that cannot fail the whole is not a sample.
+ * **The inventory** runs on the real tree every run (17 rows, unconditional). The **deletion mutation**
+ * runs on a temp copy, also every run, because with the copy there is no reason to sample.
  *
- * **The working tree is restored by the test itself** (`finally`, plus an `after` sweep), so an
- * assertion failure mid-way cannot leave a g-014 file deleted. Deleted content is held in memory and
- * written back verbatim, so even an interrupted run leaves the snapshot in `tmp/` for recovery.
+ * **The mutation never touches the working tree** (g-015 att-005, review BLOCK). An earlier revision
+ * deleted the real `REPO_ROOT` file and restored it, which is only safe if the file is not being read
+ * at the same instant. `node --test` runs files in parallel and six suites `import '../http.ts'`, so
+ * deleting `host/http.ts` for that window made a *concurrent* test die with `ERR_MODULE_NOT_FOUND`
+ * (and the deferred import inside `findLostDeliveries` die with `ENOENT host/http.ts`). That is a real
+ * race, not flakiness: it was reproduced 3 times in 25 runs, while repeated full-suite runs looked
+ * green because they are slower and the window is narrow.
+ *
+ * The fix keeps the *detector* identical and moves the *tree*: the 17 inventory rows are copied into a
+ * private `mkdtemp` — the only paths the guard ever reads — and the deletion happens there.
+ * `findLostDeliveries` is a pure function of a root, so "delete a file in the copy ⇒ the copy goes
+ * red" is the same claim as before, minus the hazard. Because the deletion is now free of
+ * concurrency, **every run mutates all 17 rows**: the sample only ever existed to keep the deleted
+ * window short, and a sample that can no longer buy anything is a weaker claim than the full pass.
+ *
+ * The workspace is asserted **unmodified** afterwards (git status byte-for-byte what it was before the
+ * pass) instead of "restored by us", and the temp copy is removed in `after` so no snapshot survives.
  *
  * @module host/tests/g014-delivery-paths
  */
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import { G014_FIRST_PARENT, G014_MERGE, G014_PATH_NAMES, G014_PATHS } from './g014-delivery-paths.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..');
-const FULL = process.env['DSH_G014_GUARD_FULL'] === '1';
+/**
+ * Kept because the handoff names it: it used to select the full deletion pass. Every run now mutates
+ * all 17 rows, so the variable no longer widens anything — it is read only so a caller that exports
+ * it does not silently get a *different* mutation set than this comment claims.
+ */
+export const FULL = process.env['DSH_G014_GUARD_FULL'] === '1';
 
 /** g-014's history is only resolvable in a git checkout; the built artifact has none. */
 function gitAvailable(): boolean {
@@ -55,6 +72,53 @@ function git(args: readonly string[]): string {
     env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
   });
 }
+
+/**
+ * The workspace's own uncommitted state, as `git status --porcelain` prints it.
+ *
+ * The mutation pass must leave this **identical**, which is the assertion that replaced "we wrote the
+ * bytes back ourselves": a test that never writes cannot forget to write back.
+ */
+function workspaceStatus(): string {
+  return execFileSync('git', ['-C', REPO_ROOT, 'status', '--porcelain'], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+  });
+}
+
+/** Roots created by this suite; removed in `after` so no snapshot outlives the run. */
+const SCRATCH_ROOTS: string[] = [];
+
+/**
+ * Copy every g-014 path — and nothing else that could matter — into a private temp root.
+ *
+ * `mkdtemp` under the OS temp dir, not `tmp/` inside the repo: the point of the mutation is that it
+ * is invisible to the workspace, and a path under `REPO_ROOT` is only *mostly* invisible. Only the 17
+ * inventory rows are copied, so the copy is a faithful stand-in for exactly what the guard reads
+ * (`findLostDeliveries` touches `join(root, row.path)` and nothing else).
+ *
+ * Returns the new root, and gives back the files under it for the byte-for-byte assertions.
+ */
+function copyDeliveryTree(): { root: string; files: Map<string, Buffer> } {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-bricks-g014-guard-'));
+  SCRATCH_ROOTS.push(root);
+  const files = new Map<string, Buffer>();
+  for (const row of G014_PATHS) {
+    const source = join(REPO_ROOT, row.path);
+    assert.ok(existsSync(source), `${row.path} must exist to be copied into the guard fixture`);
+  const bytes = readFileSync(source);
+  const target = join(root, row.path);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, bytes);
+  files.set(row.path, bytes);
+}
+  return { root, files };
+}
+
+after(() => {
+  for (const root of SCRATCH_ROOTS.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 /**
  * The full inventory verdict: one line per lost g-014 delivery, empty when nothing was lost.
@@ -79,37 +143,21 @@ function findLostDeliveries(root: string): string[] {
   return lost;
 }
 
-// Snapshot every file this suite may delete, so `after` can restore what a crash left behind.
-const ORIGINAL = new Map<string, Buffer>();
-for (const row of G014_PATHS) {
-  const absolute = join(REPO_ROOT, row.path);
-  if (existsSync(absolute)) ORIGINAL.set(row.path, readFileSync(absolute));
-}
-after(() => {
-  for (const [path, bytes] of ORIGINAL) {
-    const absolute = join(REPO_ROOT, path);
-    if (!existsSync(absolute) || !readFileSync(absolute).equals(bytes)) writeFileSync(absolute, bytes);
-  }
-  rmSync(join(REPO_ROOT, 'tmp', 'g014-guard-snapshot'), { recursive: true, force: true });
-});
-
 /**
- * Delete one path, measure, restore. Returns the number of rows that went red because of the deletion
- * (`>= 1` means the guard noticed).
+ * Delete one path **in the copy**, measure, restore. Returns the number of rows that went red because
+ * of the deletion (`>= 1` means the guard noticed).
+ *
+ * No parking copy, no `tmp/` snapshot, no window in which the workspace is missing a file: the only
+ * thing that changes is a temp directory this process owns.
  */
-function deleteAndMeasure(path: string): number {
-  const absolute = join(REPO_ROOT, path);
-  const before = findLostDeliveries(REPO_ROOT);
-  const bytes = ORIGINAL.get(path);
+function deleteAndMeasure(root: string, files: Map<string, Buffer>, path: string): number {
+  const absolute = join(root, path);
+  const before = findLostDeliveries(root);
+  const bytes = files.get(path);
   assert.ok(bytes !== undefined, `${path} must be present to be deleted by the guard self-test`);
-  // Park a copy outside the tree as well: if this process dies between rm and the restore, the bytes
-  // still exist on disk and the next run (or a human) can put them back.
-  const parked = join(REPO_ROOT, 'tmp', 'g014-guard-snapshot', path.replace(/[/\\]/g, '__'));
-  mkdirSync(join(REPO_ROOT, 'tmp', 'g014-guard-snapshot'), { recursive: true });
-  writeFileSync(parked, bytes);
   try {
     rmSync(absolute);
-    const after = findLostDeliveries(REPO_ROOT);
+    const after = findLostDeliveries(root);
     return after.length - before.length;
   } finally {
     writeFileSync(absolute, bytes);
@@ -145,50 +193,59 @@ describe('g-014 delivery: the 17 paths survive', { skip: !gitAvailable() ? 'git 
 });
 
 describe('g-014 delivery: the guard is load-bearing', { skip: !gitAvailable() ? 'git unavailable' : false }, () => {
-  // One path per delivery group + rows without an anchor (existence-only rows must also bite).
-  const SAMPLE = [
-    'client/api.ts', // the client fix that was actually lost
-    'client/index.ts',
-    'client/store.ts',
-    'client/tests/api-store.test.ts', // anchor: yes
-    'client/tests/packing-redline.test.ts',
-    'host/http.ts', // the host wiring
-    'host/tools.ts',
-    'docs/evidence/g014-blueprint-view-after-fix.png', // binary asset, no anchor
-    'scripts/mutation-check-http.sh', // probe/proof script
-  ];
-  const TARGETS = FULL ? [...G014_PATH_NAMES] : SAMPLE;
-
-  it(`deleting a g-014 file turns the guard RED${FULL ? ' (all 17)' : ` (sampled ${SAMPLE.length} of 17)`}`, () => {
+  it('deleting each of the 17 g-014 files (in a temp copy) turns the guard RED', () => {
     // The baseline must be green, otherwise "red after deletion" proves nothing about the detector.
     assert.deepEqual(findLostDeliveries(REPO_ROOT), [], 'baseline must be green before the mutation pass');
+    const statusBefore = workspaceStatus();
+
+    const { root, files } = copyDeliveryTree();
+    // The copy is a faithful stand-in: the same guard, run against it, is green before any deletion.
+    assert.deepEqual(findLostDeliveries(root), [], 'the copied tree must be green before the mutation pass');
 
     const survived: string[] = [];
-    for (const path of TARGETS) {
-      const delta = deleteAndMeasure(path);
+    for (const path of G014_PATH_NAMES) {
+      const delta = deleteAndMeasure(root, files, path);
       if (delta < 1) survived.push(path);
     }
-    assert.deepEqual(survived, [], `deleting these g-014 paths did NOT turn the guard red: ${survived.join(', ')}`);
+    assert.deepEqual(
+      survived,
+      [],
+      `deleting these g-014 paths did NOT turn the guard red (guard is decorative for them): ${survived.join(', ')}`,
+    );
 
-    // Restored: the tree is exactly as it was before the pass.
-    assert.deepEqual(findLostDeliveries(REPO_ROOT), [], 'the mutation pass must restore every file');
-    for (const [path, bytes] of ORIGINAL) {
-      assert.ok(readFileSync(join(REPO_ROOT, path)).equals(bytes), `${path} was not restored byte-for-byte`);
+    // Restored in the copy: each row is green again, byte-for-byte.
+    assert.deepEqual(findLostDeliveries(root), [], 'the mutation pass must restore every file in the copy');
+    for (const [path, bytes] of files) {
+      assert.ok(readFileSync(join(root, path)).equals(bytes), `${path} was not restored byte-for-byte in the copy`);
+    }
+
+    // ...and the workspace itself was never part of the experiment. This is the review's BLOCK: a
+    // concurrent suite must never observe a g-014 file missing, so nothing here may write to REPO_ROOT.
+    assert.equal(workspaceStatus(), statusBefore, 'the mutation pass must not modify the workspace');
+    for (const [path, bytes] of files) {
+      assert.ok(readFileSync(join(REPO_ROOT, path)).equals(bytes), `${path} in the workspace changed during the pass`);
     }
   });
 
   it('deleting a fix *inside* a file turns the guard RED (anchor, not mere existence)', () => {
     const target = 'client/api.ts';
-    const absolute = join(REPO_ROOT, target);
+    const { root } = copyDeliveryTree();
+    const absolute = join(root, target);
     const bytes = readFileSync(absolute);
-    try {
-      writeFileSync(absolute, bytes.toString('utf8').replace('candidate.call(globalThis', 'candidate.call(window'));
-      const lost = findLostDeliveries(REPO_ROOT);
-      assert.equal(lost.length, 1, `expected exactly one finding, got: ${lost.join(' | ')}`);
-      assert.match(lost[0]!, /client\/api\.ts: fix REVERTED/);
-    } finally {
-      writeFileSync(absolute, bytes);
-    }
-    assert.deepEqual(findLostDeliveries(REPO_ROOT), []);
+    writeFileSync(absolute, bytes.toString('utf8').replace('candidate.call(globalThis', 'candidate.call(window'));
+    const lost = findLostDeliveries(root);
+    assert.equal(lost.length, 1, `expected exactly one finding, got: ${lost.join(' | ')}`);
+    assert.match(lost[0]!, /client\/api\.ts: fix REVERTED/);
+    // The real file was never edited; only the copy carried the mutation.
+    assert.ok(readFileSync(join(REPO_ROOT, target)).equals(bytes), `${target} in the workspace must be untouched`);
+  });
+
+  it('the mutation pass leaves no temp snapshot behind (workspace tmp/ and the OS copy are both clean)', () => {
+    // Where the pre-att-005 revision parked deleted bytes. Nothing writes there now, so its absence is
+    // the assertion — a leftover here means the mutation moved back into the workspace.
+    assert.equal(existsSync(join(REPO_ROOT, 'tmp', 'g014-guard-snapshot')), false);
+    const { root } = copyDeliveryTree();
+    assert.ok(root.startsWith(tmpdir()), 'the guard fixture must live outside the workspace');
+    assert.equal(root.startsWith(REPO_ROOT), false);
   });
 });

@@ -322,8 +322,16 @@ export interface MockAgentRecord {
 export type MockModelSelection = { readonly provider: string; readonly model: string };
 
 export class MockAgents implements AgentRegistry {
+  /** One record per `agents.create` call — a *new* session. */
   readonly created: MockAgentRecord[] = [];
   readonly resumed: { sessionId: string; preset?: string }[] = [];
+  /**
+   * One record per `agents.resume` call, in the same shape as {@link created}.
+   *
+   * Kept apart from `created` on purpose (g-015 att-005): the bind-resume path must be provable as
+   * "resumed, not re-created", and a shared array cannot express that difference.
+   */
+  readonly resumedRecords: MockAgentRecord[] = [];
   readonly lives = new Map<string, MockAgent>();
 
   async create(options: CreateAgentOptions): Promise<AgentHandle> {
@@ -334,7 +342,10 @@ export class MockAgents implements AgentRegistry {
   async resume(options: ResumeAgentOptions): Promise<AgentHandle> {
     const sessionId = String(options.resumeSessionId);
     this.resumed.push({ sessionId });
-    return this.materialize(sessionId, {}, options.agentOptions, options.setup);
+    // Recorded separately: `created` answers "was a *new* session minted", and a resume that landed in
+    // the same array made that question unanswerable — a test asserting "no second create" on the
+    // re-bind path could not tell a correct resume from a session-duplicating create.
+    return this.materialize(sessionId, {}, options.agentOptions, options.setup, 'resume');
   }
 
   private async materialize(
@@ -342,13 +353,14 @@ export class MockAgents implements AgentRegistry {
     meta: { readonly cwd?: string; readonly agentPreset?: string },
     agentOptions: AgentOptions | undefined,
     setup: AgentSetup | undefined,
+    via: 'create' | 'resume' = 'create',
   ): Promise<AgentHandle> {
     const agent = new MockAgent(sessionId, meta, agentOptions);
     const scope = `agent:${sessionId}`;
     this.lives.set(sessionId, agent);
     // The agent-scoped tool view must be able to resolve this identity (grants are per Agent).
     (this.toolsFor(scope) as { bindScope?: (scope: string, agent: AgentLike) => void } | undefined)?.bindScope?.(scope, agent);
-    this.created.push({
+    (via === 'create' ? this.created : this.resumedRecords).push({
       sessionId,
       meta,
       followups: agent.followups,
