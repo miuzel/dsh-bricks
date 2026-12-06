@@ -355,6 +355,9 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
       },
       notifyMaster,
       toolVisibility,
+      // g-014: `/tool-visibility` reports the surface state so a profile whose `webServer`
+      // activated late is distinguishable from one that never registered anything.
+      httpStatus: () => http.status(),
     },
     { log },
   );
