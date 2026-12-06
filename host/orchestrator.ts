@@ -9,11 +9,19 @@
  *    DSH compares workspaces by `fs.realpath`, so a parent directory and a subdirectory are two
  *    legitimate, independent workspaces — no special casing is needed here.
  *
- * 2. **Bind** (`brick_bind_supervisor`): create (or resume) the supervisor agent with
- *    `ctx.agents.create({ sessionId, meta: { cwd }, setup })`, `workspace.attachSession(sessionId)`,
- *    and — inside `setup`, i.e. on the **agent-scoped** context — inject the read-only contract
- *    context and the session-exclusive `brick_report_brick` tool. Registering on the agent ctx (not
- *    the plugin ctx) is what makes the tool invisible to unrelated sessions.
+ * 2. **Bind** (`brick_bind_supervisor`): resolve the model route, then create (or resume) the
+ *    supervisor agent with
+ *    `ctx.agents.create({ sessionId, meta: { cwd }, agentOptions, setup })` and
+ *    `workspace.attachSession(sessionId)`, and — inside `setup`, i.e. on the **agent-scoped**
+ *    context — inject the read-only contract context and the session-exclusive `brick_report_brick`
+ *    tool. Registering on the agent ctx (not the plugin ctx) is what makes the tool invisible to
+ *    unrelated sessions.
+ *
+ *    `agentOptions` is not optional decoration: the host loop resolves the step's model with
+ *    `AgentModel.current()`, which needs `provider` **and** `model` from somewhere. A session created
+ *    without them throws `has no provider/model` on turn 1 (g-015: every dispatched supervisor did
+ *    exactly that, while looking successfully bound). The route is read from
+ *    `ctx.agentDefaultModel` and validated **before** any session exists.
  *
  * 3. **Dispatch** (`brick_dispatch_directive`): write the directive artifact, then wake the
  *    supervisor via `agent.followup(...)` — one wake-up per directive, never a busy loop.
@@ -37,9 +45,11 @@ import { pathIn } from '../core/storage.ts';
 import { computeSpecHash } from '../core/sync.ts';
 import { BRICKS_CONTAINER, brickDirectoryOf, deriveBrickPaths, moveBrickDirectory } from '../core/layout.ts';
 import { HostError } from './errors.ts';
+import { makeMessageId } from './message-id.ts';
 import type {
   AgentHandle,
   AgentLike,
+  AgentOptions,
   AgentRegistry,
   AgentSetup,
   Context,
@@ -375,14 +385,26 @@ export class Orchestrator {
     if (existing !== null && existing !== undefined) {
       // Already live: nothing to create; the observer index is still (re)established.
       this.sessionIndex.set(String(sessionId), brick.id);
-    } else if (previous !== null) {
-      await this.agents.resume({ resumeSessionId: sessionId, setup, ...(this.deps.agentPreset !== undefined ? { agentPreset: this.deps.agentPreset } : {}) });
     } else {
-      const handle = await this.agents.create({
-        sessionId,
-        meta: { cwd: absolute, ...(this.deps.agentPreset !== undefined ? { agentPreset: this.deps.agentPreset } : {}) },
-        setup,
-      });
+      // The model route is resolved **before** any session is created or loaded (g-015).
+      //
+      // Without `agentOptions` the host's `AgentModel.current()` returns undefined and the loop's
+      // `preStep` throws `agent "<id>" has no provider/model` on turn 1: the session is created,
+      // looks bound in the UI, and never does any work. Failing here instead keeps a doomed session
+      // out of the log and tells the Master exactly what is missing.
+      const agentOptions = this.resolveAgentOptions();
+      const handle =
+        previous !== null
+          ? await this.agents.resume({ resumeSessionId: sessionId, agentOptions, setup })
+          : await this.agents.create({
+              sessionId,
+              meta: {
+                cwd: absolute,
+                ...(this.deps.agentPreset !== undefined ? { agentPreset: this.deps.agentPreset } : {}),
+              },
+              agentOptions,
+              setup,
+            });
       this.handles.set(String(sessionId), handle);
       this.sessionIndex.set(String(sessionId), brick.id);
       created = true;
@@ -412,6 +434,85 @@ export class Orchestrator {
     if (!workspace) return null;
     await workspace.attachSession(sessionId);
     return workspace;
+  }
+
+  /**
+   * Resolve the model route for a supervisor session, or refuse **before** creating one (g-015).
+   *
+   * The route comes from `ctx.agentDefaultModel` — the transport-independent default `dsh-base`
+   * composes and every host entry point (`api-session-controller`, `dsh-headless`) already reads for
+   * its own Agents. It is read through **live accessors**, not a snapshot: the host captures the
+   * getter value at step preparation, so a session created before the operator changes the default
+   * still follows the current one (this mirrors the host's own `agentOptions()`).
+   *
+   * `agentPreset` is deliberately **not** consulted as a model source: a preset row is
+   * `{ id, name, description, order, plugins }` — it composes tools and prompt sections and carries
+   * no provider/model (verified against `dsh-agent-preset`). Assuming otherwise was exactly the kind
+   * of guess that let the original defect reach production.
+   *
+   * Everything that can be wrong is checked **here**, before `agents.create`/`resume`:
+   *
+   * - the service is missing (profile composes no `dsh-agent-default-model`) -> `MODEL_SELECTION_UNAVAILABLE`
+   * - it reports a blank/absent `provider` or `model` -> `MODEL_SELECTION_UNAVAILABLE`
+   *
+   * Both cases would otherwise produce a session whose every turn dies in `preStep`. The thrown
+   * error carries an actionable `hint`, so the Master sees the fix rather than a stack trace.
+   */
+  private resolveAgentOptions(): AgentOptions {
+    const defaults = this.deps.ctx.get('agentDefaultModel') as Context['agentDefaultModel'];
+    if (!defaults || typeof defaults.currentSelection !== 'function') {
+      throw new HostError(
+        'MODEL_SELECTION_UNAVAILABLE',
+        'This DSH profile exposes no agentDefaultModel service, so no provider/model can be chosen for the ' +
+          'supervisor session. Refusing to create a session that could not start a turn.',
+        {
+          hint:
+            'Compose @deepseek-ai/dsh-agent-default-model in the profile (dsh-base does this by default) with a ' +
+            'valid provider/model, or pick a model in the UI settings, then call brick_bind_supervisor again.',
+          reason: 'agent_default_model_service_missing',
+        },
+      );
+    }
+
+    // Live accessors: the host captures these at step preparation (see AgentOptions in host/types.ts).
+    const read = (): { provider?: string; model?: string; reasoningEffort?: string } => {
+      try {
+        return defaults.currentSelection() ?? {};
+      } catch {
+        // A throwing Config accessor is a deployment fault, reported by the blank-route check below.
+        return {};
+      }
+    };
+
+    const initial = read();
+    const blank = nonBlank(initial.provider) === null || nonBlank(initial.model) === null;
+    if (blank) {
+      throw new HostError(
+        'MODEL_SELECTION_UNAVAILABLE',
+        'The profile\'s default model selection is empty (no provider and/or model), so the supervisor ' +
+          'session would fail its first turn. Refusing to create it.',
+        {
+          hint:
+            'Set a default model in DSH settings (or configure @deepseek-ai/dsh-agent-default-model with ' +
+            '`provider` and `model`), then call brick_bind_supervisor again.',
+          reason: 'agent_default_model_blank',
+          selection: { provider: nonBlank(initial.provider), model: nonBlank(initial.model) },
+        },
+      );
+    }
+
+    const live: AgentOptions = {
+      get provider() {
+        return read().provider;
+      },
+      get model() {
+        return read().model;
+      },
+      get reasoningEffort() {
+        return read().reasoningEffort;
+      },
+    };
+    return live;
   }
 
   /** Build the agent-scoped setup: contract context injection + exclusive report tool. */
@@ -499,9 +600,20 @@ export class Orchestrator {
     const sessionId = this.service.readBinding(brick.id)?.supervisor_session_id ?? null;
     let woken = false;
     if (sessionId !== null) {
-      const agent = this.resolveAgent(sessionId);
-      if (agent !== null) {
-        agent.followup(makeFollowup(directive, artifact.relativePath));
+      // A bound supervisor that is not live cannot be woken. Resuming it needs the same model route
+      // a fresh create does, so resolve that **first**: if the profile cannot name a model, refuse
+      // here instead of writing a directive nobody will ever read (g-015).
+      const live = this.resolveAgent(sessionId);
+      if (live !== null) {
+        live.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
+        woken = true;
+      } else {
+        const agentOptions = this.resolveAgentOptions();
+        const setup = this.makeSetup(brick.id, sessionId as SessionId, context);
+        const handle = await this.agents.resume({ resumeSessionId: sessionId as SessionId, agentOptions, setup });
+        this.handles.set(sessionId, handle);
+        this.sessionIndex.set(sessionId, brick.id);
+        handle.agent.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
         woken = true;
       }
     }
@@ -530,6 +642,22 @@ export class Orchestrator {
       woken,
       mockReminders: report.mockReminders.length,
     };
+  }
+
+  /**
+   * The wake-up message for one directive.
+   *
+   * Both paths above build it here, after the session id is known: the message id namespaces by
+   * session (see `host/message-id.ts`), so knowing it at construction time is what keeps the two
+   * paths from producing distinguishable ids for the same directive.
+   */
+  private makeDispatchMessage(
+    directive: { readonly title: string; readonly instructions: string },
+    artifact: { readonly id: string; readonly relativePath: string },
+    brickId: string,
+    sessionId: string,
+  ): UserMessage {
+    return makeFollowup(directive, artifact.relativePath, { brickId, directiveId: artifact.id, sessionId });
   }
 
   /** `ctx.agents.get`, falling back to an explicit resume so a cold session can still be woken. */
@@ -707,8 +835,34 @@ export function renderSupervisorContext(context: SupervisorContractContext): str
   return `${lines.join('\n')}\n`;
 }
 
-function makeFollowup(directive: { readonly title: string }, relativePath: string): UserMessage {
+/**
+ * Build the wake-up message for one directive.
+ *
+ * **Two fields are load-bearing for the session log, not cosmetic (g-015).**
+ *
+ * A `UserMessage` appended to the inbox is persisted as `agent/inbox/spliced` and then re-validated
+ * on every replay. `dsh-session-format`'s `messageValue` requires exactly
+ * `{ id, role, content, source }` — an **`id` is mandatory**. The original message here had none, so
+ * the record could be written but never read back: opening that session in the UI failed with
+ * `failed to project session "…": [{"code":"custom","path":["next-turn",0],"message":"Invalid input"}]`.
+ * That is why the log looked fine on disk and the history pane still reported an error.
+ *
+ * The `id` is derived from the directive id, so a redelivery of the same directive is addressable
+ * (`inbox.replace`/`remove` key on it) and replays deterministically. `directive.id` comes from the
+ * repo's persistent allocator (`.dsh-brick/next-seq.json`), so it is never reused across a restart.
+ * The minting itself lives in `host/message-id.ts` (g-015): the session id is encoded into the id so
+ * it is unique **within one session's inbox**, which is the namespace `Inbox.locate/remove` uses.
+ *
+ * The `source.kind` stays `dsh-bricks-directive`: an unknown kind is accepted by the released format
+ * as long as it is a non-empty string (the `default` branch), so it is recorded and displayed verbatim.
+ */
+function makeFollowup(
+  directive: { readonly title: string },
+  relativePath: string,
+  identity: { readonly brickId: string; readonly directiveId: string; readonly sessionId: string },
+): UserMessage {
   return {
+    id: makeMessageId('dsh-bricks-directive', identity.sessionId, identity.directiveId),
     role: 'user',
     content: [
       {
@@ -725,6 +879,17 @@ function makeFollowup(directive: { readonly title: string }, relativePath: strin
 
 function asString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * A model-selection field is only usable when it is a non-blank string.
+ *
+ * `Volatile<string>` is `string | undefined` at the type level until the Config row validates, and a
+ * whitespace-only row is not a route either. Treating `'   '` as present would let a session be
+ * created that cannot start — the exact failure this module now refuses to produce (g-015).
+ */
+function nonBlank(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
 function describeQuestion(request: unknown): string | null {

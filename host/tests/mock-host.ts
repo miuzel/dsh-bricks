@@ -25,6 +25,9 @@ import { EventEmitter } from 'node:events';
 import type {
   AgentHandle,
   AgentLike,
+  AgentDefaultModel,
+  AgentDefaultModelSelection,
+  AgentOptions,
   AgentRegistry,
   AgentSetup,
   ContentBlock,
@@ -150,6 +153,23 @@ export class MockTools implements ToolsService {
   }
 
   /**
+   * Drop every registration made in one agent scope — the mock's version of a cordis scope teardown.
+   *
+   * The real host gives each Agent its own child context and **rolls that fiber back on dispose**, so
+   * everything registered through it (`brick_report_brick`, prompt contexts, listeners) disappears
+   * with the Agent. Without this, a *resume* of the same session id would hit
+   * `duplicate tool "brick_report_brick"` here while the real host succeeds — the mock would be
+   * stricter than reality, and a genuine resume path (g-015) could not be tested at all.
+   */
+  disposeScope(scope: string): void {
+    this.byScope.delete(scope);
+    this.agentsByScope.delete(scope);
+    for (let i = this.calls.length - 1; i >= 0; i -= 1) {
+      if (this.calls[i]!.scope === scope) this.calls.splice(i, 1);
+    }
+  }
+
+  /**
    * Is any brick tool visible to a session that has not activated?
    *
    * The real host's *unscoped* view lists every registered tool (so catalogues and restrictions can
@@ -222,6 +242,15 @@ export class MockTools implements ToolsService {
 
 export const GLOBAL_SCOPE = '<plugin>';
 
+/**
+ * The scope a `tools.register()` lands in.
+ *
+ * This is the mock's model of "which cordis context is calling". It is deliberately process-wide
+ * rather than per-instance: **synchronously**, between `apply(ctx)` and its return, there is
+ * genuinely only one context executing, so no two harnesses can disagree about it. It is only
+ * unsound across an `await`, which is why {@link inScope} — whose body suspends — is paired with
+ * {@link restoreScope}, so the instance that suspended re-asserts the stack it entered with.
+ */
 let scopeStack: string[] = [GLOBAL_SCOPE];
 
 function currentScope(): string {
@@ -236,6 +265,24 @@ export async function inScope<T>(scope: string, fn: () => T | Promise<T>): Promi
   } finally {
     scopeStack = scopeStack.slice(0, -1);
   }
+}
+
+/**
+ * Restore the scope stack to a value captured before an `await`.
+ *
+ * `inScope` pushes onto a *process-wide* stack and pops after its body resolves. When another
+ * harness's body runs in between (concurrent tests in one process), that pop removes the other
+ * harness's scope, not this one's — and this harness's next `tools.register()` then lands in the
+ * wrong bucket. Re-asserting the captured stack after the suspension is what makes the mock correct
+ * under interleaving, and it is scoped to the only place that actually suspends.
+ */
+export function restoreScope(stack: readonly string[]): void {
+  scopeStack = [...stack];
+}
+
+/** The live scope stack, captured by the instance that suspends so it can restore it afterwards. */
+export function currentScopeStack(): readonly string[] {
+  return scopeStack;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,56 +326,114 @@ export class MockWorkspace implements Workspace {
 // Agents
 // ---------------------------------------------------------------------------
 
+/** Re-exported so harness options can name the selection shape without importing `../types.ts`. */
+export type { AgentDefaultModelSelection };
+
 export interface MockAgentRecord {
   readonly sessionId: string;
   readonly meta: { readonly cwd?: string; readonly agentPreset?: string };
   readonly followups: UserMessage[];
   readonly scope: string;
+  /**
+   * The route the host used for the **first step after creation**, or `null` when none resolved.
+   *
+   * Deliberately a snapshot: it records what `agents.create` was given, which is what a test wants
+   * to assert about the call itself. The *live* route of the next step is
+   * {@link MockAgent.modelSelection} — that one re-reads the accessors at every turn, exactly as the
+   * host's `AgentModel.current()` does at `preStep`.
+   */
+  readonly model: MockModelSelection | null;
 }
 
+/** A resolved provider/model pair, or `null` when no source names both. */
+export type MockModelSelection = { readonly provider: string; readonly model: string };
+
 export class MockAgents implements AgentRegistry {
+  /** One record per `agents.create` call — a *new* session. */
   readonly created: MockAgentRecord[] = [];
   readonly resumed: { sessionId: string; preset?: string }[] = [];
+  /**
+   * One record per `agents.resume` call, in the same shape as {@link created}.
+   *
+   * Kept apart from `created` on purpose (g-015 att-005): the bind-resume path must be provable as
+   * "resumed, not re-created", and a shared array cannot express that difference.
+   */
+  readonly resumedRecords: MockAgentRecord[] = [];
   readonly lives = new Map<string, MockAgent>();
+
+  /**
+   * The instance this registry belongs to (set by `createHarness`).
+   *
+   * Agents it creates are tagged with it so their events reach only this instance's listeners.
+   * `undefined` means "no owner": such events go to every listener, as before the isolation fix.
+   */
+  namespace: ContextNamespace | undefined = undefined;
 
   async create(options: CreateAgentOptions): Promise<AgentHandle> {
     const sessionId = String(options.sessionId);
-    return this.materialize(sessionId, options.meta ?? {}, options.setup);
+    return this.materialize(sessionId, options.meta ?? {}, options.agentOptions, options.setup);
   }
 
   async resume(options: ResumeAgentOptions): Promise<AgentHandle> {
     const sessionId = String(options.resumeSessionId);
-    this.resumed.push({ sessionId, ...(options.agentPreset !== undefined ? { preset: options.agentPreset } : {}) });
-    return this.materialize(sessionId, {}, options.setup);
+    this.resumed.push({ sessionId });
+    // Recorded separately: `created` answers "was a *new* session minted", and a resume that landed in
+    // the same array made that question unanswerable — a test asserting "no second create" on the
+    // re-bind path could not tell a correct resume from a session-duplicating create.
+    return this.materialize(sessionId, {}, options.agentOptions, options.setup, 'resume');
   }
 
   private async materialize(
     sessionId: string,
     meta: { readonly cwd?: string; readonly agentPreset?: string },
+    agentOptions: AgentOptions | undefined,
     setup: AgentSetup | undefined,
+    via: 'create' | 'resume' = 'create',
   ): Promise<AgentHandle> {
-    const agent = new MockAgent(sessionId, meta);
+    const agent = new MockAgent(sessionId, meta, agentOptions);
+    // Events for this agent are delivered to its own instance only (see `bucketsForEvent`).
+    if (this.namespace !== undefined) {
+      bindOwner(agent, this.namespace);
+      // `emitSessionEvent` is given only an id; this is how it learns which instance owns it.
+      // A session id may exist in more than one instance (two tests reusing `fresh-session`), so the
+      // event goes to every instance that actually holds it — and to no other.
+      let owners = ownerBySessionId.get(sessionId);
+      if (owners === undefined) {
+        owners = new Set();
+        ownerBySessionId.set(sessionId, owners);
+      }
+      owners.add(this.namespace.scope);
+    }
     const scope = `agent:${sessionId}`;
     this.lives.set(sessionId, agent);
     // The agent-scoped tool view must be able to resolve this identity (grants are per Agent).
     (this.toolsFor(scope) as { bindScope?: (scope: string, agent: AgentLike) => void } | undefined)?.bindScope?.(scope, agent);
-    this.created.push({
+    (via === 'create' ? this.created : this.resumedRecords).push({
       sessionId,
       meta,
       followups: agent.followups,
       scope,
+      model: resolveMockModel(agentOptions),
     });
     if (setup !== undefined) {
       // Registration happens on the agent-scoped context: that is the whole point of the assertion
       // "unrelated sessions cannot see brick_report_brick".
       const shared = this.sharedFor(scope);
       const agentCtx = makeContext({ tools: this.toolsFor(scope), scope, ...shared });
+      // `setup` is async and therefore suspends; another harness may run its own `inScope` body in
+      // the gap and pop *its* scope instead of ours. Re-asserting the stack after the suspension
+      // keeps a concurrent `tools.register()` from landing in the wrong bucket (g-015 att-006).
+      const stackBefore = currentScopeStack();
       await inScope(scope, () => setup(agentCtx, agent));
+      restoreScope(stackBefore);
     }
     return {
       agent,
       dispose: async () => {
         this.lives.delete(sessionId);
+        // The real host tears the Agent's child context down with it; mirror that so a later
+        // `resume` of the same session id starts from a clean scope (see MockTools.disposeScope).
+        (this.toolsFor(scope) as { disposeScope?: (scope: string) => void } | undefined)?.disposeScope?.(scope);
       },
     };
   }
@@ -365,18 +470,97 @@ export class MockAgent implements AgentLike {
   readonly id: SessionId;
   readonly session: { id: SessionId; header: { cwd?: string } };
   readonly followups: UserMessage[] = [];
+  /** The `agentOptions` the Agent was created/resumed with (kept, never flattened). */
+  private readonly options: AgentOptions | undefined;
+  /** Turns that actually started. A followup only becomes a turn when the host can resolve a model. */
+  turns = 0;
+  /** The error the real host would have written into `turn/end`, when the route was missing. */
+  lastTurnError: string | null = null;
 
-  constructor(sessionId: string, meta: { readonly cwd?: string }) {
+  constructor(sessionId: string, meta: { readonly cwd?: string }, options: AgentOptions | undefined = undefined) {
     this.id = sessionId as SessionId;
     this.session = {
       id: this.id,
       header: { ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}) },
     };
+    this.options = options;
+  }
+
+  /**
+   * The route the **next step** would use — `null` when the host would refuse to start one.
+   *
+   * Read live through the accessors on every access, which is the host's own contract:
+   * `AgentModel.current()` runs at `preStep` and reads `options.provider`/`options.model` then
+   * (`dsh-agent/src/model-selection.ts`). An earlier revision of this mock resolved the route once in
+   * the constructor and stored it, which made a *snapshot* pass every assertion a live accessor
+   * would — the exact "green while broken" shape the g-015 review caught (M6).
+   */
+  get modelSelection(): MockModelSelection | null {
+    return resolveMockModel(this.options);
   }
 
   followup(message: UserMessage): void {
     this.followups.push(message);
+    // Reproduce `@deepseek-ai/dsh-agent-loop`'s `preStep` (g-015), which is what made every
+    // dispatched supervisor die on turn 1 while still looking bound:
+    //
+    //   const selection = this.model.current()      // reads the accessors *now*
+    //   if (selection === undefined) throw new Error(`agent "${this.id}" has no provider/model: ...`)
+    //
+    // The real loop contains that throw inside the driver, so `followup` itself does not throw — the
+    // turn ends with an error and the session goes idle. Mimicking *that* (not a throw here) is what
+    // lets a unit test observe the defect instead of a real deployment.
+    const selection = this.modelSelection;
+    if (selection === null) {
+      this.lastTurnError = mockNoProviderModelError(String(this.id));
+      return;
+    }
+    this.turns += 1;
+    this.lastTurnError = null;
   }
+}
+
+/** The host's exact `preStep` refusal text, so tests can match the real string. */
+export function mockNoProviderModelError(sessionId: string): string {
+  return `agent "${sessionId}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`;
+}
+
+/**
+ * `ctx.agentDefaultModel` stand-in (`@deepseek-ai/dsh-agent-default-model`).
+ *
+ * `selection` is mutable so a test can prove the orchestrator reads it through **live accessors**
+ * rather than snapshotting at bind time: changing the default after a session exists must change
+ * what the next step would use, exactly as the host's `AgentOptions` getters promise.
+ */
+export class MockAgentDefaultModel implements AgentDefaultModel {
+  selection: AgentDefaultModelSelection;
+  /** How many times the selection was read (proves accessors are not snapshotted once). */
+  reads = 0;
+
+  constructor(selection: AgentDefaultModelSelection = { provider: 'deepseek-official', model: 'deepseek-flash' }) {
+    this.selection = selection;
+  }
+
+  currentSelection(): AgentDefaultModelSelection {
+    this.reads += 1;
+    return { ...this.selection };
+  }
+}
+
+/**
+ * Resolve a route exactly like the host's `AgentModel.current()` does.
+ *
+ * The host reads `options.provider`/`options.model` — possibly through live accessors — so this calls
+ * the getters rather than reading them once at construction, and it requires **both** halves and
+ * non-blank text. Anything less is "no route", never a partial one.
+ */
+export function resolveMockModel(options: AgentOptions | undefined): MockModelSelection | null {
+  if (options === undefined) return null;
+  const provider = options.provider;
+  const model = options.model;
+  if (typeof provider !== 'string' || provider.trim() === '') return null;
+  if (typeof model !== 'string' || model.trim() === '') return null;
+  return { provider, model };
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +717,7 @@ export class MockResponse extends EventEmitter implements HttpResponseLike {
 export interface ContextParts {
   readonly tools?: ToolsService;
   readonly agents?: AgentRegistry;
+  readonly agentDefaultModel?: AgentDefaultModel;
   readonly workspaceRegistry?: WorkspaceRegistry;
   readonly systemPrompt?: SystemPromptService;
   readonly skills?: MockSkills;
@@ -543,21 +728,114 @@ export interface ContextParts {
   readonly baseUrl?: unknown;
 }
 
-const listeners = new Map<string, Set<(...args: never[]) => void>>();
+/**
+ * Plugin-level listeners, **per instance**: namespace -> event -> listeners.
+ *
+ * A context carries its namespace, so two harnesses never see each other's plugin-level events (see
+ * the note in `ctx.on`). Listeners registered on a context with no namespace live under a shared key
+ * and behave process-wide, which is what the older raw-`makeContext` call sites expect.
+ */
+const listenersByNamespace = new Map<string, Map<string, Set<(...args: never[]) => void>>>();
+
+/** The bucket a namespace-less listener registers in (kept apart from every harness). */
+const SHARED_LISTENER_NAMESPACE = '<shared>';
+
+function pluginListenerBucket(namespace: ContextNamespace | undefined, event: string): Set<(...args: never[]) => void> {
+  const key = namespace?.scope ?? SHARED_LISTENER_NAMESPACE;
+  let events = listenersByNamespace.get(key);
+  if (events === undefined) {
+    events = new Map();
+    listenersByNamespace.set(key, events);
+  }
+  let bucket = events.get(event);
+  if (bucket === undefined) {
+    bucket = new Set();
+    events.set(event, bucket);
+  }
+  return bucket;
+}
+
+/** Every plugin-level bucket registered for one event, across all live instances. */
+function allPluginListenerBuckets(event: string): Set<(...args: never[]) => void>[] {
+  const out: Set<(...args: never[]) => void>[] = [];
+  for (const events of listenersByNamespace.values()) {
+    const bucket = events.get(event);
+    if (bucket !== undefined) out.push(bucket);
+  }
+  return out;
+}
 const contextRegistry = new Map<string, ContextParts>();
-/** Per-scope waterfall listeners (e.g. `user-questions/request`), keyed by `scope::event`. */
+/**
+ * Per-scope waterfall listeners (e.g. `agent/pre-step`), keyed by `namespace::scope::event`.
+ *
+ * The namespace is part of the key because `agent:<id>` is only unique **within** one harness: two
+ * tests that reuse the session id `fresh-session` would otherwise share one `agent:...::agent/pre-step`
+ * bucket, and each harness's pre-step hook would run on the other's step.
+ */
 const scopeListeners = new Map<string, Set<(...args: unknown[]) => unknown>>();
 
-function registryKey(parts: ContextParts): string {
-  return parts.scope ?? GLOBAL_SCOPE;
+/** Whether an agent `<scope>::<event>` listener key belongs to one harness' namespace. */
+function scopeListenerKey(namespace: ContextNamespace | undefined, scope: string, event: string): string {
+  return `${namespace?.scope ?? SHARED_LISTENER_NAMESPACE}::${scope}::${event}`;
+}
+
+/**
+ * Registry key for one context.
+ *
+ * An **agent** scope keeps its bare label: `agent:<id>` is unique per session, and `MockAgents`
+ * re-registers the same key when it builds an agent context for a session. A **plugin** scope must
+ * not: every harness in the process would share the one `GLOBAL_SCOPE` row, so the second
+ * `createHarness()` silently overwrote the first one's service view and `h1.ctx.get('x')` began
+ * answering from `h2` (probe: `h1.agentDefaultModel` became `undefined` once `h2` existed).
+ *
+ * The registry exists so repeated `makeContext` calls for one scope read the *latest* parts, which
+ * models a service activating later in the same context chain. That chain is per-instance, so the
+ * key is too: each `makeContext` call with no explicit `scope` gets a fresh, caller-owned label.
+ * Reading `ctx.get()` therefore only ever sees this harness's own services.
+ */
+let anonymousScopeSeq = 0;
+
+/** Mint a scope label no other context (and no other harness) shares. */
+export function freshScopeLabel(prefix = 'plugin'): string {
+  anonymousScopeSeq += 1;
+  return `${prefix}#${anonymousScopeSeq}`;
+}
+
+/**
+ * The identity under which every context built **by one harness** registers.
+ *
+ * A plugin-level context (`parts.scope` unset) registers under {@link ContextNamespace.scope}; an
+ * agent context keeps its own `agent:<id>` label. Two harnesses never share the first one.
+ */
+export interface ContextNamespace {
+  /** Label used when the caller passes no explicit `scope` (a plugin-level context). */
+  readonly scope: string;
+}
+
+function registryKey(parts: ContextParts, namespace: ContextNamespace | undefined): string {
+  return parts.scope ?? namespace?.scope ?? freshScopeLabel();
+}
+
+/** Mint a namespace no other harness can share. The caller owns it and releases it on dispose. */
+export function newContextNamespace(): ContextNamespace {
+  return { scope: freshScopeLabel() };
+}
+
+/** Release a namespace an instance owns (called from its `dispose`). */
+export function releaseContextNamespace(namespace: ContextNamespace): void {
+  contextRegistry.delete(namespace.scope);
+  listenersByNamespace.delete(namespace.scope);
 }
 
 /**
  * Build a context. Repeated calls for the same scope return a context that reads the **latest**
  * registered parts, which is how `ctx.get(name)` behaves in cordis when a service activates later.
  */
-export function makeContext(parts: ContextParts, options: { readonly inject?: Context['inject'] } = {}): Context {
-  const key = registryKey(parts);
+export function makeContext(
+  parts: ContextParts,
+  options: { readonly inject?: Context['inject']; readonly namespace?: ContextNamespace } = {},
+): Context {
+  const key = registryKey(parts, options.namespace);
   contextRegistry.set(key, parts);
   const read = (): ContextParts => contextRegistry.get(key) ?? parts;
   /**
@@ -573,6 +851,9 @@ export function makeContext(parts: ContextParts, options: { readonly inject?: Co
     },
     get agents() {
       return read().agents;
+    },
+    get agentDefaultModel() {
+      return read().agentDefaultModel;
     },
     get workspaceRegistry() {
       return read().workspaceRegistry;
@@ -593,6 +874,8 @@ export function makeContext(parts: ContextParts, options: { readonly inject?: Co
           return current.tools;
         case 'agents':
           return current.agents;
+        case 'agentDefaultModel':
+          return current.agentDefaultModel;
         case 'workspaceRegistry':
           return current.workspaceRegistry;
         case 'systemPrompt':
@@ -611,9 +894,17 @@ export function makeContext(parts: ContextParts, options: { readonly inject?: Co
     // does not expose it.
     ...(options.inject !== undefined ? { inject: options.inject } : {}),
     on(event: string, listener: (...args: never[]) => void) {
-      const scope = read().scope ?? GLOBAL_SCOPE;
-      if (scope !== GLOBAL_SCOPE) {
-        const key = `${scope}::${event}`;
+      // An agent context listens on its own scope key; a plugin-level one on its instance's bucket.
+      //
+      // In a real host every plugin is a fiber on one loader tree, so a plugin-level listener
+      // observes the whole tree. Two *instances* in one process are not one tree, though: they are
+      // two independent worlds that happen to share a module. Delivering one instance's event to
+      // another instance's listener made a concurrent test see a `tools/result` from a test that
+      // reused the same session id (`pre-step-activation` double-notice, `prompt` sub-supervisor
+      // approvals). Bucketing per instance is what keeps the two worlds apart.
+      const scope = read().scope;
+      if (scope !== undefined) {
+        const key = scopeListenerKey(options.namespace, scope, event);
         let bucket = scopeListeners.get(key);
         if (bucket === undefined) {
           bucket = new Set();
@@ -624,25 +915,69 @@ export function makeContext(parts: ContextParts, options: { readonly inject?: Co
           bucket?.delete(listener as unknown as (...args: unknown[]) => unknown);
         };
       }
-      let bucket = listeners.get(event);
-      if (bucket === undefined) {
-        bucket = new Set();
-        listeners.set(event, bucket);
-      }
+      const bucket = pluginListenerBucket(options.namespace, event);
       bucket.add(listener);
       return () => {
-        bucket?.delete(listener);
+        bucket.delete(listener);
       };
     },
   };
+  if (options.namespace !== undefined) bindOwner(ctx, options.namespace);
   return ctx;
 }
 
-/** Deliver one `session/event` to every registered listener (the host's own notification path). */
+/**
+ * Which instance owns each `AgentLike` / `Context` mock, so an emit reaches only that world.
+ *
+ * The host has one loader tree, so `emitSessionEvent` there reaches every plugin. Two harnesses in
+ * one process are two trees that merely share a module: a listener must not observe an event from an
+ * agent it does not own. Keyed by object identity, so a stand-in with the same session id in another
+ * harness is correctly a *different* owner.
+ */
+const ownerByObject = new WeakMap<object, string>();
+
+/** Record which instance owns an agent (called when a context or agent is built). */
+export function bindOwner(target: object, namespace: ContextNamespace): void {
+  ownerByObject.set(target, namespace.scope);
+}
+
+/**
+ * Buckets one emit should reach: the emitting object's owner, or every bucket when the emitter has
+ * no recorded owner (a raw context or hand-built agent: it belongs to no harness, so it is treated
+ * as process-wide exactly as before this fix).
+ */
+function isSet<T>(value: T | undefined): value is NonNullable<T> {
+  return value !== undefined;
+}
+
+function bucketsForEvent(event: string, emitter: object | undefined): Set<(...args: never[]) => void>[] {
+  const owner = emitter === undefined ? undefined : ownerByObject.get(emitter);
+  if (owner === undefined) return allPluginListenerBuckets(event);
+  const bucket = listenersByNamespace.get(owner)?.get(event);
+  return bucket === undefined ? [] : [bucket];
+}
+
+/**
+ * Session id -> the instance whose `MockAgents` actually holds that session.
+ *
+ * `emitSessionEvent` is called with a plain `{ id }`, which names no owner. The right owner is
+ * unambiguous in a real host (one process, one session table) but not here, where two harnesses may
+ * both know a `fresh-session`. Resolving through the registry that holds the session is what keeps
+ * `session/event` from activating another instance's agent.
+ */
+const ownerBySessionId = new Map<string, Set<string>>();
+
+/** Deliver one `session/event` to the listeners belonging to the session's instance. */
 export function emitSessionEvent(session: { id: string }, event: { type: string; data?: Record<string, unknown> }): void {
-  const bucket = listeners.get('session/event');
-  if (bucket === undefined) return;
-  for (const listener of [...bucket]) (listener as unknown as (s: unknown, e: unknown) => void)(session, event);
+  const id = typeof session?.id === 'string' ? session.id : undefined;
+  const owners = id === undefined ? undefined : ownerBySessionId.get(id);
+  const buckets =
+    owners === undefined
+      ? allPluginListenerBuckets('session/event')
+      : [...owners].map((name) => listenersByNamespace.get(name)?.get('session/event')).filter(isSet);
+  for (const bucket of buckets) {
+    for (const listener of [...bucket]) (listener as unknown as (s: unknown, e: unknown) => void)(session, event);
+  }
 }
 
 /**
@@ -656,36 +991,50 @@ export function emitToolResult(
   exec: { readonly callId?: string; readonly name: string; readonly arguments?: unknown; readonly agent?: AgentLike },
   result: unknown,
 ): void {
-  const bucket = listeners.get('tools/result');
-  if (bucket === undefined) return;
   const execution = {
     callId: exec.callId ?? 'call-test',
     name: exec.name,
     arguments: exec.arguments ?? {},
     ...(exec.agent !== undefined ? { agent: exec.agent } : {}),
   };
-  for (const listener of [...bucket]) (listener as unknown as (e: unknown, r: unknown) => void)(execution, result);
+  for (const bucket of bucketsForEvent('tools/result', exec.agent)) {
+    for (const listener of [...bucket]) (listener as unknown as (e: unknown, r: unknown) => void)(execution, result);
+  }
 }
 
-/** Deliver one `agent/created` to every registered listener (resume/restore path). */
+/** Deliver one `agent/created` to the listeners belonging to the agent's instance. */
 export function emitAgentCreated(agent: AgentLike): void {
-  const bucket = listeners.get('agent/created');
-  if (bucket === undefined) return;
-  for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, source: 'startup' });
+  for (const bucket of bucketsForEvent('agent/created', agent)) {
+    for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, source: 'startup' });
+  }
 }
 
-/** Deliver one `agent/disposed` to every registered listener. */
+/** Deliver one `agent/disposed` to the listeners belonging to the agent's instance. */
 export function emitAgentDisposed(agent: AgentLike): void {
-  const bucket = listeners.get('agent/disposed');
-  if (bucket === undefined) return;
-  for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent });
+  for (const bucket of bucketsForEvent('agent/disposed', agent)) {
+    for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent });
+  }
 }
 
-/** Reset all module-level mock state (tests run in one process). */
+/**
+ * Reset all module-level mock state.
+ *
+ * Kept for suites that own the process and deliberately want a clean world (raw mock state is what
+ * they assert against). It is **not** how harnesses isolate themselves: clearing other instances'
+ * registrations mid-flight is precisely the cross-contamination this module now avoids by giving
+ * every instance its own {@link ContextNamespace}.
+ */
 export function resetMockHost(): void {
-  listeners.clear();
-  contextRegistry.clear();
-  scopeListeners.clear();
+  // Only the namespace-less buckets. Instances own theirs (and release them on dispose), so a reset
+  // here cannot silence a live harness that is simply running concurrently — that wipe was itself
+  // a source of cross-test failures once two fixtures were legitimately alive at the same time.
+  listenersByNamespace.delete(SHARED_LISTENER_NAMESPACE);
+  for (const [key, parts] of contextRegistry) {
+    if (parts.scope === undefined) contextRegistry.delete(key);
+  }
+  for (const key of [...scopeListeners.keys()]) {
+    if (key.startsWith(`${SHARED_LISTENER_NAMESPACE}::`)) scopeListeners.delete(key);
+  }
   scopeStack = [GLOBAL_SCOPE];
 }
 
@@ -705,9 +1054,31 @@ export async function emitScopedWaterfall(
   request: unknown,
   fallback: () => unknown = () => undefined,
 ): Promise<unknown> {
+  // Resolve the emitting instance from the agent the request carries, so a harness' scoped listener
+  // only runs for its own agents. `undefined` (an unowned request) keeps the old process-wide reach.
+  const emitter =
+    typeof request === 'object' && request !== null ? (request as { readonly agent?: object }).agent : undefined;
+  const owner = emitter === undefined ? undefined : ownerByObject.get(emitter);
+  const scopedBuckets: Set<(...args: unknown[]) => unknown>[] = [];
+  for (const [key, bucket] of scopeListeners) {
+    // Key shape: `<namespace>::<scope>::<event>`. Split from the right so a scope containing `::`
+    // cannot confuse the match.
+    const suffix = `::${scope}::${event}`;
+    if (!key.endsWith(suffix)) continue;
+    const keyNamespace = key.slice(0, key.length - suffix.length);
+    // An owned request only sees its own harness' buckets; an unowned one keeps the old reach.
+    if (owner !== undefined && keyNamespace !== owner) continue;
+    scopedBuckets.push(bucket);
+  }
   const chain = [
-    ...(listeners.get(event) ?? []),
-    ...(scopeListeners.get(`${scope}::${event}`) ?? []),
+    // Only the emitting instance's plugin-level listeners. The previous `allPluginListenerBuckets`
+    // here was the last cross-instance leak: one harness' `agent/pre-step` reached every harness'
+    // activation listener, so a single gesture produced one notice per live harness (observed: one
+    // agent, one message id, four pushes, four distinct registries). An unowned request keeps the
+    // process-wide reach.
+    ...(owner === undefined ? allPluginListenerBuckets(event) : [listenersByNamespace.get(owner)?.get(event)].filter(isSet))
+      .flatMap((bucket) => [...bucket]),
+    ...scopedBuckets.flatMap((bucket) => [...bucket]),
   ] as ((request: unknown, next: () => Promise<unknown>) => unknown)[];
   let index = 0;
   const next = async (): Promise<unknown> => {

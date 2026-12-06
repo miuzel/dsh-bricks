@@ -28,6 +28,44 @@ PROMPTS_SRC="$REPO_ROOT/prompts"
 SCRIPT_TEMPLATES_SRC="$REPO_ROOT/core/script-templates"
 SCRIPT_TEMPLATES_DIST="$DIST/script-templates"
 
+# ── 发布互斥锁（g-015 att-007）────────────────────────────────────────────────────────
+#
+# build-host.sh 与 build-client.sh 写的是**同一个** dist/（各自负责一部分条目），而两者的发布段都是
+# 读-改-写：读 dist/ 现状 → 交换产物 → 陈旧清理 → 对账。两个进程交错执行时，一方的中间态会被另一方
+# 当成真实现状（评审实测 `mv: cannot stat '.../dist/cordis.patch.yml'`，采样器抓到
+# `missing:["dist/client.js"]` 真空窗）。
+#
+# 锁是 `flock` 在仓库根的**同一个锁文件**上，两个脚本共用，因此「交换产物 → 清理 → 对账」这一整段
+# 对两个半边都是原子的。选 flock 而不是「普通锁文件是否存在」：flock 的锁附着在打开的 fd 上，进程
+# 退出（含 SIGKILL）内核即释放，不会出现「上次被 KILL 留下锁文件，之后所有构建永久卡死」。锁文件本身
+# 常驻、只当 inode 用，不表示持锁状态；`.dist.lock` 已在 .gitignore。
+#
+# 加锁只解决「两个写者交错」；读者仍可能撞见单个写者的中间态，那由 publish-dist.mjs 的整树原子
+# 交换解决（读者至多看到 dist/ 瞬时不在，绝不会看到「少几个条目」）。
+#
+# 只串行化发布段，不串行化构建段：esbuild 打包最慢，放锁外面，两个进程可以并行编译。
+DIST_LOCK="$REPO_ROOT/.dist.lock"
+_nonce="$$.$RANDOM"
+acquire_dist_lock() {
+  # 锁附着在 9 号 fd 上，脚本退出时内核释放它（含 SIGKILL）。本脚本不再显式解锁：发布段跑到
+  # 脚本结束，让 EXIT 来处理反而少一条「忘了解锁」的路径。
+  exec 9>>"$DIST_LOCK"
+  if ! flock 9; then
+    echo "❌ 无法获取 dist 发布锁（$DIST_LOCK）。" >&2
+    exit 1
+  fi
+  # 记录持有者，纯诊断用（绝不据此判断是否持锁）。
+  printf '%s %s\n' "$$" "$(date +%s)" > "$REPO_ROOT/.dist.lock.owner.$_nonce" 2>/dev/null || true
+}
+STAGE_ROOT=""
+ROOT_LEVEL_SCRATCH=""
+cleanup_all() {
+  [ -n "$STAGE_ROOT" ] && rm -rf "$STAGE_ROOT"
+  [ -n "$ROOT_LEVEL_SCRATCH" ] && rm -rf "$ROOT_LEVEL_SCRATCH"
+  rm -f "$REPO_ROOT/.dist.lock.owner.$_nonce"
+}
+trap cleanup_all EXIT
+
 CHECK_ONLY=0
 if [ "${1:-}" = "--check" ]; then CHECK_ONLY=1; fi
 
@@ -41,12 +79,15 @@ fi
 # 用同一份 esbuild 配置把源码打进内存并与 dist/host.js 逐字节比较：源码改过而没重建 ⇒ 判红。
 # 这对「提交了源码但忘了重建产物」这类事故是唯一可靠的守卫（比较 mtime 会被 checkout 打乱）。
 if [ "$CHECK_ONLY" = "1" ]; then
+  # --check 也在锁内读：否则并发发布会让它读到「rename 到一半」的 dist/ 并误报陈旧（g-015 att-007）。
+  acquire_dist_lock
   if [ ! -f "$HOST_BUNDLE" ]; then
     echo "❌ dist/host.js 不存在；请运行 bash scripts/build-host.sh" >&2
     exit 1
   fi
   TMP_OUT="$(mktemp "$REPO_ROOT/.host-check.XXXXXX.js")"
-  trap 'rm -f "$TMP_OUT"' EXIT
+  trap 'rm -f "$TMP_OUT"; cleanup_all' EXIT
+  ROOT_LEVEL_SCRATCH="$TMP_OUT"
   "$ESBUILD" host/index.ts --bundle --platform=node --format=esm --target=node22 \
     --packages=external --legal-comments=none --log-level=warning --outfile="$TMP_OUT" >/dev/null
   if ! cmp -s "$TMP_OUT" "$HOST_BUNDLE"; then
@@ -70,8 +111,6 @@ if [ "$CHECK_ONLY" = "1" ]; then
 fi
 
 STAGE_ROOT="$(mktemp -d "$REPO_ROOT/.dist-stage.XXXXXX")"
-cleanup() { rm -rf "$STAGE_ROOT"; }
-trap cleanup EXIT
 
 echo "=== dsh-bricks host 构建 ==="
 echo "暂存目录：${STAGE_ROOT#"$REPO_ROOT"/}（发布前 dist/ 保持不变）"
@@ -143,19 +182,73 @@ node -e '
 ' "$STAGE_ROOT/package.json"
 cp "$REPO_ROOT/cordis.patch.yml" "$STAGE_ROOT/cordis.patch.yml"
 
-# 原子切换：一次 rename 完成，读者要么看到完整旧树，要么看到完整新树。
-if [ -e "$DIST" ]; then
-  OLD="$REPO_ROOT/dist.prev.$$"
-  mv "$DIST" "$OLD"
-  if ! mv "$STAGE_ROOT" "$DIST"; then
-    # 第二次 rename 失败 ⇒ 回滚，恢复逐字节完好的旧树，绝不留下「dist 不存在」。
-    mv "$OLD" "$DIST"
-    echo "❌ 发布失败：已回滚为旧 dist/。" >&2
-    exit 1
-  fi
-  rm -rf "$OLD"
-else
-  mv "$STAGE_ROOT" "$DIST"
+# ── 发布：整树原子交换（scripts/publish-dist.mjs）────────────────────────────────────────
+#
+# 历史教训（缺陷 E 与 g-015 att-006 两轮）：旧实现 `mv "$DIST" dist.prev.$$` 后 `mv 暂存 dist/` 会把
+# 整个 dist/ 换掉，dist/client.js ——由 build-client.sh 产出、与本次构建无关的另一个半边——被一并
+# 丢弃，而脚本退出码是 0、`git status` 也看不见（dist/ 被 .gitignore 忽略），下一次
+# `build-client.sh --check` 才报「不存在」；因为 host 套件会调用本脚本，**跑测试就删掉构建产物**。
+# 于是改成逐条目 rename。逐条目 rename 保住了 client.js，却又让读者能看见「半个 dist/」：2ms 采样器
+# 抓到 `missing:["host.js"]`、`missing:["cordis.patch.yml"]`（g-015 att-007 实测）。
+#
+# 现在：先完整物化下一棵树（本半边的产物 + 以硬链接保留的另一半条目），再用两次连续 rename 换树。
+# POSIX rename 原子，因此读者至多看到「整个 dist/ 瞬时不在」（两次 syscall 之间），绝不会看到
+# 「少几个条目」。持共享锁的读者连那一下都看不到。实现与不变量见 scripts/publish-dist.mjs。
+#
+# 哪些 dist 顶层条目属于客户端半边、绝不能丢：
+#   * client.js —— build-client.sh 的产物；
+#   * package.json —— 两个半边共用的发布清单（宿主占有的键以本次为准，其余键保留，见下）。
+# 其余一切顶层条目（host.js、prompts/、script-templates/、cordis.patch.yml，以及任何陈旧残留）
+# 都归宿主半边负责：不在本次产物集合里的一律不进新树（= 被清掉）。
+CLIENT_OWNED="client.js package.json"
+
+# package.json 是**两个半边共用**的发布清单：build-client.sh 已经把 client 导出写了进去。
+# 整份覆盖会悄悄抹掉那部分，所以这里做**黑名单式**合并：宿主占有的键以本次为准，其余键
+# （含将来 build-client.sh 新写进来的第三类共享键）一律保留 prev 的值。
+# 旧写法是白名单（只保留 exports/dsh 两键），后果是 build-client 以后再写任何别的共享键都会
+# 被**静默丢弃**——而这份清单是 plugin_manager 读的发布形态清单，丢键等于装出来的包少东西。
+if [ -f "$DIST/package.json" ]; then
+  node -e '
+    const fs = require("fs");
+    const [staged, live] = process.argv.slice(1);
+    const next = JSON.parse(fs.readFileSync(staged, "utf8"));
+    const prev = JSON.parse(fs.readFileSync(live, "utf8"));
+    // 宿主半边负责的键。exports/dsh 这两个对象键额外做浅合并（两边各写一部分子键）。
+    const HOST_OWNED = ["main", "files", "scripts", "devDependencies"];
+    const merged = { ...prev, ...next };
+    for (const key of ["exports", "dsh"]) {
+      if (prev[key] !== undefined) merged[key] = { ...(next[key] ?? {}), ...prev[key] };
+    }
+    for (const key of HOST_OWNED) {
+      if (next[key] !== undefined) merged[key] = next[key];
+    }
+    fs.writeFileSync(staged, JSON.stringify(merged, null, 2) + "\n");
+  ' "$STAGE_ROOT/package.json" "$DIST/package.json"
+fi
+
+# 本次产物的**条目名集合**：发布后 dist/ 的宿主侧条目必须与它**相等**（不多不少）。
+# 这是「集合替换」承诺的唯一真源：新增宿主产物无需改脚本；任何不属于本次产物的旧条目都进不了新树。
+# 逗号分隔（条目名里不含逗号/换行：它们都是本脚本自己生成的名字），直接作为 --expect 的形参。
+STAGED_ENTRIES="$(ls -A "$STAGE_ROOT" | LC_ALL=C sort | paste -sd, -)"
+
+# 故障注入钩子（仅测试用；评审注记 N4）：后置对账的「少文件」方向正常路径不可达，用一个只在调用方
+# 显式指定时才生效的删除点，让测试能在交换前制造「产物缺失」并证明对账会独立判红。
+_LOSS_ARGS=()
+if [ -n "${DSH_BRICKS_INJECT_PUBLISH_LOSS:-}" ]; then
+  _LOSS_ARGS=(--inject-loss="$DSH_BRICKS_INJECT_PUBLISH_LOSS")
+fi
+
+# 发布段：构建（esbuild + 资产拷贝 + 暂存对账）已在上面全部完成，不占锁；只有「换掉 dist/」这一段
+# 需要独占。锁由 publish-dist.mjs 用 flock 自己取（--lock=-x），进程退出内核即释放。
+# `--keep` 是逗号列表（条目名里不含逗号）；`CLIENT_OWNED` 是空格列表，这里转换。
+_KEEP_LIST=""
+for owned in $CLIENT_OWNED; do _KEEP_LIST="${_KEEP_LIST:+$_KEEP_LIST,}$owned"; done
+
+if ! node "$REPO_ROOT/scripts/publish-dist.mjs" \
+  --dist="$DIST" --stage="$STAGE_ROOT" --lock=-x \
+  --keep="$_KEEP_LIST" --expect="$STAGED_ENTRIES" "${_LOSS_ARGS[@]}"; then
+  echo "❌ 发布失败：dist/ 保持为发布前的完整状态。" >&2
+  exit 1
 fi
 
 echo ""

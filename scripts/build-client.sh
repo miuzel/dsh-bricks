@@ -24,6 +24,26 @@ cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
 STAMP='// ⚠️ GENERATED FILE — DO NOT EDIT DIRECTLY (source: client/, build: scripts/build-client.sh)'
 
+# ── dist/ 发布互斥锁（与 scripts/build-host.sh 共用同一个锁文件）────────────────────────
+#
+# Both halves write the same `dist/`: this script swaps `client.js` and rewrites `dist/package.json`,
+# while `build-host.sh` renames every host-side entry and deletes anything that is not in its staged
+# set. Run concurrently they corrupt each other: review observed `mv: cannot stat 'dist/cordis.patch.yml'`
+# (a rename source taken by the other process) and `dist/client.js` disappearing from the live tree
+# (host-side cleanup deleting what the client half had just published).
+#
+# `flock` on one shared lock file makes "build → publish → manifest merge" atomic per process. The
+# lock lives on an open fd, so the kernel releases it when this process exits — including SIGKILL —
+# and a leftover lock file can never wedge the next build. `.dist.lock` is gitignored.
+DIST_LOCK="$REPO_ROOT/.dist.lock"
+acquire_dist_lock() {
+  exec 9>>"$DIST_LOCK"
+  if ! flock 9; then
+    echo "❌ 无法获取 dist 发布锁（$DIST_LOCK）。" >&2
+    exit 1
+  fi
+}
+
 ESBUILD="$REPO_ROOT/node_modules/.bin/esbuild"
 if [ ! -x "$ESBUILD" ]; then
   echo "❌ esbuild 未安装：请先 npm install（devDependency esbuild）。" >&2
@@ -81,6 +101,9 @@ check_redlines() {
 }
 
 if [ "${1:-}" = "--check" ]; then
+  # Locked for the same reason as in build-host.sh: a concurrent publish would otherwise let this see
+  # a half-swapped `dist/client.js` and report a false staleness.
+  acquire_dist_lock
   if [ ! -f "$REPO_ROOT/dist/client.js" ]; then
     echo "❌ dist/client.js 不存在；请运行 bash scripts/build-client.sh" >&2
     exit 1
@@ -109,25 +132,25 @@ write_registration "$STAGE/inner.js" "$STAGE/client.js"
 check_redlines "$STAGE/client.js"
 
 echo "--- 步骤 3/3：原子发布到 dist/client.js 并纳入 client 导出 ---"
+# Publish section. `dist/` is shared with the host half, so this goes through the same atomic
+# directory swap as `build-host.sh` (see scripts/publish-dist.mjs) under the same exclusive `flock`:
+#   * the host-side entries are carried over via hard links (`--keep`), never rebuilt or dropped;
+#   * `dist/package.json` is merged *first* and travels in the same swap, so a reader never sees the
+#     new client.js paired with the manifest that does not export it;
+#   * the post-publish set check covers the client-owned entries too, so a publish that lost
+#     `client.js` or the manifest fails loudly instead of leaving a broken profile.
 mkdir -p "$REPO_ROOT/dist"
-if [ -f "$REPO_ROOT/dist/client.js" ]; then
-  OLD="$REPO_ROOT/dist/.client.prev.$$"
-  mv "$REPO_ROOT/dist/client.js" "$OLD"
-  if ! mv "$STAGE/client.js" "$REPO_ROOT/dist/client.js"; then
-    mv "$OLD" "$REPO_ROOT/dist/client.js"
-    echo "❌ 发布失败：已回滚为旧 dist/client.js" >&2
-    exit 1
-  fi
-  rm -f "$OLD"
-else
-  mv "$STAGE/client.js" "$REPO_ROOT/dist/client.js"
-fi
+# `inner.js` is the esbuild intermediate; only the wrapped registration ships.
+rm -f "$STAGE/inner.js"
 
-# dist/package.json 是 `plugin_manager install_bundle` 读取的**发布形态**清单：client 半边的导出与
-# dsh.client 声明必须出现在这里，否则 profile 看不到 dist/client.js（宿主侧 host.js 仍可用）。
-# exports 是**封闭集合**（不在表内的子路径不可解析），且 cordis 以 `bundle.patch` 指向的文件作为
-# 本 bundle 的 patch 层插入，因此这里同时显式导出 `./dist/cordis.patch.yml`。
+# dist/package.json is the **release manifest** `plugin_manager install_bundle` reads: the client half's
+# export and the `dsh.client` declaration must appear there, or the profile cannot see dist/client.js
+# (the host half keeps working). `exports` is a **closed set** (any subpath not listed is unresolvable),
+# and cordis inserts this bundle's patch layer at whatever `bundle.patch` points at, so `cordis.patch.yml`
+# is exported explicitly as well.
+CLIENT_MANIFEST_NOTE=""
 if [ -f "$REPO_ROOT/dist/package.json" ]; then
+  cp "$REPO_ROOT/dist/package.json" "$STAGE/package.json"
   node -e '
     const fs = require("fs");
     const f = process.argv[1];
@@ -146,11 +169,45 @@ if [ -f "$REPO_ROOT/dist/package.json" ]; then
     pkg.dsh = pkg.dsh || {};
     pkg.dsh.client = { platform: "web", inject: ["@deepseek-ai/dsh-client-ui-sidebar-right"] };
     fs.writeFileSync(f, JSON.stringify(pkg, null, 2) + "\n");
-  ' "$REPO_ROOT/dist/package.json"
-  echo "  dist/package.json  已纳入 client 导出"
+  ' "$STAGE/package.json"
+  CLIENT_MANIFEST_NOTE="dist/package.json  已纳入 client 导出"
 else
+  # No manifest yet (build-host.sh has not run): publish the bundle alone; the host build will create
+  # the manifest, and the client build re-adds its exports on its next run.
   echo "⚠️  dist/package.json 不存在（先运行 bash scripts/build-host.sh 生成发布形态清单）" >&2
 fi
+
+# Which dist top-level entries must survive untouched (the host half's product) and which this publish
+# must have produced. Everything else on the host side is *not* carried into the new tree — that is the
+# set-replacement half of the contract: a bundle this publish did not emit must not stay live.
+# `client.js` is always this publish's product; the manifest only travels when one exists.
+CLIENT_OWNED="client.js"
+if [ -f "$STAGE/package.json" ]; then CLIENT_OWNED="client.js package.json"; fi
+
+# Comma lists for the publisher. `--keep`: entries that must survive untouched (this half's own
+# product plus the host half's live entries). `--expect`: the complete host-side set afterwards —
+# anything else on the host side is *not* carried into the new tree, which is the set-replacement half
+# of the contract (a bundle this publish did not emit must not stay live).
+ACKEEP=""
+ACEXPECT=""
+for name in $CLIENT_OWNED; do
+  ACKEEP="${ACKEEP:+$ACKEEP,}$name"
+  ACEXPECT="${ACEXPECT:+$ACEXPECT,}$name"
+done
+for name in host.js prompts script-templates cordis.patch.yml; do
+  if [ -e "$REPO_ROOT/dist/$name" ]; then
+    ACKEEP="${ACKEEP:+$ACKEEP,}$name"
+    ACEXPECT="${ACEXPECT:+$ACEXPECT,}$name"
+  fi
+done
+
+if ! node "$REPO_ROOT/scripts/publish-dist.mjs" \
+  --dist="$REPO_ROOT/dist" --stage="$STAGE" --lock=-x \
+  --keep="$ACKEEP" --expect="$ACEXPECT"; then
+  echo "❌ 发布失败：dist/ 保持为发布前的完整状态。" >&2
+  exit 1
+fi
+if [ -n "$CLIENT_MANIFEST_NOTE" ]; then echo "  $CLIENT_MANIFEST_NOTE"; fi
 
 echo ""
 echo "=== 构建完成 ==="

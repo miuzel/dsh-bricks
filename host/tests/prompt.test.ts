@@ -11,11 +11,15 @@
  */
 
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
+import { copyRepo, removeCopies } from './repo-copy.ts';
+
+// The build-staleness case works in a scratch copy; clean it up with the suite.
+after(removeCopies);
 import { GLOBAL_SCOPE } from './mock-host.ts';
 import { GUIDE_HINT_SECTION, MASTER_SKILL_NAME, SITUATION_CONTEXT, loadPromptAssets, renderSituation } from '../prompt.ts';
 
@@ -227,12 +231,17 @@ describe('dsh-bricks-master skill', () => {
 
 describe('build artifacts', () => {
   it('the built dist/host.js exposes the cordis contract (named exports only)', () => {
-    // Build first so this test is meaningful in a fresh checkout; it is cheap (~100ms).
-    execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
+    // Runs in its **own copy of the repo** (g-015 att-007). This case builds and then imports
+    // `dist/host.js`; against the real tree it would race every other build in the suite (two
+    // concurrent `node --test host/tests/prompt.test.ts` failed 4 of 5 rounds with
+    // `mv: cannot stat '.../dist/cordis.patch.yml'`). Nothing here depends on the repository's own
+    // `dist/`, so the real one is never touched.
+    const dir = copyRepo();
+    execFileSync('bash', [join('scripts', 'build-host.sh')], { cwd: dir, stdio: 'pipe' });
     const out = execFileSync(
       'node',
       ['-e', "import('./dist/host.js').then(m=>console.log(JSON.stringify({name:m.name,inject:m.inject,apply:typeof m.apply,hasDefault:m.default!==undefined})))"],
-      { cwd: process.cwd(), encoding: 'utf8' },
+      { cwd: dir, encoding: 'utf8' },
     );
     const info = JSON.parse(out.trim()) as { name: string; inject: string[]; apply: string; hasDefault: boolean };
     assert.equal(info.name, 'dsh-bricks-host');
@@ -242,42 +251,50 @@ describe('build artifacts', () => {
   });
 
   it('the build is reproducible: building twice yields a byte-identical bundle', () => {
-    const first = execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
-    assert.ok(first.length >= 0);
-    const read = (): string => execFileSync('cat', ['dist/host.js'], { cwd: process.cwd(), encoding: 'utf8' });
+    // Same reason as above: two builds that publish into the *real* `dist/` would interleave with any
+    // other build running in this suite and read each other's output. A private copy makes the
+    // assertion mean what it says — *these two* builds are byte-identical.
+    const dir = copyRepo();
+    const build = (): void => {
+      execFileSync('bash', [join('scripts', 'build-host.sh')], { cwd: dir, stdio: 'pipe' });
+    };
+    const read = (): string => execFileSync('cat', [join('dist', 'host.js')], { cwd: dir, encoding: 'utf8' });
+    build();
     const a = read();
-    execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
+    build();
     const b = read();
     assert.equal(a, b, 'two consecutive builds must produce identical bytes');
   });
 
   it('--check passes on a fresh build and fails after source changes', () => {
-    execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
-    execFileSync('bash', ['scripts/build-host.sh', '--check'], { cwd: process.cwd(), stdio: 'pipe' });
+    // Runs in its **own copy of the repo**: while a probe asset exists, any other test's
+    // `build-host.sh` would publish it into the shared `dist/`, and a concurrent `--check` would then
+    // see a stale artifact. Node runs test files in parallel, so the real `dist/` is not a safe
+    // fixture for a test that deliberately makes the source tree dirty (g-015 att-006).
+    const dir = copyRepo();
+    const build = (): void => {
+      execFileSync('bash', [join('scripts', 'build-host.sh')], { cwd: dir, stdio: 'pipe' });
+    };
+    build();
+    execFileSync('bash', [join('scripts', 'build-host.sh'), '--check'], { cwd: dir, stdio: 'pipe' });
 
-    // Touch a source file (not committed) and confirm staleness is detected, then rebuild.
-    const probe = join(process.cwd(), 'host', '__freshness_probe.ts');
-    writeFileSync(probe, 'export const probe = 1;\n', 'utf8');
+    // A prompt asset added after the build is what `--check` treats as staleness.
+    const promptFile = join(dir, 'prompts', '__probe.md');
+    mkdirSync(join(dir, 'prompts'), { recursive: true });
+    writeFileSync(promptFile, '# probe\n', 'utf8');
     try {
-      // An unimported file does not change the bundle, so instead verify prompt-asset staleness,
-      // which --check also covers.
-      const promptFile = join(process.cwd(), 'prompts', '__probe.md');
-      mkdirSync(join(process.cwd(), 'prompts'), { recursive: true });
-      writeFileSync(promptFile, '# probe\n', 'utf8');
+      let failed = false;
       try {
-        let failed = false;
-        try {
-          execFileSync('bash', ['scripts/build-host.sh', '--check'], { cwd: process.cwd(), stdio: 'pipe' });
-        } catch {
-          failed = true;
-        }
-        assert.equal(failed, true, '--check must fail when dist/prompts is stale');
-      } finally {
-        execFileSync('rm', ['-f', promptFile]);
+        execFileSync('bash', [join('scripts', 'build-host.sh'), '--check'], { cwd: dir, stdio: 'pipe' });
+      } catch {
+        failed = true;
       }
+      assert.equal(failed, true, '--check must fail when dist/prompts is stale');
     } finally {
-      execFileSync('rm', ['-f', probe]);
-      execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
+      execFileSync('rm', ['-f', promptFile]);
     }
+    // And it goes green again once the tree is clean and rebuilt.
+    build();
+    execFileSync('bash', [join('scripts', 'build-host.sh'), '--check'], { cwd: dir, stdio: 'pipe' });
   });
 });

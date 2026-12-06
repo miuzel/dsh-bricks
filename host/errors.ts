@@ -57,6 +57,7 @@ export type HostErrorCode =
   | 'WEB_SERVER_UNAVAILABLE'
   | 'HOST_CAPABILITY_MISSING'
   | 'HOST_WORKSPACE_UNRESOLVED'
+  | 'MODEL_SELECTION_UNAVAILABLE'
   | 'TOOL_NOT_ACTIVATED'
   | 'BAD_JSON';
 
@@ -69,6 +70,9 @@ const HOST_STATUS_BY_CODE: Readonly<Record<HostErrorCode, number>> = {
   HOST_CAPABILITY_MISSING: 501,
   // No workspace context means the request is refused, not that the server is broken.
   HOST_WORKSPACE_UNRESOLVED: 409,
+  // The profile cannot name a model: a state the operator must fix, discovered before any session
+  // is created. 409 (project/deploy state), not 400 (the request was well-formed).
+  MODEL_SELECTION_UNAVAILABLE: 409,
   // A tool nobody was granted is a refusal of authority, not a missing server capability.
   TOOL_NOT_ACTIVATED: 403,
   BAD_JSON: 400,
@@ -89,6 +93,81 @@ export class HostError extends Error {
 
 export function isHostError(value: unknown): value is HostError {
   return value instanceof HostError;
+}
+
+// ---------------------------------------------------------------------------
+// Host (English, upstream) error -> readable, actionable message
+// ---------------------------------------------------------------------------
+
+/**
+ * One known upstream failure: what it means, why it is fatal, and what the operator can do.
+ *
+ * `message` is **human-only**: it says what happened and what to do, and never carries the upstream
+ * text. The upstream text is still preserved — in {@link HostErrorTranslation.upstream}, which the
+ * error body exposes as `details.upstream` — so nothing is lost for diagnosis, but a Master reading
+ * `message` never meets `` agent "..." has no provider/model `` or a gateway
+ * `[{"code":"custom","path":["next-turn",0]}]`, neither of which tells them what to change.
+ */
+export interface HostErrorTranslation {
+  /** Stable, human-facing category (not passed to the model as a `code`). */
+  readonly kind: 'model-selection' | 'session-corrupt';
+  /** Readable sentence for the user; contains no upstream/gateway text. */
+  readonly message: string;
+  /** Concrete next step for the operator / Master. */
+  readonly hint: string;
+  /** The original upstream text, byte for byte. Exposed as `details.upstream`. */
+  readonly upstream: string;
+}
+
+/** `` agent "<id>" has no provider/model: ... `` — the loop's `preStep` refusal. */
+const NO_PROVIDER_MODEL = /has no provider\/model/i;
+/**
+ * A stored session that fails projection/restore (`dsh-session-query`).
+ *
+ * Two shapes reach us: the plain `failed to project session "<id>": ...` and the gateway's
+ * wrap-around-`Invalid input` variety, where a JSON array such as
+ * `[{"code":"custom","path":["next-turn",0],"message":"Invalid input"}]` is the *cause*. The second
+ * shape is what the UI shows verbatim today, so it is matched on its own too.
+ */
+const SESSION_CORRUPT = /failed to project session|is corrupt|"path":\s*\["next-turn"/i;
+
+/**
+ * Translate a known upstream host failure into readable text.
+ *
+ * Returns `null` for everything else: unknown errors keep their original message (see
+ * {@link toHostErrorBody}) rather than being force-fitted into this table.
+ */
+export function translateHostError(error: unknown): HostErrorTranslation | null {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : null;
+  if (message === null) return null;
+
+  if (NO_PROVIDER_MODEL.test(message)) {
+    return {
+      kind: 'model-selection',
+      message:
+        'The supervisor session was created without a model route, so its first turn could not start.',
+      hint:
+        'dsh-bricks must pass agentOptions {provider, model} to ctx.agents.create/resume, read from ctx.agentDefaultModel. ' +
+        'Check that the profile composes @deepseek-ai/dsh-agent-default-model with a valid provider/model, then re-bind.',
+      upstream: message,
+    };
+  }
+
+  if (SESSION_CORRUPT.test(message)) {
+    return {
+      kind: 'session-corrupt',
+      message:
+        "This session's stored history cannot be replayed. " +
+        'The event log is intact on disk; the projection step rejected one recorded entry.',
+      hint:
+        'A session written before the model-route fix has a first-turn error and no usable projection. ' +
+        'Clear that session (delete its folder under ~/.dsh/sessions/<project>/<sessionId>/) and re-run ' +
+        'brick_bind_supervisor + brick_dispatch_directive to start a clean one.',
+      upstream: message,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -117,6 +196,13 @@ export function asBricksError(error: unknown): BricksError | null {
  *
  * Unknown exceptions are deliberately reported as `INTERNAL_ERROR` with the original message: the
  * agent/human still needs the diagnostic, but the host must not pretend a bug is a domain rejection.
+ *
+ * Known upstream host failures get one extra pass through {@link translateHostError} first (g-015):
+ * `message` becomes a human sentence, an actionable `hint` is added, and the original upstream text
+ * moves to `details.upstream`. Otherwise a Master would read
+ * `[{"code":"custom","path":["next-turn",0],"message":"Invalid input"}]` in the message field and
+ * have no idea what to do (g-015 att-006 review: criterion ④ was unmet while the raw text stayed in
+ * `message`). Nothing is discarded: `details.upstream` carries the original verbatim.
  */
 export function toHostErrorBody(error: unknown): HostErrorBody {
   const bricks = asBricksError(error);
@@ -130,6 +216,15 @@ export function toHostErrorBody(error: unknown): HostErrorBody {
   }
   if (isHostError(error)) {
     return { ok: false, code: error.code, message: error.message, details: error.details };
+  }
+  const translated = translateHostError(error);
+  if (translated !== null) {
+    return {
+      ok: false,
+      code: 'INTERNAL_ERROR',
+      message: translated.message,
+      details: { kind: translated.kind, hint: translated.hint, upstream: translated.upstream },
+    };
   }
   const message = error instanceof Error ? error.message : String(error);
   return { ok: false, code: 'INTERNAL_ERROR', message, details: {} };

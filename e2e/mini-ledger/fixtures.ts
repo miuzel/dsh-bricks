@@ -31,6 +31,7 @@ import { apply } from '../../host/index.ts';
 import { MockAgentToolRegistry } from '../../host/tests/mock-agent-tools.ts';
 import {
   MockAgents,
+  MockAgentDefaultModel,
   MockSkills,
   MockSystemPrompt,
   MockTools,
@@ -41,6 +42,7 @@ import {
   emitToolResult,
   makeContext,
   resetMockHost,
+  type AgentDefaultModelSelection,
   type ContextParts,
   type MockResponse,
 } from '../../host/tests/mock-host.ts';
@@ -771,6 +773,12 @@ export interface E2EHostOptions {
   /** Project name inside the root; the plugin resolves `<root>/<project>`. */
   readonly project?: string;
   readonly headless?: boolean;
+  /**
+   * Default model selection exposed as `ctx.agentDefaultModel`, as every real profile has via
+   * `dsh-base`. Defaults to a valid route; a test for the fail-loud path passes a blank selection
+   * (g-015: an unnameable route must refuse *before* a doomed session is created).
+   */
+  readonly agentDefaultModel?: AgentDefaultModelSelection;
 }
 
 /** A stable stand-in agent so repeated `call()`s share one identity object. */
@@ -809,9 +817,18 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
   // The per-Agent tool registry (target §A): the plugin fills it, and each session joins only after
   // loading dsh-bricks-master. Without it the e2e host cannot observe the activation gate at all.
   const registry = new MockAgentToolRegistry();
+  // Every real profile composes `@deepseek-ai/dsh-agent-default-model` (it ships in `dsh-base`), and
+  // `brick_bind_supervisor` reads it to give the supervisor session a provider/model (g-015). The e2e
+  // host must do the same, otherwise it would be simulating a deployment that cannot run any Agent.
+  const agentDefaultModel = new MockAgentDefaultModel(
+    options.agentDefaultModel === undefined
+      ? { provider: 'deepseek-official', model: 'deepseek-flash' }
+      : options.agentDefaultModel,
+  );
   const parts: ContextParts = {
     tools,
     agents,
+    agentDefaultModel,
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
@@ -954,4 +971,3 @@ export function outcomeOf(value: unknown): { kind: 'applied' | 'proposal' | 'ref
   }
   return { kind, revision: Number(record['revision']), result: record };
 }
-
