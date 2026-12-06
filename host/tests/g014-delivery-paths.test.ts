@@ -107,12 +107,12 @@ function copyDeliveryTree(): { root: string; files: Map<string, Buffer> } {
   for (const row of G014_PATHS) {
     const source = join(REPO_ROOT, row.path);
     assert.ok(existsSync(source), `${row.path} must exist to be copied into the guard fixture`);
-  const bytes = readFileSync(source);
-  const target = join(root, row.path);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, bytes);
-  files.set(row.path, bytes);
-}
+    const bytes = readFileSync(source);
+    const target = join(root, row.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes);
+    files.set(row.path, bytes);
+  }
   return { root, files };
 }
 

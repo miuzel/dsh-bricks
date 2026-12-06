@@ -11,11 +11,15 @@
  */
 
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
+import { copyRepo, removeCopies } from './repo-copy.ts';
+
+// The build-staleness case works in a scratch copy; clean it up with the suite.
+after(removeCopies);
 import { GLOBAL_SCOPE } from './mock-host.ts';
 import { GUIDE_HINT_SECTION, MASTER_SKILL_NAME, SITUATION_CONTEXT, loadPromptAssets, renderSituation } from '../prompt.ts';
 
@@ -252,32 +256,34 @@ describe('build artifacts', () => {
   });
 
   it('--check passes on a fresh build and fails after source changes', () => {
-    execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
-    execFileSync('bash', ['scripts/build-host.sh', '--check'], { cwd: process.cwd(), stdio: 'pipe' });
+    // Runs in its **own copy of the repo**: while a probe asset exists, any other test's
+    // `build-host.sh` would publish it into the shared `dist/`, and a concurrent `--check` would then
+    // see a stale artifact. Node runs test files in parallel, so the real `dist/` is not a safe
+    // fixture for a test that deliberately makes the source tree dirty (g-015 att-006).
+    const dir = copyRepo();
+    const build = (): void => {
+      execFileSync('bash', [join('scripts', 'build-host.sh')], { cwd: dir, stdio: 'pipe' });
+    };
+    build();
+    execFileSync('bash', [join('scripts', 'build-host.sh'), '--check'], { cwd: dir, stdio: 'pipe' });
 
-    // Touch a source file (not committed) and confirm staleness is detected, then rebuild.
-    const probe = join(process.cwd(), 'host', '__freshness_probe.ts');
-    writeFileSync(probe, 'export const probe = 1;\n', 'utf8');
+    // A prompt asset added after the build is what `--check` treats as staleness.
+    const promptFile = join(dir, 'prompts', '__probe.md');
+    mkdirSync(join(dir, 'prompts'), { recursive: true });
+    writeFileSync(promptFile, '# probe\n', 'utf8');
     try {
-      // An unimported file does not change the bundle, so instead verify prompt-asset staleness,
-      // which --check also covers.
-      const promptFile = join(process.cwd(), 'prompts', '__probe.md');
-      mkdirSync(join(process.cwd(), 'prompts'), { recursive: true });
-      writeFileSync(promptFile, '# probe\n', 'utf8');
+      let failed = false;
       try {
-        let failed = false;
-        try {
-          execFileSync('bash', ['scripts/build-host.sh', '--check'], { cwd: process.cwd(), stdio: 'pipe' });
-        } catch {
-          failed = true;
-        }
-        assert.equal(failed, true, '--check must fail when dist/prompts is stale');
-      } finally {
-        execFileSync('rm', ['-f', promptFile]);
+        execFileSync('bash', [join('scripts', 'build-host.sh'), '--check'], { cwd: dir, stdio: 'pipe' });
+      } catch {
+        failed = true;
       }
+      assert.equal(failed, true, '--check must fail when dist/prompts is stale');
     } finally {
-      execFileSync('rm', ['-f', probe]);
-      execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
+      execFileSync('rm', ['-f', promptFile]);
     }
+    // And it goes green again once the tree is clean and rebuilt.
+    build();
+    execFileSync('bash', [join('scripts', 'build-host.sh'), '--check'], { cwd: dir, stdio: 'pipe' });
   });
 });

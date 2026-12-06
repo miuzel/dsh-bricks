@@ -32,7 +32,7 @@ import { pathToFileURL } from 'node:url';
 
 import { blueprintFixture } from './harness.ts';
 import { MockAgentToolRegistry } from './mock-agent-tools.ts';
-import { MockAgents, MockSkills, MockSystemPrompt, MockTools, MockWebServer, MockWorkspaceRegistry, makeContext, resetMockHost } from './mock-host.ts';
+import { MockAgents, MockSkills, MockSystemPrompt, MockTools, MockWebServer, MockWorkspaceRegistry, makeContext, newContextNamespace, resetMockHost } from './mock-host.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..');
 const DIST = join(REPO_ROOT, 'dist');
@@ -109,6 +109,10 @@ describe('defect E — the dist artifact carries its runtime template assets', (
     agents.toolsFor = () => tools;
     agents.sharedFor = () => ({ systemPrompt, skills });
     resetMockHost();
+    // Its own service/listener namespace, exactly as `createHarness` does: without one this raw
+    // fixture would share `GLOBAL_SCOPE` with whatever else the process runs (g-015 att-006).
+    const namespace = newContextNamespace();
+    agents.namespace = namespace;
 
     const ctx = makeContext({
       tools,
@@ -123,7 +127,7 @@ describe('defect E — the dist artifact carries its runtime template assets', (
           return registry;
         },
       },
-    });
+    }, { namespace });
 
     // No absolute root and no sandbox policy: the deployed shape where the root comes from the
     // session workspace (defect D) — the same code path an installed plugin runs.
@@ -187,6 +191,8 @@ describe('defect E — the dist artifact carries its runtime template assets', (
     agents.toolsFor = () => tools;
     agents.sharedFor = () => ({ systemPrompt, skills });
     resetMockHost();
+    const negativeNamespace = newContextNamespace();
+    agents.namespace = negativeNamespace;
     const ctx = makeContext({
       tools,
       agents,
@@ -199,7 +205,7 @@ describe('defect E — the dist artifact carries its runtime template assets', (
           return registry;
         },
       },
-    });
+    }, { namespace: negativeNamespace });
     const handle = built.apply(ctx, {});
     const workspace = tempDir();
     try {

@@ -154,22 +154,48 @@ cp "$REPO_ROOT/cordis.patch.yml" "$STAGE_ROOT/cordis.patch.yml"
 # 逐条目 rename 保留原承诺：每个条目要么是旧的、要么是新的，绝不会是半个文件；宿主读 host.js
 # 时只会看到完整产物。dist/ 里不属于本半边的条目（client.js、client 写进 package.json 的导出）
 # 原样保留。
+# 哪些 dist 顶层条目属于客户端半边、绝不能删：
+#   * client.js —— build-client.sh 的产物；
+#   * package.json —— 两个半边共用的发布清单（见上面的合并逻辑）。
+# 其余一切顶层条目（host.js、prompts/、script-templates/、cordis.patch.yml，以及任何陈旧残留）
+# 都归宿主半边负责。这个清单是**宿主侧责任域**的唯一真源：新增宿主产物无需改脚本，而任何不该
+# 存在的残留都会在这里被清掉。
+CLIENT_OWNED="client.js package.json"
+_is_client_owned() {
+  local candidate="$1"
+  for owned in $CLIENT_OWNED; do
+    [ "$candidate" = "$owned" ] && return 0
+  done
+  return 1
+}
+
 mkdir -p "$DIST"
+# 本次产物的**条目名**快照，必须在下面的逐条目 rename 之前拍下来：mv 是搬移，发布循环跑完后
+# 暂存目录就被搬空了，事后再看 "$STAGE_ROOT" 只会得到空集（于是每个 dist 条目都被误判为陈旧）。
+STAGED_ENTRIES="$(for staged in $(ls -A "$STAGE_ROOT"); do _is_client_owned "$staged" || echo "$staged"; done | LC_ALL=C sort)"
 for entry in "$STAGE_ROOT"/* "$STAGE_ROOT"/.[!.]*; do
   [ -e "$entry" ] || continue
   name="$(basename "$entry")"
   if [ "$name" = "package.json" ] && [ -f "$DIST/package.json" ]; then
     # package.json 是**两个半边共用**的发布清单：build-client.sh 已经把 client 导出写了进去。
-    # 整份覆盖会悄悄抹掉那部分，所以这里只合并宿主侧的字段（与 build-client.sh 的追加式写法对称）。
+    # 整份覆盖会悄悄抹掉那部分，所以这里做**黑名单式**合并：宿主占有的键以本次为准，其余键
+    # （含将来 build-client.sh 新写进来的第三类共享键）一律保留 prev 的值。
+    #
+    # 旧写法是白名单（只保留 exports/dsh 两键），后果是 build-client 以后再写任何别的共享键都
+    # 会被**静默丢弃**——而这份清单是 plugin_manager 读的发布形态清单，丢键等于装出来的包少东西。
     node -e '
       const fs = require("fs");
       const [staged, live] = process.argv.slice(1);
       const next = JSON.parse(fs.readFileSync(staged, "utf8"));
       const prev = JSON.parse(fs.readFileSync(live, "utf8"));
-      const merged = { ...next };
-      // 保留 client 半边写入的键，宿主半边不负责它们。
+      // 宿主半边负责的键。exports/dsh 这两个对象键额外做浅合并（两边各写一部分子键）。
+      const HOST_OWNED = ["main", "files", "scripts", "devDependencies"];
+      const merged = { ...prev, ...next };
       for (const key of ["exports", "dsh"]) {
         if (prev[key] !== undefined) merged[key] = { ...(next[key] ?? {}), ...prev[key] };
+      }
+      for (const key of HOST_OWNED) {
+        if (next[key] !== undefined) merged[key] = next[key];
       }
       fs.writeFileSync(live, JSON.stringify(merged, null, 2) + "\n");
     ' "$entry" "$DIST/package.json"
@@ -188,6 +214,58 @@ for entry in "$STAGE_ROOT"/* "$STAGE_ROOT"/.[!.]*; do
     mv "$entry" "$DIST/$name"
   fi
 done
+
+# ── 陈旧条目对账（集合相等）──────────────────────────────────────────────────────────
+#
+# 逐条目发布解决了「覆盖 dist/ 会丢掉 client.js」，但把**删除**这一半弄丢了：旧整树替换会顺手清掉
+# dist/ 里不属于本次产物的文件，逐条目 rename 则只增不减。评审实测：往 dist/ 放一个 host-legacy.js
+# 后跑本脚本，退出码 0 且文件仍然在。
+#
+# 后果是持续的：宿主侧产物一旦改名或删除，旧文件会永远留在用户的 profile 里被加载。dist/package.json
+# 的 files 白名单拦不住——DSH 是直接读 dist/ 文件系统的。
+#
+# 所以发布后必须对账：dist/ 中「宿主侧」的条目集合，必须与本次暂存集合**相等**。多出来的删掉。
+#
+# 客户端半边（CLIENT_OWNED，定义在发布循环之前）永不触碰。
+STALE_ENTRIES=""
+for live_entry in "$DIST"/* "$DIST"/.[!.]*; do
+  [ -e "$live_entry" ] || continue
+  live_name="$(basename "$live_entry")"
+  # 客户端半边（以及构建中途可能出现的临时条目）永不触碰。
+  _is_client_owned "$live_name" && continue
+  case "$live_name" in
+    .dist-entry.*|.client.prev.*) continue ;;
+  esac
+  # 本次产物的条目名快照（见上面 STAGED_ENTRIES 的说明）。
+  if ! printf '%s\n' "$STAGED_ENTRIES" | grep -qxF "$live_name"; then
+    STALE_ENTRIES="$STALE_ENTRIES $live_name"
+  fi
+done
+
+if [ -n "$STALE_ENTRIES" ]; then
+  echo "--- 清理 dist/ 中的陈旧宿主侧条目：$STALE_ENTRIES"
+  for stale in $STALE_ENTRIES; do
+    rm -rf "${DIST:?}/$stale"
+  done
+fi
+
+# 对账必须能自证：清理后再比一次集合。任何残留都说明上面的判定有洞，直接判红而不是祝它好运。
+_live_list="$(mktemp)"
+_staged_list="$(mktemp)"
+for live_entry in "$DIST"/*; do
+  [ -e "$live_entry" ] || continue
+  live_name="$(basename "$live_entry")"
+  _is_client_owned "$live_name" && continue
+  echo "$live_name"
+done | LC_ALL=C sort > "$_live_list"
+printf '%s\n' "$STAGED_ENTRIES" > "$_staged_list"
+if ! diff -u "$_staged_list" "$_live_list" > /dev/null; then
+  echo "❌ 发布后对账失败：dist/ 的宿主侧条目与本次产物集合不相等。" >&2
+  diff -u "$_staged_list" "$_live_list" | sed 's/^/   /' >&2
+  rm -f "$_live_list" "$_staged_list"
+  exit 1
+fi
+rm -f "$_live_list" "$_staged_list"
 
 echo ""
 echo "=== 构建完成 ==="

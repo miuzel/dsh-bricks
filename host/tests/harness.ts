@@ -24,9 +24,11 @@ import {
   MockWebServer,
   MockWorkspaceRegistry,
   makeContext,
+  newContextNamespace,
+  releaseContextNamespace,
   emitToolResult,
-  resetMockHost,
   type AgentDefaultModelSelection,
+  type ContextNamespace,
   type ContextParts,
 } from './mock-host.ts';
 
@@ -42,6 +44,11 @@ export interface Harness {
   readonly webServer: MockWebServer;
   readonly registry: MockAgentToolRegistry;
   readonly handle: BricksPluginHandle;
+  /**
+   * The plugin context, so a test can assert what `ctx.get(...)` answers — the surface that used to
+   * be shared process-wide between harnesses (g-015 att-006).
+   */
+  readonly ctx: Context;
   /** Present only with `deferWebServer`: the late web-app row (see {@link DeferredWebServer}). */
   readonly deferred: DeferredWebServer | null;
   /** Plugin-scope tool invocation. */
@@ -264,12 +271,21 @@ export function layeredBlueprintFixture(): Blueprint {
  * its own scope label so tool visibility is decided per session.
  */
 export function createHarness(options: HarnessOptions = {}): Harness {
-  resetMockHost();
+  // Each harness owns a fresh service namespace (g-015 att-006). It used to start with a global
+  // `resetMockHost()`, which is a process-wide wipe: two harnesses alive at once (concurrent
+  // `describe({concurrency:true})` tests, or a test that builds two) shared the one `GLOBAL_SCOPE`
+  // row, so the later `makeContext` replaced the earlier one's services and wiped its listeners.
+  // Probe on the pre-fix tree: after `h2 = createHarness()`, `h1.ctx.get('agentDefaultModel')`
+  // answered `undefined`. Under `--test-concurrency` the whole suite went 120 pass / 76 fail.
+  const namespace: ContextNamespace = newContextNamespace();
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'dsh-bricks-host-'));
   mkdirSync(root, { recursive: true });
 
   const tools = new MockTools();
   const agents = new MockAgents();
+  // Everything this harness creates belongs to its own namespace: events it emits reach its
+  // listeners only, so a concurrent test reusing a session id cannot see them (g-015 att-006).
+  agents.namespace = namespace;
   const workspaces = new MockWorkspaceRegistry();
   const systemPrompt = new MockSystemPrompt();
   const skills = new MockSkills();
@@ -342,7 +358,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     ...parts,
     ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
   } as { -readonly [K in keyof ContextParts]: ContextParts[K] };
-  const ctx = makeContext(contextParts, inject !== undefined ? { inject } : {});
+  const ctx = makeContext(contextParts, { namespace, ...(inject !== undefined ? { inject } : {}) });
   const publishWebServer = (): void => {
     contextParts.webServer = webServer;
   };
@@ -440,6 +456,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     skills,
     webServer,
     handle,
+    ctx,
     // A call with no explicit session acts as the harness' default Master: target §A removed the
     // global tool surface, so "session-less" is no longer a place a brick tool can be invoked from.
     call: (name, args, sessionId) => {
@@ -456,6 +473,8 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     },
     dispose: () => {
       handle.dispose();
+      // Release this instance's service row so a long suite does not accumulate one per harness.
+      releaseContextNamespace(namespace);
       if (options.root === undefined) rmSync(root, { recursive: true, force: true });
     },
   };

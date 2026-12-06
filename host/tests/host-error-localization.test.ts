@@ -28,7 +28,10 @@ describe('g-015 — host error localization', () => {
     assert.ok(translated);
     assert.equal(translated.kind, 'model-selection');
     assert.match(translated.message, /without a model route/, 'the message must say what happened');
-    assert.ok(translated.message.includes(NO_ROUTE), 'the upstream text is still quoted (diagnosability)');
+    // g-015 att-006 review: the raw upstream text must NOT be in the human message — it lives in
+    // `upstream` (exposed as `details.upstream`), so nothing is lost for diagnosis.
+    assert.equal(translated.message.includes(NO_ROUTE), false, 'the message is human-only');
+    assert.equal(translated.upstream, NO_ROUTE, 'the upstream text is preserved verbatim for diagnosis');
     assert.match(translated.hint, /agentOptions/);
     assert.match(translated.hint, /agentDefaultModel/);
   });
@@ -38,6 +41,8 @@ describe('g-015 — host error localization', () => {
     assert.ok(translated);
     assert.equal(translated.kind, 'session-corrupt');
     assert.match(translated.message, /cannot be replayed/);
+    assert.equal(translated.message.includes('[{"code":'), false, 'the gateway structure must not reach the message');
+    assert.equal(translated.upstream, PROJECTION, 'the raw projection failure is preserved for diagnosis');
     assert.match(translated.hint, /delete its folder under ~\/\.dsh\/sessions/);
     // The bare gateway array alone is recognisable too (no "failed to project" prefix).
     assert.equal(translateHostError('[{"code":"custom","path":["next-turn",0],"message":"Invalid input"}]')?.kind, 'session-corrupt');
@@ -56,7 +61,10 @@ describe('g-015 — host error localization', () => {
     assert.equal(body.code, 'INTERNAL_ERROR');
     assert.equal(body.details['kind'], 'session-corrupt');
     assert.match(String(body.details['hint']), /re-run brick_bind_supervisor/);
-    assert.match(body.message, /failed to project session/);
+    // criterion ④ (supervisor ruling): `message` is human-only, the raw upstream JSON is in details.
+    assert.equal(body.message.includes('[{"code":'), false, 'the message must not carry the gateway structure');
+    assert.equal(body.message.includes('failed to project session'), false, 'nor the raw upstream sentence');
+    assert.equal(body.details['upstream'], PROJECTION, 'details.upstream keeps the original text verbatim');
 
     // An unknown error keeps its original message verbatim and grows no invented details.
     const unknown = toHostErrorBody(new Error('boom'));
@@ -67,5 +75,50 @@ describe('g-015 — host error localization', () => {
     const host = new HostError('MODEL_SELECTION_UNAVAILABLE', 'no route', { hint: 'set a model' });
     assert.deepEqual(toHostErrorBody(host), { ok: false, code: 'MODEL_SELECTION_UNAVAILABLE', message: 'no route', details: { hint: 'set a model' } });
     assert.equal(httpStatusFor(host), 409);
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // criterion ④, as the supervisor ruled it (g-015 att-006): "the user no longer sees the gateway's
+  // internal structure". The earlier revision prefixed the human sentence to the raw text and kept
+  // the raw text **inside `message`**, so the criterion was not met as written.
+  // ---------------------------------------------------------------------------------------------
+
+  it('④ the serialized gateway structure never appears in `message` (it lives in `details.upstream`)', () => {
+    const body = toHostErrorBody(new Error(PROJECTION));
+    // The exact shape the UI showed the user.
+    assert.equal(body.message.includes('[{"code":'), false);
+    assert.equal(body.message.includes('"path":["next-turn",0]'), false);
+    assert.equal(body.message.includes('Invalid input'), false);
+    // …yet the diagnostic is not lost: byte-for-byte equality, not a substring.
+    assert.equal(body.details['upstream'], PROJECTION);
+  });
+
+  it('④ both known classes are covered, so neither can leak the gateway payload through `message`', () => {
+    for (const upstream of [NO_ROUTE, PROJECTION, '[{"code":"custom","path":["next-turn",0],"message":"Invalid input"}]']) {
+      const body = toHostErrorBody(new Error(upstream));
+      assert.equal(body.code, 'INTERNAL_ERROR', `expected a translated upstream failure for: ${upstream}`);
+      assert.equal(body.message.includes('[{"code":'), false, `message leaked the gateway structure for: ${upstream}`);
+      assert.equal(body.message.includes('has no provider/model'), false, `message leaked the upstream sentence for: ${upstream}`);
+      assert.equal(body.details['upstream'], upstream, 'and the upstream text is still available verbatim');
+    }
+  });
+
+  it('④ negative control — the assertion really fires when the raw text is put back into `message`', () => {
+    // This mirrors the pre-fix shape ("human sentence (raw upstream)") and asserts that the exact
+    // predicate used above rejects it. If someone re-inlines the raw text, these checks go red.
+    const reintroduced = {
+      ok: false as const,
+      code: 'INTERNAL_ERROR',
+      message: `This session's stored history cannot be replayed (${PROJECTION}).`,
+      details: { kind: 'session-corrupt', hint: 'h', upstream: PROJECTION },
+    };
+    assert.equal(
+      reintroduced.message.includes('[{"code":'),
+      true,
+      'sanity: the pre-fix shape does contain the gateway structure, so the check below has teeth',
+    );
+    const healthy = toHostErrorBody(new Error(PROJECTION));
+    assert.notEqual(healthy.message, reintroduced.message);
+    assert.equal(healthy.message.includes('[{"code":'), false, 'the shipped message is clean');
   });
 });
