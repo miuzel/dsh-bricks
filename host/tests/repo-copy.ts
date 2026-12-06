@@ -7,8 +7,15 @@
  * test *files* in parallel (up to `availableParallelism()`, 20 here), so "it is in another file" is
  * not isolation.
  *
- * The fix is to give each such test its own copy of everything the scripts read, so the real `dist/`
- * is only ever mutated by the one file that deliberately owns it. `copyRepo` builds that copy.
+ * g-015 att-007 extended the same rule to the **source tree**: `packing-redline` used to
+ * `writeFileSync` the real `client/theme.ts` to force a stale bundle, which permanently poisoned the
+ * tree if the process was SIGKILLed mid-test. Any test that must *mutate* sources or *read* build output
+ * now works in a copy.
+ *
+ * The copy is deliberately complete: both build scripts, every source file they bundle
+ * (`core/`, `host/`, `client/`), the assets they copy (`prompts/`, `core/script-templates/`), the
+ * manifests (`package.json`, `cordis.patch.yml`) and **both** tsconfigs (a client build in a copy is
+ * checked against `tsconfig.client.json`).
  *
  * @module host/tests/repo-copy
  */
@@ -22,6 +29,21 @@ export const REPO_ROOT = resolve(import.meta.dirname, '..', '..');
 /** Every copy this module made, so a caller can remove them in one sweep. */
 const madeCopies: string[] = [];
 
+/** Entries a build (or a build-related assertion) can need, copied verbatim. */
+export const COPIED_ENTRIES = [
+  'scripts',
+  'prompts',
+  'core',
+  'host',
+  'client',
+  'cordis.patch.yml',
+  'package.json',
+  'tsconfig.json',
+  // The client half's typecheck config: `client/theme.ts` & co. are compiled under it, and a test in a
+  // copy that reasons about "what the client build bundles" must see the same file set.
+  'tsconfig.client.json',
+] as const;
+
 /**
  * A copy of the repo with everything the two build scripts need: the scripts, the sources they
  * bundle, the assets they copy, and esbuild (copied, not linked: the scripts resolve it relative to
@@ -30,7 +52,7 @@ const madeCopies: string[] = [];
 export function copyRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bricks-build-'));
   madeCopies.push(dir);
-  for (const entry of ['scripts', 'prompts', 'core', 'host', 'client', 'cordis.patch.yml', 'package.json', 'tsconfig.json']) {
+  for (const entry of COPIED_ENTRIES) {
     const from = join(REPO_ROOT, entry);
     if (!existsSync(from)) continue;
     cpSync(from, join(dir, entry), { recursive: true });

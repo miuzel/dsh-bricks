@@ -231,12 +231,17 @@ describe('dsh-bricks-master skill', () => {
 
 describe('build artifacts', () => {
   it('the built dist/host.js exposes the cordis contract (named exports only)', () => {
-    // Build first so this test is meaningful in a fresh checkout; it is cheap (~100ms).
-    execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
+    // Runs in its **own copy of the repo** (g-015 att-007). This case builds and then imports
+    // `dist/host.js`; against the real tree it would race every other build in the suite (two
+    // concurrent `node --test host/tests/prompt.test.ts` failed 4 of 5 rounds with
+    // `mv: cannot stat '.../dist/cordis.patch.yml'`). Nothing here depends on the repository's own
+    // `dist/`, so the real one is never touched.
+    const dir = copyRepo();
+    execFileSync('bash', [join('scripts', 'build-host.sh')], { cwd: dir, stdio: 'pipe' });
     const out = execFileSync(
       'node',
       ['-e', "import('./dist/host.js').then(m=>console.log(JSON.stringify({name:m.name,inject:m.inject,apply:typeof m.apply,hasDefault:m.default!==undefined})))"],
-      { cwd: process.cwd(), encoding: 'utf8' },
+      { cwd: dir, encoding: 'utf8' },
     );
     const info = JSON.parse(out.trim()) as { name: string; inject: string[]; apply: string; hasDefault: boolean };
     assert.equal(info.name, 'dsh-bricks-host');
@@ -246,11 +251,17 @@ describe('build artifacts', () => {
   });
 
   it('the build is reproducible: building twice yields a byte-identical bundle', () => {
-    const first = execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
-    assert.ok(first.length >= 0);
-    const read = (): string => execFileSync('cat', ['dist/host.js'], { cwd: process.cwd(), encoding: 'utf8' });
+    // Same reason as above: two builds that publish into the *real* `dist/` would interleave with any
+    // other build running in this suite and read each other's output. A private copy makes the
+    // assertion mean what it says — *these two* builds are byte-identical.
+    const dir = copyRepo();
+    const build = (): void => {
+      execFileSync('bash', [join('scripts', 'build-host.sh')], { cwd: dir, stdio: 'pipe' });
+    };
+    const read = (): string => execFileSync('cat', [join('dist', 'host.js')], { cwd: dir, encoding: 'utf8' });
+    build();
     const a = read();
-    execFileSync('bash', ['scripts/build-host.sh'], { cwd: process.cwd(), stdio: 'pipe' });
+    build();
     const b = read();
     assert.equal(a, b, 'two consecutive builds must produce identical bytes');
   });

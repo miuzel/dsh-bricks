@@ -18,15 +18,19 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import vm from 'node:vm';
+import { copyRepo, removeCopies } from '../../host/tests/repo-copy.ts';
 
 const ROOT = process.cwd();
 const CLIENT_DIR = join(ROOT, 'client');
 const BUNDLE = join(ROOT, 'dist', 'client.js');
+
+// The staleness case builds in a private copy of the repo, which the suite must clean up.
+after(removeCopies);
 
 /** Every hand-written client source file (tests excluded: they may legitimately use literals). */
 function clientSources(): readonly { readonly path: string; readonly text: string }[] {
@@ -79,32 +83,40 @@ describe('criterion 1 — build produces dist/client.js', () => {
   });
 
   it('--check passes on a fresh build and fails after a source change', () => {
-    execFileSync('bash', ['scripts/build-client.sh'], { cwd: ROOT, stdio: 'pipe' });
-    execFileSync('bash', ['scripts/build-client.sh', '--check'], { cwd: ROOT, stdio: 'pipe' });
+    // g-015 att-007: this case must make the source tree **dirty**, so it runs in its own copy of the
+    // repo. It used to rewrite the real `client/theme.ts` and build/`--check` against the real
+    // `dist/`: two-ways broken. Any concurrent build in the suite saw a `dist/client.js` that did not
+    // match the sources (review's 2 ms sampler recorded exactly that as `stale:true`), and a SIGKILL
+    // between the `writeFileSync` and the `finally` left the `-stale-probe` literal in the shipped
+    // tree forever. A private copy makes the mutation harmless and the assertion self-contained.
+    const dir = copyRepo();
+    const build = (...extra: readonly string[]): void => {
+      execFileSync('bash', [join('scripts', 'build-client.sh'), ...extra], { cwd: dir, stdio: 'pipe' });
+    };
+    build();
+    build('--check');
 
-    const probe = join(CLIENT_DIR, '__freshness_probe.ts');
-    writeFileSync(probe, 'export const freshnessProbe = 1;\n', 'utf8');
+    // The change must be *observable* in the bundle: an unused export is tree-shaken away, so we
+    // edit a value the shipped component actually reads.
+    // Note the `dir`: this is the **copy**, never `CLIENT_DIR`.
+    const copiedThemeTs = join(dir, 'client', 'theme.ts');
+    const original = readFileSync(copiedThemeTs, 'utf8');
+    assert.match(original, /borderL1: 'var\(--dsw-alias-border-l1\)'/, 'sanity: the probe target still exists in client/theme.ts');
     try {
-      // The change must be *observable* in the bundle: an unused export is tree-shaken away, so we
-      // edit a value the shipped component actually reads.
-      const real = join(CLIENT_DIR, 'theme.ts');
-      const original = readFileSync(real, 'utf8');
+      writeFileSync(copiedThemeTs, original.replace("borderL1: 'var(--dsw-alias-border-l1)'", "borderL1: 'var(--dsw-alias-border-l1-stale-probe)'"), 'utf8');
+      let failed = false;
       try {
-        writeFileSync(real, original.replace("borderL1: 'var(--dsw-alias-border-l1)'", "borderL1: 'var(--dsw-alias-border-l1-stale-probe)'"), 'utf8');
-        let failed = false;
-        try {
-          execFileSync('bash', ['scripts/build-client.sh', '--check'], { cwd: ROOT, stdio: 'pipe' });
-        } catch {
-          failed = true;
-        }
-        assert.ok(failed, '--check must reject a stale artifact after a source change');
-      } finally {
-        writeFileSync(real, original, 'utf8');
+        build('--check');
+      } catch {
+        failed = true;
       }
+      assert.ok(failed, '--check must reject a stale artifact after a source change');
     } finally {
-      unlinkSync(probe);
+      writeFileSync(copiedThemeTs, original, 'utf8');
     }
-    execFileSync('bash', ['scripts/build-client.sh'], { cwd: ROOT, stdio: 'pipe' });
+    // And it goes green again once the copy is rebuilt from the restored source.
+    build();
+    build('--check');
   });
 });
 

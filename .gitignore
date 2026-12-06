@@ -3,3 +3,12 @@ dist/
 tmp/
 *.tsbuildinfo
 .e2e-scratch/
+# dist/ publish lock (g-015 att-007): held via flock on an fd, never committed
+.dist.lock
+.dist.lock.owner.*
+.dist-entry.*
+.client.prev.*
+.dist-stage.*
+.client-stage.*
+.host-check.*
+.client-check.*
