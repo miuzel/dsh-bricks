@@ -123,9 +123,9 @@ export interface BricksPluginHandle {
   /** The tool names known to the registry (the full 22), regardless of who may see them. */
   readonly tools: readonly string[];
   /**
-   * The HTTP surface as it stood when `apply` returned. A web profile may still be waiting for its
-   * `webserver` to activate, in which case `registered` is false and `deferred` is true — that is a
-   * live surface, not a headless profile, and the distinction is deliberately visible here.
+   * The HTTP surface (g-014). Read it live: `status()` is `registered` | `pending` | `failed`, so a
+   * profile whose `webServer` activates *after* `apply` is observable as `pending` → `registered`
+   * instead of looking permanently broken (or, worse, looking fine while every route 404s).
    */
   readonly http: HttpRegistration;
   readonly prompts: { readonly guideHint: boolean; readonly situation: boolean; readonly skill: boolean };
@@ -233,6 +233,9 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     orchestratorFor,
     activation,
     newSessionId: () => randomUUID(),
+    // Late-bound: the HTTP surface is registered further down, so the tool reads the handle's live
+    // state rather than a snapshot taken before the web-app row had a chance to activate (g-014).
+    httpRoutes: () => http.status(),
   };
   const definitions = createToolRegistry(deps);
 
@@ -353,24 +356,17 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
       notifyMaster,
       toolVisibility,
     },
-    log,
+    { log },
   );
-  // A deferred registration is NOT a disabled surface: the web profile's `webserver` simply had not
-  // activated yet. Saying "disabled: … (headless)" there was actively misleading in a real profile.
   if (!http.registered) {
-    log(
-      http.deferred === true
-        ? `HTTP surface active (${API_PREFIX}) — registration deferred until the webServer service activates`
-        : `HTTP surface disabled: ${http.reason ?? 'unknown reason'}`,
-    );
+    log(`HTTP surface not registered: ${http.reason ?? 'unknown reason'} (state=${http.status()})`);
   }
 
   log(
     `ready: tools=${definitions.length} (lazy until dsh-bricks-master loads) ` +
       `visibility=${toolVisibility.toolVisibility}` +
       `${toolVisibility.source === null ? '' : ` (via ${toolVisibility.source})`} ` +
-      `root=${pluginRoot ?? '(per-workspace)'} ` +
-      `http=${http.registered ? API_PREFIX : http.deferred === true ? `${API_PREFIX} (deferred)` : 'off'}`,
+      `root=${pluginRoot ?? '(per-workspace)'} http=${http.status() === 'registered' ? API_PREFIX : `${http.status()}${http.polling() ? `(retrying)` : ''}`}`,
   );
 
   return {
@@ -401,6 +397,9 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
       return resolved;
     },
     dispose: () => {
+      // Stop the registration retry loop and unregister the prefix route (g-014: no timer survives
+      // an unload, and a stale route never points at a disposed plugin).
+      http.stop();
       for (const off of disposers.splice(0)) {
         try {
           off();

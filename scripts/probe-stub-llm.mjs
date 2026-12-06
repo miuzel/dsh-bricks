@@ -19,28 +19,44 @@ const logPath = process.argv[3] ?? '/dev/null';
 /** Optional script: a JSON array of `{ tool, arguments }` steps the probe should drive in order. */
 const scriptPath = process.argv[4];
 
+/**
+ * Text the driver's task must contain for this stub to run the script.
+ *
+ * The driver is the only session that follows the script; a supervisor session created by the
+ * plugin must answer in plain text, or the harness (not the product) decides what it does.
+ */
+const DRIVER_MARKER = 'g015 probe stage';
+
 const record = (entry) => appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
 
 /**
- * How many tool calls the conversation has already issued.
+ * Which script step the driver is on.
  *
- * The OpenAI-compatible request carries the whole message list, so the count of assistant messages
- * that already hold `tool_calls` is the step index — no server-side state, and a restart of this
- * stub cannot desynchronise a running probe.
+ * Counting messages is not reliable: measured on a real run, the host folds tool results into extra
+ * `user` messages that then stop growing at the point a tool is repeated, so a counter stalls
+ * mid-script. What *is* reliable is the tool names the conversation has already produced — the
+ * script is an ordered list of distinct tools, so "the first script tool not yet present in the
+ * history" is the next step. Repeating a tool would break that, so scripts keep names distinct.
  */
-function stepIndex(messages) {
-  return messages.filter((m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length;
+function stepIndex(messages, steps) {
+  const seen = new Set();
+  for (const message of messages) {
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) if (call?.function?.name) seen.add(call.function.name);
+    }
+  }
+  const index = steps.findIndex((step) => typeof step?.tool === 'string' && !seen.has(step.tool));
+  return index === -1 ? steps.length : index;
 }
 
-function scriptStep(index) {
-  if (scriptPath === undefined) return null;
-  let steps;
+function loadScript() {
+  if (scriptPath === undefined) return [];
   try {
-    steps = JSON.parse(readFileSync(scriptPath, 'utf8'));
+    const parsed = JSON.parse(readFileSync(scriptPath, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    return null;
+    return [];
   }
-  return Array.isArray(steps) ? (steps[index] ?? null) : null;
 }
 
 /**
@@ -48,15 +64,31 @@ function scriptStep(index) {
  * convention so probe flows can exercise tool steps deterministically.
  */
 function reply(messages) {
+  // The marker must be looked for across the WHOLE history, not just the latest user message: once
+  // a tool has run, the latest user message is the tool result and the driver's original task has
+  // moved earlier in the list (measured: the driver dropped to plain text after its first call).
+  const text = messages
+    .filter((m) => m.role === 'user')
+    .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+    .join('\n');
+  const last = messages.filter((m) => m.role === 'user').at(-1);
   // A scripted probe drives real tool calls in order; when it runs out of steps it answers in text
   // so the turn terminates instead of looping.
-  const step = scriptStep(stepIndex(messages));
+  //
+  // **Only the driver runs the script.** The probe's whole point is that a *separately created
+  // supervisor session* runs afterwards; that session shares this stateless stub but must NOT
+  // receive the driver's tool script. Without this guard the supervisor replayed the driver's
+  // remaining steps — including `brick_dispatch_directive` on itself — and the run ended in
+  // `turn/end {reason: "resolve aborted"}` when the driver process exited, which read like a
+  // product defect and was purely a harness artefact (measured, g-015 att-003).
+  const isDriver = text.includes(DRIVER_MARKER);
+  const lastText = typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content ?? '');
+  const steps = isDriver ? loadScript() : [];
+  const step = isDriver && steps.length > 0 ? (steps[stepIndex(messages, steps)] ?? null) : null;
   if (step !== null && typeof step.tool === 'string') {
     return { kind: 'tool', name: step.tool, arguments: JSON.stringify(step.arguments ?? {}) };
   }
-  const last = messages.filter((m) => m.role === 'user').at(-1);
-  const text = typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content ?? '');
-  if (text.includes('[CALL_TOOL]')) {
+  if (lastText.includes('[CALL_TOOL]')) {
     return { kind: 'tool', name: 'brick_read_blueprint', arguments: '{}' };
   }
   return { kind: 'text', content: `stub-llm: received ${text.length} chars` };
@@ -86,6 +118,11 @@ const server = createServer((req, res) => {
     const messages = Array.isArray(payload.messages) ? payload.messages : [];
     const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
     const out = reply(messages);
+    const driverText = messages
+      .filter((m) => m.role === 'user')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+      .join('\n');
+    const scriptSteps = driverText.includes(DRIVER_MARKER) ? loadScript() : [];
     record({
       at: new Date().toISOString(),
       url: req.url,
@@ -93,7 +130,7 @@ const server = createServer((req, res) => {
       stream: payload.stream === true,
       messageCount: messages.length,
       toolCount: Array.isArray(payload.tools) ? payload.tools.length : 0,
-      step: stepIndex(messages),
+      step: scriptSteps.length === 0 ? null : stepIndex(messages, scriptSteps),
       calls: out.kind === 'tool' ? out.name : null,
       answered: out.kind,
     });
@@ -103,7 +140,7 @@ const server = createServer((req, res) => {
       out.kind === 'tool' && hasTools
         ? [
             {
-              id: `call_stub_${stepIndex(messages)}`,
+              id: `call_stub_${stepIndex(messages, scriptSteps)}`,
               type: 'function',
               function: { name: out.name, arguments: out.arguments },
             },

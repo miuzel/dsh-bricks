@@ -25,7 +25,23 @@ REPO="$PWD"
 
 SCRATCH="${G015_SCRATCH:-$REPO/tmp/g015-real-machine}"
 HOST_PORT="${G015_HOST_PORT:-3199}"
-STUB_PORT="${G015_STUB_PORT:-3899}"
+# Pick a free port instead of a fixed one. This probe is run repeatedly, and each run starts a
+# stub listener; with a hard-coded port a run that fails early can leave the previous listener
+# alive long enough for the next run to hit EADDRINUSE, which then reports as "the stub did not
+# start" — a harness failure masquerading as a product failure. An explicit `G015_STUB_PORT` still
+# wins when a caller needs to pin it.
+if [ -n "${G015_STUB_PORT:-}" ]; then
+  STUB_PORT="$G015_STUB_PORT"
+else
+  STUB_PORT=$(python3 - <<'PY'
+import socket
+sock = socket.socket()
+sock.bind(('127.0.0.1', 0))
+print(sock.getsockname()[1])
+sock.close()
+PY
+)
+fi
 DSH_NM="${DSH_NODE_MODULES:-/home/miuzel/.local/share/fnm/node-versions/v26.13.1/installation/lib/node_modules/@deepseek-ai/dsh/node_modules}"
 
 rm -rf "$SCRATCH"
@@ -87,7 +103,18 @@ ok "isolated profile at $DSH_HOME/profiles/probe"
 # --- 2. the stub model -------------------------------------------------------------------------
 node scripts/probe-stub-llm.mjs "$STUB_PORT" "$SCRATCH/stub.log" "$SCRATCH/script.json" &
 STUB_PID=$!
-cleanup() { kill "$STUB_PID" 2>/dev/null; }
+# Kill the whole child process group: a bare `kill $STUB_PID` can leave the listener alive long
+# enough for an immediate re-run on the same port to hit EADDRINUSE (observed while running this
+# probe back to back), which then looks like "the stub did not start".
+cleanup() {
+  kill "$STUB_PID" 2>/dev/null
+  # Wait for the port to actually stop listening, bounded, so a re-run does not race the teardown.
+  for _ in $(seq 1 30); do
+    kill -0 "$STUB_PID" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -9 "$STUB_PID" 2>/dev/null
+}
 trap cleanup EXIT
 for _ in $(seq 1 50); do curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$STUB_PORT/v1/models" && break; sleep 0.1; done
 curl -s --max-time 2 -o /dev/null "http://127.0.0.1:$STUB_PORT/v1/models" \
@@ -213,6 +240,26 @@ steps = [
 print(json.dumps(steps, indent=1))
 "
 run_stage "stage 4: dispatch directive" 4
+
+# The supervisor runs **concurrently with, and independently of, the driving task**: `dispatch`
+# returns as soon as the follow-up is delivered (`woken: true`), while the child session keeps
+# stepping. Ending the host the instant stage 4 returns aborts that turn mid-flight
+# (`resolve aborted`), which says nothing about the plugin. Wait for the child to settle before
+# the audit, so the stored log reflects a completed turn rather than a host shutdown.
+SETTLE_SECONDS="${G015_SETTLE_SECONDS:-20}"
+SUPERVISOR_LOG=$(find "$DSH_HOME/sessions" -name "session.v*.jsonl.zstd" -path "*${SUPERVISOR:-__none__}*" 2>/dev/null | head -1)
+if [ -n "${SUPERVISOR_LOG:-}" ]; then
+  for _ in $(seq 1 "$SETTLE_SECONDS"); do
+    # A turn that reached `turn/end` has settled; one still stepping has not.
+    if zstd -dc "$SUPERVISOR_LOG" 2>/dev/null | grep -q '"type": *"turn/end"' \
+       || zstd -dc "$SUPERVISOR_LOG" 2>/dev/null | grep -q '"type":"turn/end"'; then
+      break
+    fi
+    sleep 1
+  done
+fi
+
+echo "--- audit (waited up to ${SETTLE_SECONDS}s for the supervisor turn to settle)"
 
 # --- 4. audit the real supervisor session ------------------------------------------------------
 SESSION_FILE=$(find "$DSH_HOME/sessions" -name "session.v*.jsonl.zstd" -path "*${SUPERVISOR:-__none__}*" 2>/dev/null | head -1)

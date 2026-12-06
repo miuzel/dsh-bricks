@@ -12,8 +12,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createHarness, blueprintFixture, writeSpec, type Harness } from './harness.ts';
-import { activateServices } from './mock-host.ts';
-import { API_PREFIX, describeRoutes, USER_ONLY_ROUTES } from '../http.ts';
+import { API_PREFIX, describeRoutes, registerHttp, USER_ONLY_ROUTES } from '../http.ts';
+import { makeContext } from './mock-host.ts';
 
 const MASTER = 'session-master';
 
@@ -62,7 +62,12 @@ describe('headless degradation (no webServer)', () => {
     try {
       assert.equal(h.webServer.routes.length, 0, 'no route may be registered without a webServer');
       assert.equal(h.handle.http.registered, false);
-      assert.match(String(h.handle.http.reason), /headless/);
+      // g-014: a profile whose webServer was *absent* is still `pending` (the service may be about
+      // to activate); the headless *conclusion* is only reached when a host says so (`poll: false`,
+      // exercised at the unit level in http-registration.test.ts).
+      assert.equal(h.handle.http.status(), 'pending');
+      assert.match(String(h.handle.http.reason), /waiting for the webServer service to activate/);
+      assert.equal(h.handle.http.registrations(), 0);
       // Tools and prompts still work: the plugin is fully usable without an HTTP surface.
       assert.equal(h.handle.tools.length, 23);
       assert.equal(h.handle.prompts.situation, true);
@@ -71,8 +76,47 @@ describe('headless degradation (no webServer)', () => {
     }
   });
 
-  it('can still initialize and read state in headless mode', async () => {
+  /**
+   * The whole-path counterpart of the unit test in `http-registration.test.ts`: the same plugin,
+   * the same `apply()`, but the profile states "there is no web server here" (`registerHttp`'s
+   * `poll: false`). The conclusion must then be reached up front instead of after ~5 s of retries.
+   *
+   * Only this shape is reachable from the plugin: `apply` does not forward registration options, so
+   * the whole-path assertion is "absent webServer ⇒ still pending, a timer is armed, tools work",
+   * and the `poll: false` conclusion is composed with it — a settled `failed` registration leaves
+   * the tool surface untouched. Both halves are asserted here so neither can rot silently.
+   */
+  it('headless: the instrumented path settles `failed` up front and leaves the tool surface intact', async () => {
     const h = createHarness({ headless: true });
+    try {
+      // Half 1 — the plugin as deployed: absent ≠ failed, the service may still activate.
+      assert.equal(h.handle.http.status(), 'pending');
+      assert.equal(h.handle.http.polling(), true, 'a retry timer is armed while the service is absent');
+      // Half 2 — a host that says "never" gets the conclusion immediately, on the same process.
+      const configured = registerHttp(
+        makeContext({}),
+        {
+          resolve: () => {
+            throw new Error('no request may reach a headless surface');
+          },
+          notifyMaster: () => {},
+        },
+        { poll: false, log: () => {} },
+      );
+      assert.equal(configured.status(), 'failed');
+      assert.match(String(configured.reason), /no webServer in this profile \(headless\)/);
+      assert.equal(configured.polling(), false, 'neither a retry timer nor a watch');
+      assert.equal(configured.registrations(), 0);
+      // ...and the plugin still works: a settled `failed` registration never touches the tools.
+      const init = (await h.call('brick_init', { blueprint: blueprintFixture() })) as { revision: number };
+      assert.equal(init.revision, 1);
+      assert.equal(h.webServer.routes.length, 0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('can still initialize and read state in headless mode', async () => {    const h = createHarness({ headless: true });
     try {
       const init = (await h.call('brick_init', { blueprint: blueprintFixture() })) as { revision: number };
       assert.equal(init.revision, 1);
@@ -86,54 +130,6 @@ describe('headless degradation (no webServer)', () => {
 });
 
 describe('single-prefix REST surface', () => {
-  /**
-   * The ordering the real web profile actually has, found only by running it (g-015).
-   *
-   * `dsh-base` + `dsh-web-app` compose this plugin's row *before* the `webserver` row, and that row
-   * is itself gated on `webStartup`, so `ctx.get('webServer')` reads `undefined` during `apply`. The
-   * old code treated that as "headless" and never registered anything: the live instance served the
-   * UI while logging `HTTP surface disabled: … (headless)`, and the blueprint view had no API.
-   *
-   * This test reproduces the ordering (no webServer at apply, delivered afterwards) and requires the
-   * registration to happen once the service appears.
-   */
-  it('defers registration when webServer activates after apply (the real web-profile ordering)', async () => {
-    const h = createHarness({ headless: true, deferredWebServer: true });
-    try {
-      assert.equal(h.handle.http.registered, false, 'nothing is registered before the service exists');
-      assert.equal(h.handle.http.deferred, true, 'a late webServer must be awaited, not declared headless');
-      assert.match(String(h.handle.http.reason), /deferred/);
-      assert.equal(h.webServer.routes.length, 0);
-
-      // The webserver service activates.
-      activateServices(undefined, { webServer: h.webServer });
-      await new Promise((resolve) => setTimeout(resolve, 0));
-
-      const routes = h.webServer.routes.filter((route) => route.path === API_PREFIX);
-      assert.equal(routes.length, 1, `exactly one ${API_PREFIX} route must be registered after activation`);
-
-      // And it actually serves: the deferred handler is the real one.
-      const res = await h.webServer.request('GET', `${API_PREFIX}/state`);
-      assert.equal(res.statusCode, 200);
-      assert.equal((res.json() as { initialized: boolean }).initialized, false);
-    } finally {
-      h.dispose();
-    }
-  });
-
-  it('stays headless when no webServer ever appears (the CLI contract is unchanged)', async () => {
-    const h = createHarness({ headless: true, deferredWebServer: true });
-    try {
-      // Nothing activates; give the microtask queue a turn to prove nothing fires spuriously.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      assert.equal(h.webServer.routes.length, 0);
-      assert.equal(h.handle.http.registered, false);
-      assert.equal(h.handle.tools.length, 23, 'tools keep working without an HTTP surface');
-    } finally {
-      h.dispose();
-    }
-  });
-
   it('registers exactly one prefix route at /api/dsh-bricks', () => {
     const h = createHarness();
     try {

@@ -220,6 +220,14 @@ export interface ToolContextDeps {
   /** Per-Agent activation ledger (target §A): no activation, no brick tool. */
   readonly activation: ActivationRegistry;
   readonly newSessionId: () => string;
+  /**
+   * Live state of the HTTP surface (g-014).
+   *
+   * `brick_publish` used to hand out `POST .../publish/approve` unconditionally — a URL that answered
+   * 404 whenever the routes had not been registered, i.e. false guidance for the human who is the
+   * only actor allowed to approve. The tool now asks this before promising a route.
+   */
+  readonly httpRoutes?: (() => 'registered' | 'pending' | 'failed') | undefined;
 }
 
 /**
@@ -876,15 +884,15 @@ function toolSpecs(): readonly ToolSpec[] {
         properties: { brick_id: str, registry: { type: 'string', enum: ['local-registry'] }, build: bool },
         required: ['brick_id'],
       },
-      run: (args, _exec, _deps, call) => {
+      run: (args, _exec, deps, call) => {
         const request = call.service.requestPublish(args.string('brick_id', true)!, {
           registry: 'local-registry',
           build: args.bool('build') !== false,
         });
+        // g-014: the route is only offered when it really is registered (see describePublishApproval).
         return {
           request,
-          approval_route: `POST /api/dsh-bricks/bricks/${request.brick_id}/publish/approve`,
-          note: 'Pending. No bytes reached the registry; a human must approve the request.',
+          ...describePublishApproval(request.brick_id, deps.httpRoutes?.() ?? 'unknown'),
         };
       },
     },
@@ -967,6 +975,45 @@ export function createMasterTools(deps: ToolContextDeps): readonly ToolDefinitio
         return spec.run(new Args(args), exec, deps, call);
       }),
   }));
+}
+
+/** The path of the User-Only publish-approval route, relative to {@link API_PREFIX}. */
+export function publishApprovalPath(brickId: string): string {
+  return `/api/dsh-bricks/bricks/${brickId}/publish/approve`;
+}
+
+/**
+ * The honest answer to "where can a human approve this publication?" (g-014).
+ *
+ * Three cases, each stated rather than papered over:
+ * - `registered` — the routes really exist; give the URL.
+ * - `pending` / `failed` — the surface is not reachable yet (or ever, in this profile). Naming the
+ *   URL here would be the false guidance this plugin existed to avoid: a human clicking it gets 404
+ *   and has no idea whether their decision failed or the deployment is wrong.
+ */
+export function describePublishApproval(
+  brickId: string,
+  http: 'registered' | 'pending' | 'failed' | 'unknown' | undefined,
+): { approval_route: string | null; http: string; note: string } {
+  if (http === 'registered') {
+    return {
+      approval_route: `POST ${publishApprovalPath(brickId)}`,
+      http: 'registered',
+      note: 'Pending. No bytes reached the registry; a human must approve the request at this route.',
+    };
+  }
+  const why =
+    http === 'failed'
+      ? 'the dsh-bricks HTTP surface is not registered in this profile (no webServer, or registration failed)'
+      : 'the dsh-bricks HTTP surface is not registered yet (the web-app row is still activating; retrying)';
+  return {
+    approval_route: null,
+    http: http ?? 'unknown',
+    note:
+      `Pending. No bytes reached the registry, but THE APPROVAL ROUTE IS CURRENTLY UNAVAILABLE: ${why}. ` +
+      'No address is offered because it would answer 404. Observe the surface state (plugin handle ' +
+      'http.status) and retry once it reads "registered".',
+  };
 }
 
 /**

@@ -8,11 +8,11 @@
  * @module host/tests/harness
  */
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Blueprint, Brick } from '../../core/model.ts';
-import type { AgentLike, ToolDefinition } from '../types.ts';
+import type { AgentLike, Context, ToolDefinition } from '../types.ts';
 import { apply, type BricksPluginHandle } from '../index.ts';
 import { MockAgentToolRegistry } from './mock-agent-tools.ts';
 import {
@@ -42,6 +42,8 @@ export interface Harness {
   readonly webServer: MockWebServer;
   readonly registry: MockAgentToolRegistry;
   readonly handle: BricksPluginHandle;
+  /** Present only with `deferWebServer`: the late web-app row (see {@link DeferredWebServer}). */
+  readonly deferred: DeferredWebServer | null;
   /** Plugin-scope tool invocation. */
   call(name: string, args?: unknown, sessionId?: string): Promise<unknown>;
   /** Invoke a tool in an agent's own scope (how the host dispatches for a session). */
@@ -68,11 +70,6 @@ export interface Harness {
 export interface HarnessOptions {
   /** Omit `webServer` to simulate a headless profile. */
   readonly headless?: boolean;
-  /**
-   * Simulate the **web-profile ordering** (g-015): no `webServer` at `apply`, delivered later via
-   * the mock's `activateServices`. Implies `headless: true` for the initial context.
-   */
-  readonly deferredWebServer?: boolean;
   /** Absolute root override (defaults to a fresh temp dir). */
   readonly root?: string;
   /**
@@ -108,6 +105,36 @@ export interface HarnessOptions {
    * installation. `null` means "pretend no installation is derivable" (the degraded case).
    */
   readonly execPath?: string | null;
+  /**
+   * Make the mock host behave like the real one in the g-014 race: `webServer` is provided on a
+   * *later* row, so `ctx.get('webServer')` is `undefined` while `apply()` runs.
+   */
+  readonly deferWebServer?: boolean;
+  /**
+   * `ctx.inject` implementation for the plugin context (see {@link DeferredWebServer}). Omitted ⇒
+   * the context has no `inject`, so only the retry loop can recover the surface.
+   */
+  readonly injectImpl?: Context['inject'];
+}
+
+/**
+ * The web-app row arriving late, and the two signals a real cordis 4 host emits when it does.
+ *
+ * `fire()` is the activation callback of `ctx.inject(['webServer'], cb)`; `provide()` is
+ * `ctx.reflect.provide(name, value)` publishing the service the way `Service`'s constructor does.
+ * A test drives them in either order, which is what makes "the loop and the watch cannot both
+ * register" a fact rather than a hope.
+ */
+export interface DeferredWebServer {
+  readonly server: MockWebServer;
+  /** The row finished activating: publish the service *and* let the watch run (the real order). */
+  provide(): void;
+  /** Publish only — for a host with no `inject`, where the retry loop must find it instead. */
+  provideServerOnly(): void;
+  /** The activation callback alone, for hosts/tests that drive the two signals separately. */
+  fire(): void;
+  readonly fired: number;
+  readonly disposals: number;
 }
 
 /** The session id session-less harness calls act as (target §A: no global tool surface any more). */
@@ -269,7 +296,8 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
-    ...(options.headless === true ? {} : { webServer }),
+    // `deferWebServer`: the web-app row is still activating, so `apply` must not see the service.
+    ...(options.headless === true || options.deferWebServer === true ? {} : { webServer }),
     services: {
       // A deployed profile without a deployment-wide workspace root is the honest default for
       // resolution tests: nothing is known until an operation supplies its own workspace.
@@ -291,13 +319,63 @@ export function createHarness(options: HarnessOptions = {}): Harness {
           }),
     },
   };
-  const ctx = makeContext({
+  const deferredCallbacks: (() => void)[] = [];
+  const deferredState = { fired: 0, disposals: 0, provided: false };
+  // g-014: the deferred row's `ctx.inject` implementation. It records the callback while the
+  // service is unpublished (exactly what cordis does with a non-ACTIVE provider) and hands it the
+  // published service afterwards, as `notify()` → `fiber._refresh()` would.
+  const deferredInject = ((deps: readonly string[], callback: () => void) => {
+    if (!deps.includes('webServer')) throw new Error(`unexpected inject deps ${deps.join(',')}`);
+    deferredCallbacks.push(callback);
+    return {
+      dispose: () => {
+        deferredState.disposals += 1;
+        const index = deferredCallbacks.indexOf(callback);
+        if (index >= 0) deferredCallbacks.splice(index, 1);
+      },
+    };
+  }) as NonNullable<Context['inject']>;
+  const inject = options.injectImpl ?? (options.deferWebServer === true ? deferredInject : undefined);
+  // Mutable on purpose: `deferred.provide()` later adds `webServer` to this same object, which is
+  // how the mock context models a provider becoming ACTIVE after the plugin was applied.
+  const contextParts = {
     ...parts,
     ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
-    // The web-profile ordering (g-015): give the context a real `inject` so the plugin can wait for
-    // a `webServer` that activates after `apply` instead of declaring the profile headless.
-    ...(options.deferredWebServer === true ? { inject: true } : {}),
-  });
+  } as { -readonly [K in keyof ContextParts]: ContextParts[K] };
+  const ctx = makeContext(contextParts, inject !== undefined ? { inject } : {});
+  const publishWebServer = (): void => {
+    contextParts.webServer = webServer;
+  };
+
+  // g-014: with `deferWebServer` the web-app row has not provided `webServer` yet while `apply`
+  // runs, so the plugin must recover through its watch/retry instead of a lucky `ctx.get`.
+  const deferred: DeferredWebServer | null =
+    options.deferWebServer !== true
+      ? null
+      : {
+          server: webServer,
+          provide: () => {
+            deferredState.provided = true;
+            publishWebServer();
+            for (const callback of deferredCallbacks.splice(0)) callback();
+          },
+          provideServerOnly: () => {
+            deferredState.provided = true;
+            // `ctx.reflect.provide('webServer', value)` publishes the service to every reader; the
+            // mock models "published & ACTIVE" as "the context now returns it".
+            publishWebServer();
+          },
+          fire: () => {
+            deferredState.fired += 1;
+            for (const callback of deferredCallbacks.splice(0)) callback();
+          },
+          get fired() {
+            return deferredState.fired;
+          },
+          get disposals() {
+            return deferredState.disposals;
+          },
+        };
 
   const handle = apply(ctx, {
     // Absolute root: deterministic and independent of cwd. `perWorkspaceRoot` drops it so the
@@ -349,6 +427,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
 
   return {
     root,
+    deferred,
     tools,
     registry,
     activate,
@@ -401,4 +480,94 @@ export function writeSpec(root: string, relativePath: string, content: string): 
   const absolute = join(root, relativePath);
   mkdirSync(dirname(absolute), { recursive: true });
   writeFileSync(absolute, content, 'utf8');
+}
+
+/**
+ * `brick_publish` needs a *publishable* project, and building one is ~60 lines of fixtures: a real
+ * git repo per brick (git-archive cleanliness), a delivery declaration, an isolated registry, a
+ * frozen contract and the legal lifecycle walk `active → verifying → ready`.
+ *
+ * g-014 reuses it from here so the *timing* suite can call the real `brick_publish` tool instead of
+ * re-deriving what the tool would have answered (the previous test asserted the pure function and
+ * never touched the tool — which is exactly why a wiring mutation went undetected). `pack.test.ts`
+ * keeps its own copy on purpose: tools under test and their fixtures stay in one file there.
+ */
+export async function bootPublishable(
+  options: HarnessOptions = {},
+): Promise<{ harness: Harness; registry: string; root: string }> {
+  const harness = createHarness(options);
+  const registry = join(harness.root, '..', `registry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  mkdirSync(registry, { recursive: true });
+
+  const asRecord = (value: unknown): Record<string, unknown> => {
+    if (typeof value !== 'object' || value === null) throw new Error(`expected an object, got ${String(value)}`);
+    return value as Record<string, unknown>;
+  };
+
+  const blueprint = layeredBlueprintFixture();
+  for (const contract of blueprint.contracts) {
+    writeSpec(harness.root, contract.spec_path, `# ${contract.id}\n\nContract spec for ${contract.id}.\n`);
+  }
+  await harness.call('brick_init', { blueprint });
+  const configPath = join(harness.root, '.dsh-brick/config.yaml');
+  writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
+
+  const boardPath = harness.handle.service.readBlueprint().bricks.find((b) => b.id === 'board')!.path!;
+  const board = join(harness.root, boardPath);
+  mkdirSync(board, { recursive: true });
+  writeFileSync(join(board, 'index.mjs'), 'export const bus = 1;\n');
+  const { execFileSync } = await import('node:child_process');
+  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
+  execFileSync('git', ['-C', board, 'init', '--quiet', '--initial-branch=main'], { env: gitEnv });
+  execFileSync('git', ['-C', board, 'add', '-A'], { env: gitEnv });
+  execFileSync(
+    'git',
+    ['-C', board, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '--quiet', '--no-gpg-sign', '-m', 'init'],
+    { env: gitEnv },
+  );
+
+  {
+    const current = harness.handle.service.readBlueprint();
+    const declared: Blueprint = {
+      ...current,
+      bricks: current.bricks.map((b) =>
+        b.id === 'board' ? { ...b, delivery: { mode: 'git-archive' as const, mount_to: 'integration/vendor/board' } } : b,
+      ),
+    };
+    const applied = asRecord(
+      await harness.call('brick_upsert_brick', {
+        brick: declared.bricks.find((b) => b.id === 'board'),
+        base_revision: current.revision,
+      }),
+    );
+    if (asRecord(applied['outcome'])['kind'] !== 'applied') {
+      throw new Error(`declaring board's delivery failed: ${JSON.stringify(applied).slice(0, 300)}`);
+    }
+  }
+
+  let revision = harness.handle.service.readBlueprint().revision;
+  for (const contract of harness.handle.service.readBlueprint().contracts.slice(0, 1)) {
+    const frozen = asRecord(await harness.call('brick_freeze_contract', { contract_id: contract.id, base_revision: revision }));
+    revision = Number(frozen['revision']);
+  }
+  for (const status of ['verifying', 'ready'] as const) {
+    const current = harness.handle.service.readBlueprint();
+    const next: Blueprint = {
+      ...current,
+      bricks: current.bricks.map((b) => (b.id === 'board' ? { ...b, status } : b)),
+    };
+    const applied = asRecord(
+      await harness.call('brick_upsert_brick', {
+        brick: next.bricks.find((b) => b.id === 'board'),
+        base_revision: current.revision,
+      }),
+    );
+    if (asRecord(applied['outcome'])['kind'] !== 'applied') {
+      throw new Error(`stepping board to ${status} failed: ${JSON.stringify(applied).slice(0, 400)}`);
+    }
+  }
+  if (harness.handle.service.readBlueprint().bricks.find((b) => b.id === 'board')!.status !== 'ready') {
+    throw new Error('bootPublishable: board did not reach `ready`');
+  }
+  return { harness, registry, root: harness.root };
 }
