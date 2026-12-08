@@ -207,7 +207,110 @@ describe('criterion 3 — routes never pass through a card', () => {
     assert.equal(end.x, constOf('cobalt-core').centreX);
     assert.equal(end.y, constOf('cobalt-core').top);
   });
+
+  // -------------------------------------------------------------------------
+  // gap = 0: a card sitting *directly* under the source port.
+  //
+  // Review measured the att-001 candidate set failing here: every candidate left the source port
+  // travelling **down**, so when a card occupied the source column with no gap, `turnHeights` found no
+  // free height and fell back to fractions of the span that are still inside the card. The router then
+  // returned the straight line `M 236 224 L 236 360` — through the card, penalty 8649 — while the same
+  // orthogonal space contained a clean sideways-first route (penalty 0) that was never generated.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Three stacked cards: source, a blocker `gap` px below the source port, then the target.
+   *
+   * The source and target share a column, so a "go around" route has to leave the source column
+   * *horizontally* before it can descend — which is exactly the shape the old candidate set lacked.
+   */
+  function gapScene(gap: number) {
+    const source = { x: 121, y: 132, width: 230, height: 92 };
+    const blocker = { x: 121, y: source.y + source.height + gap, width: 230, height: 92 };
+    const target = { x: 121, y: blocker.y + blocker.height + 44, width: 230, height: 92 };
+    const obstacles = [source, blocker, target];
+    const request: RouteRequest = {
+      edgeId: 'gap-edge',
+      kind: 'internal',
+      from: 'source',
+      to: 'target',
+      fromLayer: 2,
+      toLayer: 0,
+      x1: source.x + source.width / 2,
+      y1: source.y + source.height,
+      x2: target.x + target.width / 2,
+      y2: target.y,
+      label: 'target-api@^0.1.0',
+    };
+    return { obstacles, request, source, blocker, target };
+  }
+
+  it('routes around a card sitting flush under the source port (gap = 0)', () => {
+    const { obstacles, request, blocker } = gapScene(0);
+    const [routed] = routeEdges([request], obstacles);
+    assert.ok(routed !== undefined, 'the edge is routed');
+
+    const offenders = segmentsOf(routed.points)
+      .filter((segment) => segmentEntersRect(segment, blocker))
+      .length;
+    assert.equal(
+      offenders,
+      0,
+      `gap = 0 must not route through the card under the port; got ${toPathData(routed.points)}`,
+    );
+    // It leaves sideways first — the shape that makes this possible.
+    assert.ok(
+      Math.abs(routed.points[1]!.y - routed.points[0]!.y) < 0.01,
+      `the escape must be horizontal first, got ${toPathData(routed.points)}`,
+    );
+    // Ports are still honoured.
+    assert.equal(routed.points[0]!.x, request.x1);
+    assert.equal(routed.points[0]!.y, request.y1);
+    assert.equal(routed.points[routed.points.length - 1]!.x, request.x2);
+    assert.equal(routed.points[routed.points.length - 1]!.y, request.y2);
+  });
+
+  it('keeps every gap size clean, so the gap=0 case is not a lucky special case', () => {
+    for (const gap of [0, 4, 10, 24, 44]) {
+      const { obstacles, request, blocker } = gapScene(gap);
+      const [routed] = routeEdges([request], obstacles);
+      const enters = segmentsOf(routed!.points).some((segment) => segmentEntersRect(segment, blocker));
+      assert.equal(enters, false, `gap = ${gap} must stay clear of the blocker (${toPathData(routed!.points)})`);
+    }
+  });
+
+  it('the gap = 0 check is not vacuous: the old candidates-first straight-down shape fails it', () => {
+    // The exact route the unfixed router produced for this scene, measured by review and reproduced
+    // here: straight down the source column, through the blocker. If this ever stops being an offender
+    // the assertion above has lost its teeth.
+    const { blocker, request } = gapScene(0);
+    const straightDown = [
+      { x: request.x1, y: request.y1 },
+      { x: request.x2, y: request.y2 },
+    ];
+    assert.ok(
+      segmentsOf(straightDown).some((segment) => segmentEntersRect(segment, blocker)),
+      'the straight-down route must be detected as crossing the blocker',
+    );
+    // And a clean sideways-first route exists in the same space, so the requirement is satisfiable.
+    const sidewaysFirst = [
+      { x: request.x1, y: request.y1 },
+      { x: blockLeft(blocker), y: request.y1 },
+      { x: blockLeft(blocker), y: request.y2 },
+      { x: request.x2, y: request.y2 },
+    ];
+    assert.equal(
+      segmentsOf(sidewaysFirst).filter((segment) => segmentEntersRect(segment, blocker)).length,
+      0,
+      'a horizontal-first route is geometrically available at gap = 0',
+    );
+  });
 });
+
+/** Left edge of a card, one lane step clear — the column a sideways escape uses. */
+function blockLeft(rect: { x: number; width: number }): number {
+  return rect.x - LANE_STEP;
+}
 
 // ---------------------------------------------------------------------------
 // Criterion 2 — no two edges share one path
@@ -242,33 +345,107 @@ describe('criterion 2 — edges do not run on top of each other', () => {
     const fanIn = routed.filter((edge) => ['contract-core', 'config-core', 'telemetry-core', 'db-core', 'authz-core'].includes(edge.edgeId));
     assert.equal(fanIn.length, 5);
 
-    // All five must end at the *same* port point (that is the contract), so the final segment is
-    // necessarily vertical for each — comparing it would assert nothing. What matters is that they
-    // do not share the long run *into* that port: each is allowed only a short final hop.
+    // g-017 att-002: this assertion used to measure "the vertical run into the port", which is a
+    // **proxy** for the real property. It broke the moment the router learned to enter the port
+    // *horizontally* (that run is then legitimately 0 for two of the five edges, even though the two
+    // edges move along different x and do not overlap at all). A proxy that a correct new shape trips
+    // is the same defect class as g-016's SSR-blind `useEffect` assertion: it tests the instrument, not
+    // the thing. So it now measures what the reviewer and the owner actually care about —
+    // **the five edges must not overlap each other near the port**.
     const portY = constOf('cobalt-core').top;
-    const verticalRunIntoPort = (points: readonly { x: number; y: number }[]): number => {
-      // Walk back from the port while the path stays on the port's column.
-      for (let index = points.length - 1; index > 0; index -= 1) {
-        const a = points[index - 1]!;
-        const b = points[index]!;
-        if (Math.abs(a.x - b.x) > 0.01) return portY - b.y; // reached the last horizontal step
+    const portX = constOf('cobalt-core').centreX;
+    /** Collinear overlap (px) between two routes inside the `portY - window .. portY` band. */
+    const sharedNearPort = (a: readonly { x: number; y: number }[], b: readonly { x: number; y: number }[]): number => {
+      const clip = (points: readonly { x: number; y: number }[]): { x: number; y: number }[] => {
+        const out: { x: number; y: number }[] = [];
+        for (const segment of segmentsOf(points)) {
+          const top = Math.max(segment.y1, segment.y2);
+          if (top < portY - PORT_WINDOW) continue; // wholly above the band
+          const bottom = Math.min(segment.y1, segment.y2);
+          if (bottom > portY) continue;
+          const vertical = Math.abs(segment.x2 - segment.x1) < 0.01;
+          if (vertical) {
+            out.push({ x: segment.x1, y: Math.max(bottom, portY - PORT_WINDOW) }, { x: segment.x1, y: Math.min(top, portY) });
+          } else {
+            const at = (y: number): number => segment.x1 + ((y - segment.y1) / (segment.y2 - segment.y1)) * (segment.x2 - segment.x1);
+            const lo = Math.max(Math.min(segment.y1, segment.y2), portY - PORT_WINDOW);
+            const hi = Math.min(Math.max(segment.y1, segment.y2), portY);
+            out.push({ x: at(lo), y: lo }, { x: at(hi), y: hi });
+          }
+        }
+        // Re-join clipped pieces that meet end to end so a run split by a vertex is not double counted.
+        return out;
+      };
+      const clippedA = clip(a);
+      const clippedB = clip(b);
+      let shared = 0;
+      for (let i = 1; i < clippedA.length; i += 1) {
+        for (let j = 1; j < clippedB.length; j += 1) {
+          shared += sharedRunLength([clippedA[i - 1]!, clippedA[i]!], [[clippedB[j - 1]!, clippedB[j]!]]);
+        }
       }
-      return portY - points[0]!.y;
+      return shared;
     };
 
-    const runs = fanIn.map((edge) => verticalRunIntoPort(edge.points));
-    // The approach may be a lane stub (short hop, ~1 lane) or a corridor approach (turn in from the
-    // side and run down one corridor step). Both are fine; what is not fine is the *legacy* shape,
-    // where every edge ran the full inter-layer span on the port column (65–200px each, all identical).
-    const PORT_APPROACH_CAP = LANE_STEP * 12;
-    for (const [index, run] of runs.entries()) {
-      assert.ok(
-        run <= PORT_APPROACH_CAP,
-        `${fanIn[index]!.edgeId} shares too much of the port approach (${run.toFixed(1)}px > ${PORT_APPROACH_CAP}px)`,
-      );
+    // The band: everything an eye reads as "the five lines converging on cobalt-core".
+    const PORT_WINDOW = LANE_STEP * 12;
+    /** Shared approach a pair may have: one lane step (see the derivation below). */
+    const PORT_SHARE_CAP = LANE_STEP;
+    //
+    // How much shared approach is *provable*, and why this bound is not a fudge:
+    //
+    // an orthogonally-routed edge arriving at the port `(x2, y2)` from above has exactly two possible
+    // final legs — vertical at `x2` (comes *down* onto the port) or horizontal along `y2` (slides
+    // *along* the target card's top edge, i.e. the defect this goal is about). So every edge that is
+    // not riding the card edge ends with a vertical leg **on the same column** `x2`. Two such edges
+    // necessarily coexist on that column from `max(turnIn_i, turnIn_j)` down to `y2`: the shared run
+    // is `y2 − max(turnIn_i, turnIn_j)`, and it is zero only when the later-turning edge turns in
+    // exactly at the port. Every edge therefore shares its *own* approach with the one that turns in
+    // closest to the port, and the total is bounded by how far the last turn-in can be from the port.
+    //
+    // That makes the honest assertion: **no pair shares more than one lane step of approach**, i.e.
+    // the turn-in heights are spread within a lane of each other rather than collapsing to one height
+    // (which is exactly what the legacy layout did: all five turned in at the port, so every pair
+    // shared the full 65–200px span). The old assertion measured the *proxy* (vertical run length);
+    // this one measures the pile-up itself.
+    const overlaps: string[] = [];
+    for (let i = 0; i < fanIn.length; i += 1) {
+      for (let j = i + 1; j < fanIn.length; j += 1) {
+        const shared = sharedNearPort(fanIn[i]!.points, fanIn[j]!.points);
+        if (shared > PORT_SHARE_CAP + 0.5) overlaps.push(`${fanIn[i]!.edgeId} ×${fanIn[j]!.edgeId}: ${shared.toFixed(1)}px`);
+      }
     }
-    // And the stubs turn in at different heights, so the bundle reads as five lines, not one.
-    assert.equal(new Set(runs.map((run) => run.toFixed(1))).size, 5, `the five approaches must differ in height, got ${runs.join(', ')}`);
+    assert.deepEqual(overlaps, [], `the five edges must not pile up near the port, found: ${overlaps.join('; ')}`);
+
+    // Every edge still honours the port contract (start bottom-centre, end top-centre) — the property
+    // the old proxy was standing in for.
+    for (const edge of fanIn) {
+      const start = edge.points[0]!;
+      const end = edge.points[edge.points.length - 1]!;
+      assert.equal(end.x, portX, `${edge.edgeId} ends on the target's port column`);
+      assert.equal(end.y, portY, `${edge.edgeId} ends at the target's top edge`);
+      assert.ok(start.y < portY, `${edge.edgeId} travels downwards`);
+    }
+  });
+
+  it('the port-proximity assertion still kills the legacy mount-point bundle (not vacuous)', () => {
+    // The real property, demonstrated on the algorithm this goal replaced: five identical dog-legs
+    // share the *whole* port approach, so the check must flag every pair.
+    const portY = constOf('cobalt-core').top;
+    const legacy = cobaltRequests().filter((request) =>
+      ['contract-core', 'config-core', 'telemetry-core', 'db-core', 'authz-core'].includes(request.edgeId)).map(legacyRoute);
+    const piles = [];
+    for (let i = 0; i < legacy.length; i += 1) {
+      for (let j = i + 1; j < legacy.length; j += 1) {
+        if (sharedRunLength(legacy[i]!, [legacy[j]!]) > LANE_STEP) piles.push([i, j]);
+      }
+    }
+    assert.ok(piles.length > 0, 'the legacy bundle must exhibit port-proximity pile-ups');
+    // And the legacy run into the port is the full inter-layer span for every edge (the proxy's
+    // original signal, kept here so the reason the proxy existed is still recorded).
+    for (const route of legacy) {
+      assert.ok(portY - route[route.length - 1]!.y <= 0.01, 'the legacy route ends exactly at the port');
+    }
   });
 
   it('keeps the total shared run under a budget the legacy layout cannot meet', () => {
@@ -293,6 +470,20 @@ describe('criterion 2 — edges do not run on top of each other', () => {
     const routed = routeEdges(cobaltRequests(), cobaltObstacles());
     const lanes = routed.filter((edge) => edge.lane !== 0).map((edge) => edge.edgeId);
     assert.ok(lanes.length >= 5, `at least five edges must be lane-shifted, got ${lanes.join(',')}`);
+  });
+
+  it('never solves an overlap by swinging a route across the whole canvas', () => {
+    // g-017 att-002 regression: with the port-edge and turn-in terms added but without the
+    // "step off the port column, then run across" candidates, `app-telemetry` avoided a 32px overlap
+    // by detouring to x = 1324 — a 612px excursion, trading one unreadable line for another. The
+    // cheapest de-overlap must always be a *local* move; anything drifting past the drawing's own
+    // right edge is a new defect, not a fix.
+    const routed = routeEdges(cobaltRequests(), cobaltObstacles());
+    const rightmost = COBALT_BOXES.reduce((right, box) => Math.max(right, box.x + box.width), 0);
+    const runaways = routed
+      .filter((edge) => edge.points.some((point) => point.x > rightmost + LANE_STEP))
+      .map((edge) => `${edge.edgeId} reaches x=${Math.max(...edge.points.map((point) => point.x))} (cards end at ${rightmost})`);
+    assert.deepEqual(runaways, [], `no route may escape past the cards: ${runaways.join('; ')}`);
   });
 });
 

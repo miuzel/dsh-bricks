@@ -112,6 +112,36 @@ run_case "E6-thin-hit-area" client/components/EdgeLayer.tsx "$PAIRS"
 expect "    labelFill: hovered ? TOKENS.labelPrimary : TOKENS.labelTertiary," "    labelFill: TOKENS.labelTertiary,"
 run_case "E7-label-not-highlighted" client/components/EdgeLayer.tsx "$PAIRS"
 
+# --- E8: no horizontal-first candidates (the att-002 gap=0 fix) ----------------------------
+# Restores the att-001 candidate set exactly: the router can no longer leave the source column
+# sideways, so a card sitting flush under the port pushes the route straight through it again.
+expect '  const exits = horizontalExits(request, lane, obstacles, cellsAt);' '  const exits: readonly number[] = [];'
+run_case "E8-no-horizontal-first" client/edge-router.ts "$PAIRS"
+
+# --- E9: horizontal exits offered but never reachable ------------------------------------
+# The candidates exist, but the exit columns are pinned to the port column, so nothing can actually
+# escape a flush blocker while still *looking* like the fix is present.
+expect '    if (!Number.isFinite(x) || Math.abs(x - x1) < 0.01 || x <= LANE_STEP) return;' '    if (Math.abs(x - x1) < 0.01) return;'
+run_case "E9-exits-collapse-to-port-column" client/edge-router.ts "$PAIRS"
+
+# --- E10: no penalty for riding the target card's top edge --------------------------------
+# Review's att-002 finding: a route ending with a horizontal leg along y2 slides across the target
+# card's top edge and stacks the fan-in on it. Without the term the cheap shape wins again.
+expect "  if (Math.abs(prev.y - end.y) > 0.01) return 0;" "  if (Math.abs(prev.y - end.y) > 0.01) return 0; if (points) return 0;"
+run_case "E10-no-port-edge-penalty" client/edge-router.ts "$PAIRS"
+
+# --- E11: turn-in heights spread too far above the port -----------------------------------
+# The att-002 regression: distinct turn-in heights are not enough if they are *far* from the port —
+# the shared port-column run then exceeds one lane step for some pair.
+expect '  const stubY = y2 - LANE_STEP * ((Math.abs(lane) + 1) / (2 * Math.max(1, Math.abs(lane)) + 2));' '  const stubY = y2 - LANE_STEP * (Math.abs(lane) + 1) * 3;'
+run_case "E11-turn-in-too-far-from-port" client/edge-router.ts "$PAIRS"
+
+# --- E12: no "step off the port column, then across" family ------------------------------
+# The router must find a local escape from a shared source column. Without the family it either shares
+# the column run or detours across the canvas (measured: x = 1324, a 612px excursion).
+expect "  const stepOffs = [LANE_STEP, LANE_STEP * 2, -LANE_STEP, -LANE_STEP * 2];" "  const stepOffs: readonly number[] = [];"
+run_case "E12-no-step-off-family" client/edge-router.ts "$PAIRS"
+
 echo "---"
 echo "mutation cases: $((pass+fail))  red-as-expected: $pass  still-green: $fail"
 if [ "$fail" -gt 0 ]; then

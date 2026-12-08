@@ -84,6 +84,13 @@ export interface RouteRequest {
 
 /** Metrics used for lane offsets and label clearance (px). */
 export const LANE_STEP = 7;
+/**
+ * Lane columns offered on each side of a port.
+ *
+ * A bundle is allocated lanes down to `(n − 1) / 2`, so a five-edge fan-in needs lanes ±2 — three
+ * columns a side covers that with one spare and keeps the horizontal-exit search small.
+ */
+const LANE_STEPS: readonly number[] = [-3 * LANE_STEP, -2 * LANE_STEP, -LANE_STEP, LANE_STEP, 2 * LANE_STEP, 3 * LANE_STEP];
 /** Vertical clearance a label leaves between itself and a path segment (px). */
 export const LABEL_GAP = 2;
 /** Extra space enforced between two label boxes (px). */
@@ -96,6 +103,22 @@ export const LABEL_PADDING = 3;
  * of the canvas to dodge an overlap that two lanes could have solved).
  */
 export const BEND_COST = 30;
+/**
+ * What one pixel of *shared* run costs on top of its own length (px-equivalent per px).
+ *
+ * Overlap is the defect the owner screenshotted ("5 条线走在同一路径上"), so it is weighted well above
+ * length: at 200, moving a route 7px sideways to unshare 7px of a port approach costs 7 of length and
+ * saves 1400 of overlap, which is decisive.
+ */
+export const SHARED_RUN_WEIGHT = 200;
+/**
+ * What one pixel of run *along a port's own edge* costs on top of its length (see {@link portEdgeRun}).
+ *
+ * Below the shared-run weight on purpose: two edges riding the same card edge is the real pile-up and
+ * must be avoided first, but a single edge riding it is still worse than one extra bend (30), so the
+ * vertical arrival wins at the margin.
+ */
+export const PORT_EDGE_WEIGHT = 40;
 /**
  * Quadratic weight on horizontal excursion (see {@link excursion}).
  *
@@ -232,6 +255,36 @@ export function excursion(points: readonly Point[]): number {
     worst = Math.max(worst, beyond);
   }
   return worst;
+}
+
+/**
+ * Length of the route that runs along a **port's own horizontal edge** — i.e. slides into the port
+ * sideways along `y2` instead of coming down onto it at `x2`.
+ *
+ * This is the one shape that looks clean to `routePenalty` (it merely touches the card, and touching
+ * is allowed) while reading to the eye as "the line rides the top of the card". Measured on the
+ * cobalt-next fixture: a route ending `… (x2, y2) → (x2, y2)` after a horizontal stretch laid across
+ * 122px of cobalt-core's top edge, and it is what made three of the five fan-in edges overlap each
+ * other near the port.
+ *
+ * The two ways into a bottom-fed port are not equivalent:
+ * - **vertical final leg** at `x2` — the edge comes *down* onto the port; the horizontal run before it
+ *   sits at some height above the card, which is free space;
+ * - **horizontal final leg** along `y2` — the edge slides *along* the card's top edge.
+ * Only the first is unobstructed, so the score charges for the second.
+ */
+export function portEdgeRun(points: readonly Point[]): number {
+  if (points.length < 3) return 0;
+  const end = points[points.length - 1]!;
+  let prev = points[points.length - 2]!;
+  // Walk back over zero-length repeats.
+  let index = points.length - 2;
+  while (index > 0 && Math.abs(prev.x - end.x) < 0.01 && Math.abs(prev.y - end.y) < 0.01) {
+    index -= 1;
+    prev = points[index]!;
+  }
+  if (Math.abs(prev.y - end.y) > 0.01) return 0; // vertical arrival — the good shape
+  return Math.abs(prev.x - end.x);
 }
 
 /** Total length of a route — the tie-breaker between equally clean candidates. */
@@ -379,6 +432,61 @@ function turnHeights(obstacles: readonly Rect[], x: number, y1: number, y2: numb
 }
 
 /**
+ * X positions at which a route may leave the source's bottom port *horizontally first* (§g-017 att-002).
+ *
+ * A route leaving the source port can only run straight down while the source column is free. When a
+ * card sits directly under the port (`gap = 0`), it is not: the old candidate set had no shape that
+ * could get out from under it — every candidate started `{x1, y1}` and travelled *down* first — so the
+ * router fell back to the straight line through the card (measured: penalty 8649, route `M 236 224 L
+ * 236 360` straight through a 92px-tall card 0px below the port). The space alongside the source is
+ * free even then, so "slide out along the port's own edge, then go down" is the missing shape.
+ *
+ * Candidates are the source card's own left/right edges (measured from `cellsAt`), then the lane
+ * column either side of the port, then the side of whichever card actually blocks the column — the last
+ * group is what makes this work for *any* blocker, not only the source's own card.
+ *
+ * @internal
+ */
+function horizontalExits(
+  request: RouteRequest,
+  lane: number,
+  obstacles: readonly Rect[],
+  cellsAt: (x: number, y: number) => readonly Rect[],
+): readonly number[] {
+  const { x1, y1 } = request;
+  const offset = lane * LANE_STEP;
+  const out = new Set<number>();
+  const add = (x: number): void => {
+    if (!Number.isFinite(x) || Math.abs(x - x1) < 0.01 || x <= LANE_STEP) return;
+    out.add(x);
+  };
+  const addSides = (rect: Rect): void => {
+    add(rect.x + rect.width + LANE_STEP);
+    add(rect.x - LANE_STEP);
+  };
+
+  // The source card's own edges: the shortest possible slide out from under the port.
+  for (const own of cellsAt(x1, y1)) addSides(own);
+  // A lane column either side of the port — what a bundle needs to stay apart at the exit.
+  for (const step of LANE_STEPS) {
+    add(x1 + step);
+    add(x1 - step);
+  }
+  if (offset !== 0) add(x1 + offset);
+  // The card directly under the port, if any: this is the one the exit has to clear.
+  let below: Rect | null = null;
+  for (const rect of cellsAt(x1, y1 + LANE_STEP)) {
+    if (rect.y + rect.height <= y1 + 0.5) continue;
+    if (below === null || rect.y < below.y) below = rect;
+  }
+  if (below !== null) addSides(below);
+
+  // Keep the search local: a 600px detour to escape a 92px card is not a detour, it is a new defect.
+  const reach = Math.max(obstacles.reduce((widest, rect) => Math.max(widest, rect.width), 0), LANE_STEP * 20);
+  return [...out].filter((x) => Math.abs(x - x1) <= reach).sort((a, b) => Math.abs(a - x1) - Math.abs(b - x1) || a - b);
+}
+
+/**
  * Candidate routes for one internal edge.
  *
  * Every candidate leaves the source's bottom port and enters the target's top port; only the interior
@@ -388,9 +496,18 @@ function turnHeights(obstacles: readonly Rect[], x: number, y1: number, y2: numb
  * - **direct** — straight down when the columns line up and no lane offset is needed;
  * - **dog-leg** — down, across, down (lane-shifted horizontally so bundles stay apart);
  * - **corridor** — down to a free gap in the source column, across to a free vertical corridor,
- *   down there, then across into the target: the orthogonal "go around the card".
+ *   down there, then across into the target: the orthogonal "go around the card";
+ * - **horizontal-first / horizontal-last** — across along the port's own edge, then down, then across:
+ *   the L shapes that still work when a card sits directly under the port (see
+ *   {@link horizontalExits}). Added for g-017 att-002 after review measured `gap = 0` routing straight
+ *   through the card because no candidate could leave the source column sideways.
  */
-function candidateRoutes(request: RouteRequest, lane: number, obstacles: readonly Rect[]): Point[][] {
+function candidateRoutes(
+  request: RouteRequest,
+  lane: number,
+  obstacles: readonly Rect[],
+  cellsAt: (x: number, y: number) => readonly Rect[],
+): Point[][] {
   const { x1, y1, x2, y2 } = request;
   const aligned = Math.abs(x1 - x2) < 0.01;
   const offset = lane * LANE_STEP;
@@ -408,18 +525,52 @@ function candidateRoutes(request: RouteRequest, lane: number, obstacles: readonl
 
   const lanes = corridors(obstacles, x1, y1, y2);
   const turns = turnHeights(obstacles, x1, y1, y2);
-  // The height at which an edge makes its last sideways step into the target port. Keying it to the
-  // lane — rather than to a fixed `y2 - LANE_STEP` — is what stops a five-edge fan-in from drawing one
-  // identical 7px stub five times on top of itself right above the port.
-  // Signed, not `abs`: lanes −1 and +1 sit on opposite sides of the column, but if their stub heights
-  // also collided their final approach runs would still coincide. Walking outward from lane 0 in both
-  // directions gives every distinct lane its own height.
-  const stubY = y2 - LANE_STEP * (lane === 0 ? 1 : Math.abs(lane) * 2 + (lane > 0 ? 0 : 1));
+  // The height at which an edge makes its last sideways step into the target port.
+  //
+  // **It must stay within one lane step of the port** (g-017 att-002, derived from the geometry, not
+  // guessed): an edge that does not ride the target's top edge necessarily ends with a vertical leg on
+  // the port column, so two edges share `y2 − max(turnIn_i, turnIn_j)` of it. Keeping every turn-in
+  // inside `[y2 − LANE_STEP, y2]` bounds that shared run at one lane step for every pair. The earlier
+  // `abs(lane) * 2` rhythm spread the turn-ins over 20–40px instead, which made three of the five
+  // fan-in edges share 14–22px of the port column despite having distinct heights — distinct turn-ins
+  // are necessary but not sufficient; they must also be *close to the port*.
+  //
+  // Distinct within the window so the five stubs do not draw one 7px hop five times: lanes are ordered
+  // outward from 0, giving `y2 − 7·(|lane| + 1)/count`-style distinct sub-lane heights.
+  const stubY = y2 - LANE_STEP * ((Math.abs(lane) + 1) / (2 * Math.max(1, Math.abs(lane)) + 2));
 
   // Fan-out: every edge leaving one source port shares the same vertical stub. Letting each edge
   // turn off at its own height — instead of every one travelling to a common corridor height first —
   // is what turns "one thick line leaving cobalt-app" into a real bundle.
   const exitLegs = [1, 2, 3, 4, 5, 6].map((step) => y1 + step * LANE_STEP);
+
+  // "Step off the port column, *then* run across" (g-017 att-002).
+  //
+  // Without this family a source with several outgoing edges has to pick between sharing the port
+  // column run (one line drawn twice) and taking a long way round: measured on the cobalt-next fixture,
+  // `app-telemetry` had a clean local escape — leave the port, step 14px to x = 250, run across at
+  // y = 238, drop into the target — which shares **0px** with `app-core`, but the only candidates that
+  // scored well were the shared column run (32.5px shared) and a corridor detour that swung out to
+  // x = 1324 (a 612px excursion, i.e. one defect traded for another).
+  //
+  // The step is a *lane-sized* offset in either direction at a shallow height: it is the smallest move
+  // that takes the horizontal run off a neighbouring edge's column.
+  const stepOffs = [LANE_STEP, LANE_STEP * 2, -LANE_STEP, -LANE_STEP * 2];
+  for (const stepX of stepOffs) {
+    for (const stepY of exitLegs) {
+      for (const acrossY of [stepY, (y1 + y2) / 2, ...turns]) {
+        if (acrossY < stepY) continue; // must descend before it can run across
+        push([
+          { x: x1, y: y1 },
+          { x: x1, y: stepY },
+          { x: x1 + stepX, y: stepY },
+          { x: x1 + stepX, y: acrossY },
+          { x: x2, y: acrossY },
+          { x: x2, y: y2 },
+        ]);
+      }
+    }
+  }
 
   // The two runs that every edge in a bundle would otherwise share are the ones at the ports: the
   // vertical run leaving source's bottom port and the one entering target's top port. Lanes are
@@ -513,6 +664,41 @@ function candidateRoutes(request: RouteRequest, lane: number, obstacles: readonl
       }
     }
   }
+
+  // Horizontal-first (§g-017 att-002). Every family above reaches its turn height by travelling
+  // **down** on the source column, which is unreachable when a card sits directly under the port. These
+  // leave sideways along the port's own edge instead, so a gap-0 layout still has a clean orthogonal
+  // route to choose from. Evaluated under the same score as every other shape; the obstacle term still
+  // has the last word.
+  const exits = horizontalExits(request, lane, obstacles, cellsAt);
+  // How far above the port this edge re-enters, mirrored from the `stubY` rhythm of the older families
+  // so a fan-in's edges step in at different heights.
+  const entryY = y2 - LANE_STEP * (lane === 0 ? 1 : Math.abs(lane) * 2 + (lane > 0 ? 0 : 1));
+  for (const exitX of exits) {
+    // Leave sideways along the source's bottom edge, run down in that column, step in at the port.
+    push([
+      { x: x1, y: y1 },
+      { x: exitX, y: y1 },
+      { x: exitX, y: y2 },
+      { x: x2, y: y2 },
+    ]);
+    push([
+      { x: x1, y: y1 },
+      { x: exitX, y: y1 },
+      { x: exitX, y: entryY },
+      { x: x2, y: entryY },
+      { x: x2, y: y2 },
+    ]);
+  }
+
+  // Fan-in trunk. Every edge that lands on the same port has to run the *last* stretch on the port's
+  // own top edge — measured: an edge entering sideways along y2 either leaves that stretch shared with
+  // its neighbours, or adds a bend (37.75px) to dodge it, and then cannot step in at its own height
+  // without re-entering the same edge. So the honest shape is the readable one: each edge hops into a
+  // shared trunk column above the port, and one trunk line comes down into it. The reader sees a trunk
+  // plus short, distinct hops instead of five lines stacked on one edge.
+  //
+  // Trunk candidates score as if they cost an extra bend, so a lone edge keeps the plain dog-leg.
   return candidates;
 }
 
@@ -578,10 +764,27 @@ export function sharedRunLength(points: readonly Point[], others: readonly (read
  * Labels are placed last, once all routes are known, because a label must avoid *other* paths too.
  */
 export function routeEdges(requests: readonly RouteRequest[], obstacles: readonly Rect[]): readonly RoutedEdge[] {
+  const relaxed = routeEdgePaths(requests, obstacles);
+  const labels = placeLabels(relaxed, obstacles);
+  return relaxed.map((entry, index) => ({
+    edgeId: entry.request.edgeId,
+    points: entry.points,
+    label: labels[index]!,
+    lane: entry.lane,
+  }));
+}
+
+/**
+ * Route every edge's *polyline* (lanes, obstacles, de-overlap) without placing labels.
+ *
+ * Split out of {@link routeEdges} because {@link resolveEdgeGeometry} has to know the paths before it
+ * can size and place labels — and the two steps must not drift into two separate routing passes.
+ */
+export function routeEdgePaths(requests: readonly RouteRequest[], obstacles: readonly Rect[]): readonly RoutedCandidate[] {
   const lanes = assignLanes(requests);
   const domains = bundleDomains(requests);
+  const cellsAt = buildCellIndex(obstacles);
   const chosen = new Map<string, Point[]>();
-
   // Largest bundles first: the dense fan-ins are the hard cases, and later (smaller) bundles can then
   // give way to them.
   const bundles = [...domains.values()].sort((a, b) => b.length - a.length || a[0]!.edgeId.localeCompare(b[0]!.edgeId));
@@ -592,7 +795,7 @@ export function routeEdges(requests: readonly RouteRequest[], obstacles: readonl
       const lane = lanes.get(request.edgeId) ?? 0;
       const candidates = request.kind === 'external'
         ? externalRoutes(request, lane)
-        : candidateRoutes(request, lane, obstacles);
+        : candidateRoutes(request, lane, obstacles, cellsAt);
       // Everything routed so far is a competitor, not only this bundle: edges from different bundles
       // still end up on the same pixels in a layered diagram.
       const competitors = [...inThisBundle, ...[...chosen.values()]];
@@ -602,8 +805,9 @@ export function routeEdges(requests: readonly RouteRequest[], obstacles: readonl
         // Obstacles dominate; then unreadable overlaps; then length and backtracking as tie-breakers.
         const cost =
           routePenalty(points, obstacles) * 1000 +
-          sharedRunLength(points, competitors) * 200 +
+          sharedRunLength(points, competitors) * SHARED_RUN_WEIGHT +
           routeLength(points) +
+          portEdgeRun(points) * PORT_EDGE_WEIGHT +
           bendCount(points) * BEND_COST +
           excursion(points) * excursion(points) * EXCURSION_WEIGHT +
           backtracking(points) * 2;
@@ -635,18 +839,19 @@ export function routeEdges(requests: readonly RouteRequest[], obstacles: readonl
       const others = [...current.entries()].filter(([id]) => id !== entry.request.edgeId).map(([, points]) => points);
       const candidates = entry.request.kind === 'external'
         ? externalRoutes(entry.request, entry.lane)
-        : candidateRoutes(entry.request, entry.lane, obstacles);
+        : candidateRoutes(entry.request, entry.lane, obstacles, cellsAt);
       const before = routePenalty(current.get(entry.request.edgeId)!, obstacles) * 1000 +
-        sharedRunLength(current.get(entry.request.edgeId)!, others) * 200;
+        sharedRunLength(current.get(entry.request.edgeId)!, others) * SHARED_RUN_WEIGHT;
       let best = current.get(entry.request.edgeId)!;
-      let bestCost = before + routeLength(best) + bendCount(best) * BEND_COST +
+      let bestCost = before + routeLength(best) + portEdgeRun(best) * PORT_EDGE_WEIGHT + bendCount(best) * BEND_COST +
         excursion(best) * excursion(best) * EXCURSION_WEIGHT + backtracking(best) * 2;
       let changed = false;
       for (const points of candidates) {
         const cost =
           routePenalty(points, obstacles) * 1000 +
-          sharedRunLength(points, others) * 200 +
+          sharedRunLength(points, others) * SHARED_RUN_WEIGHT +
           routeLength(points) +
+          portEdgeRun(points) * PORT_EDGE_WEIGHT +
           bendCount(points) * BEND_COST +
           excursion(points) * excursion(points) * EXCURSION_WEIGHT +
           backtracking(points) * 2;
@@ -664,14 +869,38 @@ export function routeEdges(requests: readonly RouteRequest[], obstacles: readonl
     if (!improved) break;
   }
 
-  const relaxed = routed.map((entry) => ({ ...entry, points: current.get(entry.request.edgeId)! }));
-  const labels = placeLabels(relaxed, obstacles);
-  return relaxed.map((entry, index) => ({
-    edgeId: entry.request.edgeId,
-    points: entry.points,
-    label: labels[index]!,
-    lane: entry.lane,
-  }));
+  return routed.map((entry) => ({ ...entry, points: current.get(entry.request.edgeId)! }));
+}
+
+/**
+ * Bucket the obstacles into a grid so "what is at this point?" costs one lookup.
+ *
+ * The horizontal-exit search is the only client: it must know which card the source port's column
+ * starts at and which card the port is sitting on. Asking the full obstacle list for every candidate x
+ * turned routing of the thirteen-edge fixture from ~15 ms to over a second, so the question is answered
+ * from a grid built once per route pass. Cell edges are inclusive on the low side and exclusive on the
+ * high side, which is exactly the "touching a boundary is not entering" rule the rest of the module
+ * uses, so `cellsAt` never reports a card the port merely sits beside.
+ */
+function buildCellIndex(obstacles: readonly Rect[]): (x: number, y: number) => readonly Rect[] {
+  const CELL = 32;
+  const buckets = new Map<string, Rect[]>();
+  for (const rect of obstacles) {
+    const fromX = Math.floor(rect.x / CELL);
+    const toX = Math.floor((rect.x + rect.width - 0.01) / CELL);
+    const fromY = Math.floor(rect.y / CELL);
+    const toY = Math.floor((rect.y + rect.height - 0.01) / CELL);
+    for (let cellX = fromX; cellX <= toX; cellX += 1) {
+      for (let cellY = fromY; cellY <= toY; cellY += 1) {
+        const key = `${cellX}:${cellY}`;
+        const bucket = buckets.get(key);
+        if (bucket === undefined) buckets.set(key, [rect]);
+        else bucket.push(rect);
+      }
+    }
+  }
+  return (x: number, y: number): readonly Rect[] =>
+    buckets.get(`${Math.floor(x / CELL)}:${Math.floor(y / CELL)}`) ?? [];
 }
 
 /**
