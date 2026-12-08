@@ -27,7 +27,6 @@ import { createE2EHost, makeTempRoot } from './fixtures.ts';
 import { createProposal, readBlueprintYaml, writeBlueprint } from '../../core/storage.ts';
 
 const SOURCE = '/home/miuzel/workspace/cobalt-next/.dsh-brick-project';
-const MASTER = 'master-session';
 
 const root = makeTempRoot();
 mkdirSync(join(root, 'cobalt'), { recursive: true });
@@ -141,7 +140,6 @@ try {
   const okB = await host.http('POST', `/proposals/${propB}/approve`, {});
   assert.equal(okB.statusCode, 200, String(okB.body).slice(0, 300));
   assert.equal(okB.json<{ revision: number }>().revision, revB + 1);
-  const revC = revisionOnDisk();
   const okC = await host.http('POST', `/proposals/${propC}/approve`, {});
   // Both proposals edit the *same* brick from the same base, so the second is a real conflict —
   // which is the point: consecutive approvals never silently overwrite each other.
