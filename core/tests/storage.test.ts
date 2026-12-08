@@ -13,6 +13,7 @@ import {
   editProposal,
   getProposal,
   initStructure,
+  landProposalCandidate,
   listProposals,
   parseConfig,
   readBlueprintYaml,
@@ -1499,21 +1500,66 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
     assert.equal(onDisk.bricks.find((b) => b.id === 'audit')!.version, '1.0.1', 'outside work must survive');
   });
 
-  it('a proposal written before base_snapshot existed still approves, but says it cannot prove a conflict', () => {
-    const { root } = init('no-siblings');
-    const bp = readBlueprintYaml(root);
-    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
-    // Strip the snapshot, exactly like a proposal file written by an older engine.
-    const file = join(root, '.dsh-brick/proposals', `${id}.json`);
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    delete parsed['base_snapshot'];
-    writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
-    bumpAudit(root, '1.0.1');
+  /**
+   * The legacy path is not a corner case: every proposal already sitting in `cobalt-next` was written
+   * before `base_snapshot` existed, so this is the code that will actually run there.
+   *
+   * With no base there is no delta, so the candidate *is* the whole landing. That is safe when the
+   * blueprint has not moved (nothing can be overwritten) and catastrophic when it has (the snapshot
+   * silently deletes everything written since). The engine refuses in the unsafe case.
+   */
+  describe('legacy proposals without base_snapshot', () => {
+    /** Create a proposal, then strip the snapshot exactly like a pre-g-019 proposal file. */
+    function legacyProposal(root: string, brickId: string): string {
+      const bp = readBlueprintYaml(root);
+      const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, brickId, brickId), actor: master, title: brickId }).id;
+      const file = join(root, '.dsh-brick/proposals', `${id}.json`);
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      delete parsed['base_snapshot'];
+      writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
+      return id;
+    }
 
-    const approved = approveProposal({ rootDir: root, id, actor: user });
-    assert.equal(approved.drift.base_snapshot, false);
-    assert.equal(approved.drift.stale, true);
-    assert.equal(approved.revision, 3);
+    it('still approves when it is not stale (nothing to overwrite)', () => {
+      const { root } = init('no-siblings');
+      const id = legacyProposal(root, 'reports');
+      const approved = approveProposal({ rootDir: root, id, actor: user });
+      assert.equal(approved.drift.base_snapshot, false);
+      assert.equal(approved.drift.stale, false);
+      assert.equal(approved.revision, 2);
+      assert.equal(readBlueprintYaml(root).bricks.some((b) => b.id === 'reports'), true);
+    });
+
+    it('refuses when stale instead of silently reverting later work (no side effects)', () => {
+      const { root } = init('no-siblings');
+      const id = legacyProposal(root, 'reports');
+      bumpAudit(root, '1.0.1'); // the blueprint moves on
+      const before = snapshotTree(root);
+      const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+      assert.equal(err.details['reason'], 'no_base_snapshot');
+      assert.equal(err.details['proposalBaseRevision'], 1);
+      assert.equal(err.details['currentRevision'], 2);
+      // Actionable: it says *why* and *what to do*, not just "nope".
+      assert.match(err.message, /without a creation-time blueprint snapshot/);
+      assert.match(err.message, /would revert every change made since revision 1/);
+      assert.match(err.message, /Reject this proposal and resubmit/);
+      assert.deepEqual(snapshotTree(root), before);
+      assert.equal(getProposal(root, id).status, 'pending');
+      // The audit bump is still on disk: the refusal did not touch it.
+      assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'audit')!.version, '1.0.1');
+    });
+
+    it('mutation guard: the refusal is what stops the loss, not luck', () => {
+      // Landing the legacy snapshot verbatim on a moved blueprint drops the outside work — the
+      // helper documents exactly why the caller must not reach it in this state.
+      const { root } = init('no-siblings');
+      const bp = readBlueprintYaml(root);
+      const candidate = withNewBrick(bp, 'reports', 'Reports');
+      const current = { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version: '1.0.1' } : b)), revision: 2 };
+      const landed = landProposalCandidate(null, current, candidate);
+      assert.equal(landed.bricks.some((b) => b.id === 'reports'), true);
+      assert.equal(landed.bricks.find((b) => b.id === 'audit')!.version, '1.0.0', 'verbatim landing loses the outside edit');
+    });
   });
 
   it('an approver-pinned base that matches neither the proposal nor the disk is still a REVISION_CONFLICT (no side effects)', () => {

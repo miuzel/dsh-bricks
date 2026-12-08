@@ -324,16 +324,32 @@ export function PendingProposalSummary(props: {
   const span = currentRevision === undefined ? 0 : currentRevision - proposal.base_revision;
   const stale = currentRevision !== undefined && span > 0;
   const staleParams = { base: proposal.base_revision, current: currentRevision ?? proposal.base_revision, span };
+  /**
+   * No creation-time snapshot ⇒ the overwrite check **could not run**. That is a different, and
+   * more important, uncertainty than "how far behind is it": a span is a number the user can weigh,
+   * whereas "unprovable" means the only defence left is the reader's own eyes on the change list.
+   * So it gets its own `error`-tone band rendered *above* the diff, not folded into the warn chip —
+   * a queryable `data-provable` keeps the distinction machine-checkable (g-019 ruling 2).
+   */
+  const unprovable = stale && proposal.base_snapshot === undefined;
   return React.createElement(
     'div',
     { style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs, fontSize: FONT.body } },
     React.createElement('span', { style: { color: TOKENS.labelTertiary, fontSize: FONT.small } },
       t('proposal.baseRevision', { revision: proposal.base_revision })),
     stale
-      ? React.createElement(Chip, { tone: 'warn', testId: 'proposal-stale' }, t(
-          proposal.base_snapshot === undefined ? 'proposal.stale.unknownBase' : 'proposal.stale',
-          staleParams,
-        ))
+      ? React.createElement(Chip, {
+          tone: 'warn',
+          testId: 'proposal-stale',
+          title: t('proposal.staleHint'),
+        }, t('proposal.stale', staleParams))
+      : null,
+    unprovable
+      ? React.createElement(
+          Notice,
+          { tone: 'error', testId: 'proposal-unprovable' },
+          t('proposal.stale.unprovable', staleParams),
+        )
       : null,
     // The change list comes first: it is what the decision is actually about (g-016).
     React.createElement(ProposalDiffView, { proposal, t }),

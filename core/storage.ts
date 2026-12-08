@@ -797,8 +797,11 @@ const MERGED_SECTIONS: readonly EntitySection[] = ['layers', 'bricks', 'siblings
  * Entity ids are unique across sections (validated), so "the proposal changed layer X" cannot be
  * confused with a brick that happens to share the id.
  *
- * @param baseSnapshot `null` for a legacy proposal without a snapshot: there is no delta to compute,
- *   so the candidate is returned unchanged (the pre-existing behaviour).
+ * @param baseSnapshot `null` for a legacy proposal without a snapshot. There is no delta to compute,
+ *   so the candidate *is* the whole landing — which is only safe when nothing else has been written
+ *   since `base_revision`. With drift, writing it verbatim reverts everyone else's later work (the
+ *   exact silent loss this function exists to prevent), so that case is refused by the caller
+ *   instead of being "best-effort" merged. See `approveProposalLocked`.
  */
 export function landProposalCandidate(
   baseSnapshot: Blueprint | null,
@@ -1655,10 +1658,32 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
     );
   }
 
-  const preview = previewProposal(current, proposal.blueprint);
+  /**
+   * Fail-closed on the one case the overwrite check cannot cover.
+   *
+   * A proposal written before `base_snapshot` existed carries only a full snapshot and no base to
+   * diff it against. If the blueprint has not moved, that snapshot *is* the landing and nothing can
+   * be lost. If it has moved, applying the snapshot verbatim reverts every entity created since —
+   * silent data loss. We refuse rather than guess, and say exactly what to do about it.
+   */
+  if (proposal.base_snapshot === undefined && proposal.base_revision !== current.revision) {
+    throw new BricksError(
+      'PROPOSAL_CONFLICT',
+      `PROPOSAL_CONFLICT: proposal ${proposal.id} was created at revision ${proposal.base_revision} without a creation-time blueprint snapshot, and the blueprint is now at revision ${current.revision}. Applying its snapshot verbatim would revert every change made since revision ${proposal.base_revision}, and without a base snapshot the engine cannot tell which of its changes overlap with those. Reject this proposal and resubmit it on top of the current revision ${current.revision}.`,
+      {
+        proposalId: proposal.id,
+        proposalBaseRevision: proposal.base_revision,
+        currentRevision: current.revision,
+        reason: 'no_base_snapshot',
+        conflicts: [],
+      },
+    );
+  }
+
   // What actually lands: the proposal's delta on top of the current blueprint (never the raw
   // snapshot, which would revert everything the outside world added since `base_revision`).
   const landing = landProposalCandidate(proposal.base_snapshot ?? null, current, proposal.blueprint);
+  const preview = previewProposal(current, landing);
 
   const currentBrickById = indexById(current.bricks);
   const candidateBrickById = indexById(landing.bricks);

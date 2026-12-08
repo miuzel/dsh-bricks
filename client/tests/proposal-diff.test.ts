@@ -651,10 +651,38 @@ describe('g-019 — the banner shows how far a pending proposal has drifted', ()
     const legacy = proposalFixture();
     delete (legacy as { base_snapshot?: unknown }).base_snapshot;
     const markup = render(React.createElement(ProposalBanner, { ...bannerProps, proposals: [legacy], currentRevision: 19 }));
+    // The warn chip still reports the span …
     const stale = regions(markup, 'proposal-stale');
     assert.equal(stale.length, 1);
-    // Not the same sentence as the snapshot-backed case: it warns the check was impossible.
-    assert.match(stale[0]!, /没有保存创建时的蓝图快照/);
+    assert.match(stale[0]!, /revision 7/);
+    // … but "the check could not run" is its own, louder, error-tone band (g-019 ruling 2).
+    const unprovable = regions(markup, 'proposal-unprovable');
+    assert.equal(unprovable.length, 1, 'an unprovable proposal must carry its own warning band');
+    assert.match(unprovable[0]!, /没有保存创建时的蓝图快照/);
+    // It states the *outcome* truthfully (approval will be refused), not a vague "be careful".
+    assert.match(unprovable[0]!, /批准会被拒绝/);
+    assert.match(unprovable[0]!, /驳回.*重新提交/);
+    // Announced as an alert (error tone), not a passive status: `Notice` maps error -> role="alert".
+    assert.equal(attrOf(markup, 'proposal-unprovable', 'role'), 'alert');
+  });
+
+  it('the unprovable band is reserved for the no-snapshot case, not for every stale proposal', () => {
+    // Same drift, but with a snapshot: the overwrite check *did* run, so shouting would be noise.
+    const markup = render(React.createElement(ProposalBanner, {
+      ...bannerProps,
+      proposals: [proposalFixture({ base_snapshot: blueprintFixture() })],
+      currentRevision: 19,
+    }));
+    assert.equal(regions(markup, 'proposal-stale').length, 1);
+    assert.equal(regions(markup, 'proposal-unprovable').length, 0);
+  });
+
+  it('an up-to-date proposal without a snapshot is not shouted about either', () => {
+    // Nothing has moved, so there is nothing to overwrite; the missing snapshot is not a hazard yet.
+    const legacy = proposalFixture();
+    delete (legacy as { base_snapshot?: unknown }).base_snapshot;
+    const markup = render(React.createElement(ProposalBanner, { ...bannerProps, proposals: [legacy], currentRevision: 7 }));
+    assert.equal(regions(markup, 'proposal-unprovable').length, 0);
   });
 
   it('renders no verdict at all when the current revision is unknown (loading)', () => {
