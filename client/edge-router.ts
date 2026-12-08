@@ -691,14 +691,6 @@ function candidateRoutes(
     ]);
   }
 
-  // Fan-in trunk. Every edge that lands on the same port has to run the *last* stretch on the port's
-  // own top edge — measured: an edge entering sideways along y2 either leaves that stretch shared with
-  // its neighbours, or adds a bend (37.75px) to dodge it, and then cannot step in at its own height
-  // without re-entering the same edge. So the honest shape is the readable one: each edge hops into a
-  // shared trunk column above the port, and one trunk line comes down into it. The reader sees a trunk
-  // plus short, distinct hops instead of five lines stacked on one edge.
-  //
-  // Trunk candidates score as if they cost an extra bend, so a lone edge keeps the plain dog-leg.
   return candidates;
 }
 
