@@ -1,0 +1,11 @@
+=== BEFORE: pre-fix dist/host.js (git baseline 12dfea6) ===
+{"step":"resolve-default","resolved":{"id":"standard"}}
+{"step":"bound","sessionId":"brick-60f904f6-e7d3-49ef-b5d4-90f804f22357","created":true}
+{"step":"composed-preset","bare":null,"supervisor":null,"master":"standard"}
+{"step":"visible-tools","count":7,"tools":["bash","read","write","edit","glob","grep","brick_report_brick"]}
+
+=== AFTER: this worktree dist/host.js (g-018 fix) ===
+{"step":"resolve-default","resolved":{"id":"standard"}}
+{"step":"bound","sessionId":"brick-1320814c-b460-472e-a63f-989f0239e467","agentPreset":"standard","created":true}
+{"step":"composed-preset","bare":null,"supervisor":"standard","master":"standard"}
+{"step":"visible-tools","count":7,"tools":["bash","read","write","edit","glob","grep","brick_report_brick"]}

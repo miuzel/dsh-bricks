@@ -27,6 +27,8 @@ import type {
   AgentLike,
   AgentDefaultModel,
   AgentDefaultModelSelection,
+  AgentPresetResolution,
+  AgentPresets,
   AgentOptions,
   AgentRegistry,
   AgentSetup,
@@ -548,6 +550,88 @@ export class MockAgentDefaultModel implements AgentDefaultModel {
 }
 
 /**
+ * `ctx.agentPresets` stand-in (`@deepseek-ai/dsh-agent-preset-registry`, g-018).
+ *
+ * Fidelity that matters here is the *refusal* behaviour, because the defect this mock exists to catch
+ * was "a preset-less supervisor looked fine":
+ *
+ * - `resolve(id)` mirrors `requested()`: `undefined` means the default, a missing default throws
+ *   `agent-preset/no-default`, an unknown id throws `agent-preset/not-found`, and a row marked
+ *   `broken` **resolves with that diagnostic** instead of throwing (both exactly as the registry does).
+ * - `mount(ctx, id)` rejects `agent-preset/invalid` for a broken row.
+ * - Every `mount` is recorded **per scope**, so "the supervisor session composed its preset in its own
+ *   setup" is an assertion rather than a hope — and a setup that forgot to mount is visible as an
+ *   empty list, not as a passing test.
+ */
+export class MockAgentPresets implements AgentPresets {
+  /** Preset id -> activation diagnostic (`undefined` = usable). */
+  readonly presets: Map<string, string | undefined>;
+  /** The default a session with no explicit choice gets (`requested(undefined)`). */
+  defaultId: string | undefined;
+  /** `mount` calls in order: which scope (agent scope label) composed which preset. */
+  readonly mounts: { scope: string; id: string }[] = [];
+  /** `resolve` arguments in order, so "the plugin asked the registry, it did not guess" is provable. */
+  readonly resolved: (string | undefined)[] = [];
+  /** Throw this from the *next* `mount` (and only the next): the "mount failed" negative case. */
+  failNextMount: Error | null = null;
+
+  /**
+   * `defaultId` is `'standard'` unless passed.
+   *
+   * Passing `undefined` **explicitly** means "this profile configures no default" — a default
+   * parameter cannot express that (it would silently substitute `'standard'`), so the argument is
+   * tested for *presence*, not truthiness. That distinction is the `agent-preset/no-default` case.
+   */
+  constructor(
+    presets: Iterable<string> = ['standard'],
+    ...defaultIdGiven: [] | [string | undefined]
+  ) {
+    this.presets = new Map([...presets].map((id) => [id, undefined]));
+    this.defaultId = defaultIdGiven.length === 0 ? 'standard' : defaultIdGiven[0];
+  }
+
+  markBroken(id: string, diagnostic: string): void {
+    this.presets.set(id, diagnostic);
+  }
+
+  async resolve(id?: string): Promise<AgentPresetResolution> {
+    this.resolved.push(id);
+    // Mirrors `requested()`: a *synchronous* throw for configuration mistakes, before the promise.
+    const wanted = id ?? this.defaultId;
+    if (wanted === undefined) {
+      throw Object.assign(new Error('No default agent preset is configured. Specify a preset or configure `default`.'), {
+        code: 'agent-preset/no-default',
+      });
+    }
+    if (!this.presets.has(wanted)) {
+      throw Object.assign(new Error(`Unknown agent preset: ${wanted}`), { code: 'agent-preset/not-found' });
+    }
+    const broken = this.presets.get(wanted);
+    return { id: wanted, ...(broken !== undefined ? { broken } : {}) };
+  }
+
+  async mount(_agentCtx: Context, id: string): Promise<{ readonly id: string }> {
+    const failure = this.failNextMount;
+    this.failNextMount = null;
+    if (failure !== null) throw failure;
+    const broken = this.presets.get(id);
+    if (!this.presets.has(id)) {
+      throw Object.assign(new Error(`Unknown agent preset: ${id}`), { code: 'agent-preset/not-found' });
+    }
+    if (broken !== undefined) {
+      throw Object.assign(new Error(broken), { code: 'agent-preset/invalid' });
+    }
+    this.mounts.push({ scope: currentScope(), id });
+    return { id };
+  }
+
+  /** The presets composed into one agent scope, in order. */
+  mountsIn(scope: string): readonly string[] {
+    return this.mounts.filter((entry) => entry.scope === scope).map((entry) => entry.id);
+  }
+}
+
+/**
  * Resolve a route exactly like the host's `AgentModel.current()` does.
  *
  * The host reads `options.provider`/`options.model` — possibly through live accessors — so this calls
@@ -718,6 +802,8 @@ export interface ContextParts {
   readonly tools?: ToolsService;
   readonly agents?: AgentRegistry;
   readonly agentDefaultModel?: AgentDefaultModel;
+  /** `ctx.agentPresets`; omit to model a profile with no preset registry (g-018). */
+  readonly agentPresets?: AgentPresets;
   readonly workspaceRegistry?: WorkspaceRegistry;
   readonly systemPrompt?: SystemPromptService;
   readonly skills?: MockSkills;
@@ -855,6 +941,9 @@ export function makeContext(
     get agentDefaultModel() {
       return read().agentDefaultModel;
     },
+    get agentPresets() {
+      return read().agentPresets;
+    },
     get workspaceRegistry() {
       return read().workspaceRegistry;
     },
@@ -876,6 +965,8 @@ export function makeContext(
           return current.agents;
         case 'agentDefaultModel':
           return current.agentDefaultModel;
+        case 'agentPresets':
+          return current.agentPresets;
         case 'workspaceRegistry':
           return current.workspaceRegistry;
         case 'systemPrompt':

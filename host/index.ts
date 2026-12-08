@@ -88,7 +88,19 @@ export interface BricksPluginConfig {
    * the plugin in an arbitrary project cannot scatter `blueprint.yaml` into it.
    */
   readonly root?: string | undefined;
-  /** Agent preset for spawned supervisors; `undefined` uses the host default. */
+  /**
+   * Agent preset for spawned supervisors (g-018).
+   *
+   * Precedence for a spawned supervisor: the brick project's own
+   * `.dsh-brick/config.yaml → supervisor.default_agent_preset` wins (it is per project and editable
+   * through the plugin), then this deployment-wide value, then the host's default preset
+   * (`agentPresets.resolve(undefined)`). Leave it unset unless a profile must pin every project's
+   * supervisors to one preset; the registry default is the right answer in most deployments.
+   *
+   * The id is validated against the profile's `agentPresets` registry before any session is created:
+   * an unknown id, an unusable preset row, or a profile with no preset service refuses the bind with
+   * `AGENT_PRESET_UNAVAILABLE` instead of producing a supervisor that has no ordinary tools.
+   */
   readonly supervisorPreset?: string | undefined;
 }
 

@@ -399,7 +399,7 @@ write_guard:
   enabled: true                        # 默认禁止 Master 直接写 bricks/<id>/**
   allow_paths: []                      # 额外放行 glob（通常为空）
 supervisor:
-  default_agent_preset: null           # 继承 DSH 默认 preset，或指定子 Supervisor preset
+  default_agent_preset: null           # 子 Supervisor 的 Agent preset；null = 继承 DSH 注册表默认（见 §6.2）
   auto_init_dsh_graph: false           # provision 时是否顺带初始化子目录 .dsh-graph
 registry:
   local_dir: "~/.dsh-bricks/registry"  # local-registry 默认目录
@@ -627,6 +627,22 @@ sequenceDiagram
   });
   await workspace.attachSession(sessionId);
   ```
+- **必须自行组装 Agent preset（g-018）**：
+  - 宿主的 preset 组装只发生在 `api-session-controller` 的 `composeAgent` 自己的 setup 回调里
+    （`presets.mount(agentCtx, resolvedId)` 在该包内**仅此一处**）。插件走的是低层 `ctx.agents.create({ setup })`，
+    而 `CreateAgentOptions.setup` 是**单个回调字段、无合并语义** —— 传了插件的 setup，宿主的 setup 就不会被调用。
+  - 因此插件 setup 内**自己 mount**：`await agentCtx.get('agentPresets')?.mount(agentCtx, resolvedId)`，
+    **再**注册 `brick_report_brick`、注入契约上下文。二者叠加，不互相替代。
+  - `resolvedId` 解析链（**禁止硬编码 `'standard'`**，宿主 `resolve` 对未知名会抛 `agent-preset/not-found`）：
+    1. `.dsh-brick/config.yaml` 的 `supervisor.default_agent_preset`（本项目配置，**每次绑定实时读取**，改完下次绑定即生效）；
+    2. 插件 `insert.config.supervisorPreset`（部署级覆盖）；
+    3. `agentPresets.resolve(undefined)` —— 与宿主 `requested(undefined)` → `defaultId` 同语义。
+    空串按「未配置」处理，与模型路由的非空校验一致。
+  - **fail-loud（创建会话前拒绝，`AGENT_PRESET_UNAVAILABLE`）**：`agentPresets` 服务缺失（插件 ctx 或 agent ctx 任一处）、
+    `resolve` 抛错（`agent-preset/not-found` / `agent-preset/no-default`）、`resolve` 返回 `broken` 诊断。
+    每种拒绝都带可操作 `hint`；`dispatch` 的恢复路径在**写指令单之前**同样先解析，避免留下无人消费的指令单。
+  - **未干掉的方案**：仅在 `meta.agentPreset` 里传 id。`meta` 只是耐久会话数据，它不会触发 mount —— 正是旧实现「看起来绑定了、
+    实际没有标准工具」的原因；`supervisor.default_agent_preset` 原先因此是个零引用的死配置，现已接入上面的解析链成为真实生效项。
 - **恢复与唤醒**：
   - 派发指令单时先查 `ctx.agents.get(supervisorSessionId)`；若未加载则调用 `ctx.agents.resume({ resumeSessionId, setup })` 恢复并重新挂载 `setup`；
   - 通过 `agent.followup(userMessage)` 投递指令单摘要与 `.dsh-brick/directives/dir-XXXX.md` 路径，唤醒子 Supervisor 执行。
