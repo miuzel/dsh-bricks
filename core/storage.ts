@@ -693,25 +693,56 @@ export interface ProposalConflict {
   readonly message: string;
 }
 
+/** The verb the message names for one side's `BlueprintChange.kind`. */
+function actionVerb(kind: string): 'added' | 'removed' | 'changed' {
+  const suffix = kind.slice(kind.lastIndexOf('_') + 1);
+  return suffix === 'added' || suffix === 'removed' ? suffix : 'changed';
+}
+
 /**
  * One sentence, in plain language, saying *what the other side did to this entity* since the
  * proposal's base revision.
  *
  * The conflict message is the **only** explanation the user ever sees: the engine string is handed
  * through `client/api.ts` → `store` → `BlueprintView` verbatim, so it has to read well on its own.
- * An earlier version appended the list of touched fields only (`also touched by other changes: `)
- * and every add/add and remove/remove rendered an **empty parenthesis** — the two sides have
- * nothing to overwrite field-by-field, they both created or both deleted the entity. So branch on
- * what the *outer* change actually was, and only quote fields when there are fields to quote.
+ * Two regressions have already been paid for here:
  *
- * @param outsideKind the outside world's `BlueprintChange.kind` for the same entity.
- * @param fields the union of both sides' changed fields (empty when there are none to name).
+ * - **X2 — the empty parenthesis.** An earlier version appended the list of touched fields only
+ *   (`also touched by other changes: `) and every add/add and remove/remove rendered `(…: )` — the
+ *   two sides have nothing to overwrite field-by-field, they both created or both deleted the
+ *   entity. Fixed by branching on the change *kind* and quoting fields only when there are any.
+ * - **The verb from the wrong side.** The `kind` this function received was the *proposal's* own
+ *   change kind, and only its **fields** survived from the outside world. Same-kind collisions
+ *   (modify/modify, add/add, remove/remove) were therefore right by accident, and every cross-kind
+ *   collision lied: a proposal editing `title` while the outside world **deleted** the brick read
+ *   `brick "audit" was also changed (fields: title)` — "someone changed title" instead of "the
+ *   brick is gone", quoting a field the outside world never touched. So `verb` and `fields` must
+ *   both describe **the outside change**; `proposalFields` is the proposal's own list, and it is
+ *   quoted only to keep it from being read as what actually happened.
+ *
+ * @param outsideKind the outside world's `BlueprintChange.kind` for the same entity — the verb.
+ * @param outsideFields the outside world's changed fields (empty when there are none to name).
+ * @param proposalFields the proposal's own changed fields, said out loud only when `proposalFields`
+ *   rather than the outside change is the list a reader might otherwise assume.
  */
-function describeOutsideChange(outsideKind: string, fields: readonly string[], baseRevision: number): string {
-  const endings: Record<string, string> = { removed: 'removed', added: 'added' };
-  const verb = endings[outsideKind.slice(outsideKind.lastIndexOf('_') + 1)] ?? 'changed';
-  const fieldsPart = fields.length > 0 ? ` (fields: ${fields.join(', ')})` : '';
-  return `was also ${verb}${fieldsPart} by other work since revision ${baseRevision}`;
+function describeOutsideChange(
+  outsideKind: string,
+  outsideFields: readonly string[],
+  baseRevision: number,
+  proposalFields: readonly string[] = [],
+): string {
+  const verb = actionVerb(outsideKind);
+  // Deletion has no fields — the entity is not there any more. Quoting anything next to "removed"
+  // reintroduces the "changed (fields: …)" lie this function exists to prevent.
+  const fieldsPart =
+    verb !== 'removed' && outsideFields.length > 0 ? ` (fields: ${outsideFields.join(', ')})` : '';
+  const yoursPart =
+    verb !== 'changed' && proposalFields.length > 0 ? ` (your proposal would have changed: ${proposalFields.join(', ')})` : '';
+  // "also": the message always follows a clause about the *proposal*'s change, so this sentence
+  // is the second half of a comparison ("you did X; the other side **also** did Y"). It stays for
+  // every kind — add/add and remove/remove read "was also added/removed", modify/modify reads
+  // "was also changed (fields: …)".
+  return `was also ${verb}${fieldsPart} by other work since revision ${baseRevision}${yoursPart}`;
 }
 
 /** The user-facing text for one "both sides moved this entity" conflict. */
@@ -720,7 +751,8 @@ function describeOverwriteConflict(
   entityId: string,
   baseRevision: number,
   outsideKind: string,
-  fields: readonly string[],
+  outsideFields: readonly string[],
+  proposalFields: readonly string[] = [],
 ): string {
   // `structure` / `integration` are singleton sections keyed by the structure id; naming them
   // `structure "acme"` reads as a brick-like entity, so call the block itself what it is.
@@ -728,7 +760,11 @@ function describeOverwriteConflict(
     family === 'structure' || family === 'integration'
       ? 'the structure block'
       : `${family} "${entityId}"`;
-  return `${subject} ${describeOutsideChange(outsideKind, fields, baseRevision)}; approving this proposal would overwrite that newer work.`;
+  const aftermath =
+    actionVerb(outsideKind) === 'removed'
+      ? '; the proposal still carries that entity, so approving it would resurrect work that was deliberately deleted.'
+      : '; approving this proposal would overwrite that newer work.';
+  return `${subject} ${describeOutsideChange(outsideKind, outsideFields, baseRevision, proposalFields)}${aftermath}`;
 }
 
 /**
@@ -767,9 +803,16 @@ export function detectProposalConflicts(
   const outsideDiff = diffBlueprints(baseSnapshot, current);
   const conflicts: ProposalConflict[] = [];
 
-  const outsideChanged = new Map<string, readonly string[]>();
+  // Keep the outside change's **kind** alongside its fields. Storing only `fields` is what let the
+  // conflict message describe the proposal's action as if it were the outside world's: the kind is
+  // the only thing that says *what* happened, and `brick_removed` from the outside must never be
+  // reported as "changed". Last writer wins per entity; a later removal replaces an earlier edit.
+  const outsideChanged = new Map<string, { readonly kind: string; readonly fields: readonly string[] }>();
   for (const change of outsideDiff.changes) {
-    outsideChanged.set(`${change.kind.split('_')[0]}:${change.entityId}`, change.fields);
+    outsideChanged.set(`${change.kind.split('_')[0]}:${change.entityId}`, {
+      kind: change.kind,
+      fields: change.fields,
+    });
   }
   const projectField = (fields: readonly string[]): readonly string[] =>
     fields.filter((f) => f !== 'revision' && f !== 'updated_at');
@@ -780,14 +823,21 @@ export function detectProposalConflicts(
     const outside = outsideChanged.get(`${family}:${change.entityId}`);
     const fields = projectField(change.fields);
     if (outside !== undefined) {
-      const outsideFields = projectField(outside);
+      const outsideFields = projectField(outside.fields);
       const merged = [...new Set([...fields, ...outsideFields])].sort();
       conflicts.push({
         kind: family as ProposalConflict['kind'],
         entityId: change.entityId,
         fields: merged,
         change: 'entity_replaced',
-        message: describeOverwriteConflict(family, change.entityId, baseSnapshot.revision, change.kind, merged),
+        message: describeOverwriteConflict(
+          family,
+          change.entityId,
+          baseSnapshot.revision,
+          outside.kind,
+          outsideFields,
+          fields,
+        ),
       });
       continue;
     }

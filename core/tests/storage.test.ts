@@ -1590,6 +1590,128 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
       assert.doesNotMatch(err.message, /fields:/);
     });
 
+    /**
+     * Cross-kind collisions — the shapes real work actually produces ("you are editing a brick,
+     * someone else deleted it"). Same-kind collisions were right by accident: the message's verb
+     * and fields both came from the **proposal**, so as long as both sides did the same thing it
+     * read correctly. The moment the two sides diverge it inverted the story: a deletion by
+     * someone else was announced as "changed", quoting a field the outside world never touched.
+     * Each case below therefore asserts the verb **and** that the outside side's own data is what
+     * the reader is shown.
+     */
+    describe('cross-kind collisions describe what the other side did', () => {
+      /** The outside world deletes a brick, with everything that dangles from it. */
+      function dropBrick(base: Blueprint, id: string): Blueprint {
+        return {
+          ...base,
+          bricks: base.bricks.filter((b) => b.id !== id),
+          edges: base.edges.filter((e) => e.from !== id && e.to !== id),
+          contracts: base.contracts.filter((c) => !c.id.startsWith(`${id}/`)),
+        };
+      }
+
+      it('proposal modifies / outside removes: says removed, never “changed” with the proposal’s fields', () => {
+        const { root } = init('no-siblings');
+        const bp = readBlueprintYaml(root);
+        // Proposal: retitle `audit`. Outside world: deletes `audit` entirely.
+        const id = createProposal({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, title: 'Audit Trail' } : b)) },
+          actor: master,
+          title: 'Rename audit',
+        }).id;
+        writeBlueprint({ rootDir: root, baseRevision: bp.revision, next: dropBrick(bp, 'audit'), actor: master, type: 'blueprint.brick_removed' });
+
+        const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+        assertNoEmptyParenthesis(err.message);
+        assert.match(err.message, /brick "audit"/);
+        // The brick is gone — say so. "changed" would hide the deletion behind an edit.
+        assert.match(err.message, /was also removed by other work since revision 1/);
+        assert.doesNotMatch(err.message, /was also changed/, 'a deletion must not be announced as an edit');
+        // `title` is what the *proposal* wanted; it is not what happened. It may only appear as the
+        // proposal's own side, never as the outside world's `(fields: …)`.
+        assert.doesNotMatch(err.message, /\(fields: [^)]*title/);
+        assert.match(err.message, /your proposal would have changed: title/);
+        assert.match(err.message, /resurrect work that was deliberately deleted/);
+        const conflicts = err.details['conflicts'] as Array<{ entityId: string; message: string }>;
+        assert.equal(conflicts.some((c) => c.entityId === 'audit' && /was also removed by other work/.test(c.message)), true);
+      });
+
+      it('proposal removes / outside modifies: says changed with the *outside* fields', () => {
+        const { root } = init('no-siblings');
+        const bp = readBlueprintYaml(root);
+        // Proposal: delete `gateway`. Outside world: bump `gateway`'s version.
+        const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: dropBrick(bp, 'gateway'), actor: master, title: 'Drop gateway' }).id;
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'gateway' ? { ...b, version: '2.0.0' } : b)) },
+          actor: master,
+          type: 'blueprint.brick_upserted',
+        });
+
+        const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+        assertNoEmptyParenthesis(err.message);
+        assert.match(err.message, /brick "gateway"/);
+        assert.match(err.message, /was also changed \(fields: version\) by other work since revision 1/);
+        // A deletion is not "removed by other work" — the other side *edited* it.
+        assert.doesNotMatch(err.message, /was also removed/);
+        assert.doesNotMatch(err.message, /was also removed by other work/);
+      });
+
+      it('proposal modifies title / outside modifies version: both fields named, verb is changed', () => {
+        const { root } = init('no-siblings');
+        const bp = readBlueprintYaml(root);
+        const id = createProposal({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, title: 'Audit Trail' } : b)) },
+          actor: master,
+          title: 'Rename audit',
+        }).id;
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version: '1.0.9' } : b)) },
+          actor: master,
+          type: 'blueprint.brick_upserted',
+        });
+
+        const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+        assertNoEmptyParenthesis(err.message);
+        assert.match(err.message, /was also changed \(fields: version\) by other work since revision 1/);
+        const conflicts = err.details['conflicts'] as Array<{ entityId: string; fields: string[] }>;
+        assert.equal(conflicts.length, 1);
+        // The structured `fields` stays the union — it drives the UI list, which needs both sides.
+        assert.deepEqual([...conflicts[0]!.fields].sort(), ['title', 'version']);
+      });
+
+      it('proposal modifies version / outside modifies title: the named field is the outside one', () => {
+        const { root } = init('no-siblings');
+        const bp = readBlueprintYaml(root);
+        const id = createProposal({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version: '1.0.5' } : b)) },
+          actor: master,
+          title: 'Bump audit',
+        }).id;
+        writeBlueprint({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, title: 'Audit Trail' } : b)) },
+          actor: master,
+          type: 'blueprint.brick_upserted',
+        });
+
+        const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+        assertNoEmptyParenthesis(err.message);
+        assert.match(err.message, /was also changed \(fields: title\) by other work since revision 1/);
+        assert.doesNotMatch(err.message, /was also changed \(fields: version\)/, 'name the outside field, not the proposal’s');
+      });
+    });
+
     it('no conflict means no conflict message (the precision control)', () => {
       // The messages above only exist for *real* overlap; an unrelated outside edit must approve.
       const { root } = init('no-siblings');
