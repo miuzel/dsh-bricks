@@ -55,14 +55,26 @@ function label(t: TranslateFn, ref: LabelRef): string {
 
 /**
  * The **always-visible** half of the change view: revision span, destructive verdict and a per-category
- * tally. Deliberately capped in height and scrollable — three pending proposals each carrying a diff
- * must not push the canvas off screen (g-016 requirement 4).
+ * tally. Three pending proposals each carrying a diff must not push the canvas off screen (g-016
+ * requirement 4), so the band is height-bounded somewhere — but **only the part that cannot carry the
+ * danger signal is allowed inside the scrolling region**.
  *
- * The destructive line names the affected entities inline, so "is this dangerous?" is answered without
- * opening the detail list, and the danger colour is `TOKENS.error` — visibly hotter than the `warn`
- * border of the panel itself, which is what makes it stand out at a glance.
+ * That split is the whole point (N-1 in att-001's review). A first cut put `maxHeight`/`overflowY` on
+ * one band containing rows, destructive ids and tally alike; with enough changes the destructive ids
+ * were simply pushed below the fold, which restores the original g-016 defect shape ("collapsed and now
+ * the danger is invisible") one layer down. Enlarging the cap would only move the threshold — the
+ * failure is structural, so the fix is structural:
+ *
+ * - {@link DangerZone} — revision, verdict chip, destructive ids, breaking contracts. **No `maxHeight`,
+ *   no `overflow`, ever.** A danger line that needs scrolling to find is a danger line that was hidden.
+ * - {@link TallyZone} — the per-category counts. This is *summary echo*, not a signal: it may be
+ *   clipped, because nothing decision-relevant lives only here (each count is backed by a row inside
+ *   the (collapsible, user-opened) detail list, and by the category rows below).
+ *
+ * The danger colour is `TOKENS.error` — visibly hotter than the `warn` border of the panel itself,
+ * which is what makes it stand out at a glance.
  */
-function DiffSummaryBand(props: {
+function DangerZone(props: {
   readonly summary: ProposalDiffSummary;
   readonly t: TranslateFn;
 }): React.ReactElement {
@@ -73,7 +85,7 @@ function DiffSummaryBand(props: {
   return React.createElement(
     'div',
     {
-      'data-testid': 'proposal-diff-summary',
+      'data-testid': 'proposal-diff-verdict',
       'data-destructive': summary.destructive ? 'true' : 'false',
       style: {
         display: 'flex',
@@ -83,8 +95,6 @@ function DiffSummaryBand(props: {
         borderRadius: RADIUS.sm,
         border: `1px solid ${summary.destructive ? TOKENS.error : TOKENS.borderL2}`,
         background: summary.destructive ? TOKENS.warnTertiary : TOKENS.bgLayer2,
-        maxHeight: 132,
-        overflowY: 'auto',
       },
     },
     React.createElement(
@@ -114,17 +124,46 @@ function DiffSummaryBand(props: {
           { 'data-testid': 'proposal-diff-breaking-contracts', style: { fontSize: FONT.small, color: TOKENS.error, wordBreak: 'break-all' } },
           t('proposal.diff.breakingContracts', { ids: summary.breakingContractIds.join(', ') }))
       : null,
-    summary.tallies.length > 0
-      ? React.createElement(
-          'div',
-          { 'data-testid': 'proposal-diff-tally', style: { display: 'flex', gap: SPACE.md, flexWrap: 'wrap', fontSize: FONT.small, color: TOKENS.labelSecondary } },
-          ...summary.tallies.map((tally) => React.createElement('span', {
-            key: tally.entity,
-            'data-entity': tally.entity,
-            style: tally.destructive > 0 ? { color: TOKENS.error } : undefined,
-          }, `${label(t, { key: `proposal.diff.category.${tally.entity}` })} ${tallyParts(tally).map((part) => label(t, part)).join(' ')}`)),
-        )
-      : null,
+  );
+}
+
+/**
+ * The per-category echo. **The only clipped region in the diff view** — and it holds no danger signal of
+ * its own: `data-destructive` rows are repeated in {@link DangerZone} above (outside the clip), so
+ * losing a tally line to the fold costs the reader an overview, never a warning.
+ */
+function TallyZone(props: {
+  readonly summary: ProposalDiffSummary;
+  readonly t: TranslateFn;
+}): React.ReactElement | null {
+  const { summary, t } = props;
+  if (summary.tallies.length === 0) return null;
+  return React.createElement(
+    'div',
+    { 'data-testid': 'proposal-diff-tally', style: { display: 'flex', gap: SPACE.md, flexWrap: 'wrap', fontSize: FONT.small, color: TOKENS.labelSecondary, maxHeight: 72, overflowY: 'auto' } },
+    ...summary.tallies.map((tally) => React.createElement('span', {
+      key: tally.entity,
+      'data-entity': tally.entity,
+      style: tally.destructive > 0 ? { color: TOKENS.error } : undefined,
+    }, `${label(t, { key: `proposal.diff.category.${tally.entity}` })} ${tallyParts(tally).map((part) => label(t, part)).join(' ')}`)),
+  );
+}
+
+/**
+ * Summary band = never-clipped verdict + bounded tally echo. Kept as one named unit so tests can assert
+ * the containment rule ("no destructive id lives inside a clipped ancestor") structurally rather than by
+ * trusting a pixel budget.
+ */
+function DiffSummaryBand(props: {
+  readonly summary: ProposalDiffSummary;
+  readonly t: TranslateFn;
+}): React.ReactElement {
+  const { summary, t } = props;
+  return React.createElement(
+    'div',
+    { 'data-testid': 'proposal-diff-summary', 'data-destructive': summary.destructive ? 'true' : 'false', style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs } },
+    React.createElement(DangerZone, { summary, t }),
+    React.createElement(TallyZone, { summary, t }),
   );
 }
 
@@ -182,6 +221,15 @@ function ChangeRow(props: {
  * merely countable. A plain `React.useState` toggle (not native `<details>`) because the label itself
  * must switch with the locale, and this repo ships no CSS pipeline to style an open/closed summary —
  * an inline style attribute is the only channel, and `details[open]` cannot be reached from one.
+ *
+ * **Reset across proposals.** Switching from proposal A to proposal B must re-seat the default for B, or
+ * a collapsed safe proposal can inherit A's expansion and an expanded proposal leaves the *next* one
+ * expanded, costing the glance-overview. The parent therefore gives this component a React `key` derived
+ * from the proposal's identity (see `ProposalDiffView`): a key change unmounts and re-mounts it, so
+ * `useState(destructive)` runs fresh and the correct `data-open` is reported **synchronously, in the same
+ * render**. The earlier fix used a `useEffect` for this, which only corrects the value *after* a commit —
+ * the first frame of a newly selected proposal showed a stale `data-open`, and no server-side render
+ * (which never runs effects) could observe the reset at all.
  */
 function DiffDetail(props: {
   readonly rows: readonly ProposalChangeRow[];
@@ -191,11 +239,6 @@ function DiffDetail(props: {
   const { rows, destructive, t } = props;
   // Hooks must run before the early return; the empty-row case simply never paints.
   const [open, setOpen] = React.useState(destructive);
-  // A new diff (different destructiveness) must re-seat the default; otherwise a proposal that was
-  // expanded leaves the *next* one expanded and the reader loses the glance-overview.
-  React.useEffect(() => {
-    setOpen(destructive);
-  }, [destructive, rows.length]);
   if (rows.length === 0) return null;
   return React.createElement(
     'div',
@@ -242,11 +285,22 @@ export function ProposalDiffView(props: {
 }): React.ReactElement {
   const { proposal, t } = props;
   const { summary, rows } = describeProposalChanges(proposal.preview?.diff ?? null);
+  // Identity of "which detail is being shown". Keying on proposal id *and* the derived destructiveness
+  // means both a proposal switch and a same-proposal re-declare with a different verdict force a fresh
+  // mount, so the collapsed/expanded default can never leak from the previous diff (see `DiffDetail`).
+  const resetKey = `${proposal.id}:${summary.destructive ? 'd' : 's'}:${rows.length}`;
+  // The region marker rides on a wrapper *inside* the titled section: `Section` exposes only
+  // `title`/`testId`, and `data-testid="proposal-diff"` + `data-destructive` must sit on one element so
+  // the danger verdict is machine-readable from a single tag.
   return React.createElement(
-    'div',
-    { 'data-testid': 'proposal-diff', 'data-destructive': summary.destructive ? 'true' : 'false' },
-    React.createElement(DiffSummaryBand, { summary, t }),
-    React.createElement(DiffDetail, { rows, destructive: summary.destructive, t }),
+    Section,
+    { title: t('proposal.diff.title') },
+    React.createElement(
+      'div',
+      { 'data-testid': 'proposal-diff', 'data-proposal': proposal.id, 'data-destructive': summary.destructive ? 'true' : 'false', style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs } },
+      React.createElement(DiffSummaryBand, { summary, t }),
+      React.createElement(DiffDetail, { key: resetKey, rows, destructive: summary.destructive, t }),
+    ),
   );
 }
 

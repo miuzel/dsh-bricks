@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import * as React from 'react';
 
-import { cobaltProposalDiff, cobaltProposalFixture, proposalFixture, render, translations } from './harness.ts';
+import { attrOf, clippingRegions, cobaltProposalDiff, cobaltProposalFixture, outsideClippingRegions, proposalFixture, render, translations } from './harness.ts';
 import { ProposalBanner, ProposalDiffView } from '../components/ProposalBanner.tsx';
 import { describeProposalChanges } from '../proposal-diff.ts';
 import { dictionaryShape, en as enDict, zh as zhDict } from '../i18n.ts';
@@ -57,6 +57,8 @@ describe('criterion 1 — the real prop-0001 diff becomes readable Chinese text'
   it('renders revision span, change count and the destructive entry from the real payload', () => {
     const markup = renderDiff(cobaltProposalFixture());
     assert.match(markup, /data-testid="proposal-diff"/, 'the diff region must exist at all');
+    // `proposal.diff.title` must label the region: a reserved key nobody renders is a key that rots.
+    assert.match(markup, /变更内容/, 'the change region carries its section title');
     // fromRevision → toRevision (g-016 requirement 1, last bullet).
     assert.match(markup, /revision 30 → 31/);
     assert.match(markup, /1 项变更/);
@@ -129,8 +131,13 @@ describe('criterion 1 — the real prop-0001 diff becomes readable Chinese text'
 describe('criterion 2 — destructive changes are separately highlighted and explain themselves', () => {
   it('flags the region, shows a destructive badge and the Master’s reason verbatim', () => {
     const markup = renderDiff(cobaltProposalFixture());
-    assert.match(markup, /data-testid="proposal-diff" data-destructive="true"/);
-    assert.match(markup, /data-testid="proposal-diff-summary" data-destructive="true"/);
+    // Attribute-order independent: the region and the summary band each carry `data-destructive="true"`
+    // on *their own* opening tag. (Was an adjacency regex; the `proposal-diff` node is now a `Section`
+    // whose style attribute sits between the two, so adjacency became an accident of markup order — the
+    // claim being asserted, "this region is marked dangerous", is unchanged and still checked per tag.)
+    for (const testId of ['proposal-diff', 'proposal-diff-summary', 'proposal-diff-verdict']) {
+      assert.equal(attrOf(markup, testId, 'data-destructive'), 'true', `${testId} must be marked destructive`);
+    }
     assert.match(markup, /破坏性变更 1 项/);
     assert.match(markup, /影响：cobalt-telemetry/);
     assert.match(markup, /破坏性/, 'the per-row destructive badge');
@@ -299,6 +306,163 @@ describe('criterion 2 — the real proposal banner shows the diff next to approv
     for (const id of ['prop-0001', 'prop-0002', 'prop-0003']) {
       assert.match(markup, new RegExp(`data-testid="select-proposal-${id}"`));
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// N-1 — the danger signal is never inside a clipped region (att-001 review)
+// ---------------------------------------------------------------------------
+
+describe('N-1 — a large diff cannot scroll the danger signal out of sight', () => {
+  /**
+   * The case that made N-1 a real defect rather than a hypothetical: core's `edge_removed` carries
+   * `destructive: true` (core/diff.ts:283), and a single edge removal plus a long change list is enough
+   * to overflow a fixed-height band. Built from the real payload shape, not hand-invented.
+   */
+  function largeDiffWithEdgeRemoval(extraChanges = 12): Proposal {
+    const changes = [
+      { kind: 'edge_removed', entityId: 'gateway->telemetry', fields: [], destructive: true, reason: 'edge "gateway->telemetry" removed' },
+      ...Array.from({ length: extraChanges }, (_, index) => ({
+        kind: index % 2 === 0 ? 'brick_modified' : 'brick_added',
+        entityId: `filler-${index}`,
+        fields: index % 2 === 0 ? ['title'] : [],
+        destructive: false,
+      })),
+    ];
+    return proposalFixture({
+      id: 'prop-edge-removal',
+      preview: {
+        diff: {
+          fromRevision: 40,
+          toRevision: 41,
+          changes,
+          destructive: true,
+          destructiveChanges: [changes[0]],
+          breakingContractIds: ['telemetry-api'],
+        } as never,
+        driftedBrickIds: [],
+        invalidatedSiblingMocks: [],
+      },
+    });
+  }
+
+  it('keeps the destructive ids and breaking contracts outside every clipping region', () => {
+    const markup = renderDiff(largeDiffWithEdgeRemoval());
+    // Nothing decision-relevant is clipped: the ids and the frozen-contract warning are readable without
+    // scrolling, however many changes the proposal carries.
+    for (const testId of ['proposal-diff-verdict', 'proposal-diff-destructive', 'proposal-diff-destructive-ids', 'proposal-diff-breaking-contracts']) {
+      assert.ok(outsideClippingRegions(markup, testId), `${testId} must not live inside a clipped region`);
+    }
+    // Text is HTML-escaped in markup (`->` becomes `-&gt;`): assert on the escaped form, which is what
+    // a browser would decode back to the same id.
+    assert.match(regions(markup, 'proposal-diff-destructive-ids')[0] ?? '', /gateway-&gt;telemetry/);
+    assert.match(regions(markup, 'proposal-diff-breaking-contracts')[0] ?? '', /telemetry-api/);
+  });
+
+  it('still bounds the panel: the tally echo is the only clipped region, and it carries no danger', () => {
+    const markup = renderDiff(largeDiffWithEdgeRemoval(28));
+    const clipped = clippingRegions(markup);
+    // Height must stay bounded somewhere (three pending proposals must not push the canvas off screen) —
+    // but the bound is on the *echo*, not on the warning.
+    assert.ok(clipped.length > 0, 'the panel must still be height-bounded');
+    assert.deepEqual(clipped.map((region) => region.testId), ['proposal-diff-tally'],
+      `only the tally may clip, got: ${clipped.map((region) => region.testId).join(', ')}`);
+    // A destructive row is named by the verdict zone; the tally never holds a name the verdict lacks.
+    assert.match(regions(markup, 'proposal-diff-destructive-ids')[0] ?? '', /影响：gateway-&gt;telemetry/);
+    assert.match(regions(markup, 'proposal-diff-total')[0] ?? '', /29 项变更/, 'the change count is still reported');
+  });
+
+  it('holds for every language and is independent of change count (a structural, not numeric, fix)', () => {
+    for (const extra of [0, 1, 50, 400]) {
+      const markup = renderDiff(largeDiffWithEdgeRemoval(extra));
+      assert.ok(outsideClippingRegions(markup, 'proposal-diff-destructive-ids'), `extra=${extra} clipped the ids`);
+      const enMarkup = renderDiff(largeDiffWithEdgeRemoval(extra), 'en');
+      assert.ok(outsideClippingRegions(enMarkup, 'proposal-diff-destructive-ids'), `extra=${extra} clipped the ids (en)`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// question 3 — "dangerous opens, safe stays folded" is pinned on its own
+// ---------------------------------------------------------------------------
+
+/**
+ * These tests exist because att-001's behaviour was right but unasserted: nothing checked `data-open`, so
+ * a mutation that ignored the `destructive` flag (`useState(false)`) was killed only incidentally, by
+ * unrelated assertions. Each case below names exactly one claim about the default state.
+ */
+describe('question 3 — data-open states the default open/collapsed policy', () => {
+  const safeDiff = {
+    fromRevision: 7,
+    toRevision: 8,
+    changes: [{ kind: 'brick_added', entityId: 'calm-brick', fields: [], destructive: false }],
+    destructive: false,
+    destructiveChanges: [],
+  };
+
+  it('a destructive proposal is expanded by default (data-open="true")', () => {
+    const markup = renderDiff(cobaltProposalFixture());
+    assert.equal(attrOf(markup, 'proposal-diff-details', 'data-open'), 'true');
+    assert.equal(attrOf(markup, 'proposal-diff-toggle', 'aria-expanded'), 'true', 'the button agrees with the state');
+    // The rows themselves are painted — an expanded summary with no rows would be the same blind gate.
+    assert.equal(regions(markup, 'proposal-diff-change').length, 1);
+  });
+
+  it('a safe proposal stays folded by default (data-open="false")', () => {
+    const markup = renderDiff(proposalFixture({ preview: { diff: safeDiff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
+    assert.equal(attrOf(markup, 'proposal-diff-details', 'data-open'), 'false');
+    assert.equal(attrOf(markup, 'proposal-diff-toggle', 'aria-expanded'), 'false');
+    // Folded, but not silent: the summary still names the revision and the count.
+    assert.match(regions(markup, 'proposal-diff-total')[0] ?? '', /1 项变更/);
+    assert.equal(regions(markup, 'proposal-diff-change').length, 0, 'nothing is rendered while folded');
+  });
+
+  it('switching from a destructive proposal to a safe one folds again (the remount reset)', () => {
+    // Render the banner with the dangerous proposal selected, then with the safe one selected. The detail
+    // component is keyed on proposal identity, so the second render mounts fresh and the default is
+    // re-seated — an expanded danger must never leave the following safe proposal expanded.
+    const base = { approvals: [], questions: [], deciding: false, t: translations.zh, brickTitle: (id: string) => id,
+      onSelectProposal: noop, onApprove: noop, onReject: noop, onJump: noop };
+    const danger = cobaltProposalFixture();
+    const safe = proposalFixture({ id: 'prop-0002', title: 'safe one', preview: { diff: safeDiff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } });
+    const proposals = [danger, safe];
+
+    const onDanger = render(React.createElement(ProposalBanner, { ...base, proposals, pendingProposalId: 'prop-0001' }));
+    assert.equal(attrOf(onDanger, 'proposal-diff-details', 'data-open'), 'true');
+    assert.equal(attrOf(onDanger, 'proposal-diff', 'data-proposal'), 'prop-0001');
+
+    const onSafe = render(React.createElement(ProposalBanner, { ...base, proposals, pendingProposalId: 'prop-0002' }));
+    assert.equal(attrOf(onSafe, 'proposal-diff', 'data-proposal'), 'prop-0002', 'the safe proposal is the one shown');
+    assert.equal(attrOf(onSafe, 'proposal-diff-details', 'data-open'), 'false', 'the danger expansion must not leak');
+  });
+
+  it('switching back to the dangerous proposal re-opens it', () => {
+    const base = { approvals: [], questions: [], deciding: false, t: translations.zh, brickTitle: (id: string) => id,
+      onSelectProposal: noop, onApprove: noop, onReject: noop, onJump: noop };
+    const proposals = [
+      cobaltProposalFixture(),
+      proposalFixture({ id: 'prop-0002', title: 'safe one', preview: { diff: safeDiff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }),
+    ];
+    const back = render(React.createElement(ProposalBanner, { ...base, proposals, pendingProposalId: 'prop-0001' }));
+    assert.equal(attrOf(back, 'proposal-diff-details', 'data-open'), 'true');
+  });
+
+  it('the default follows the destructive flag, not the change count', () => {
+    // One dangerous change among many vs one clean change: only the flag may decide the default.
+    const manySafe = proposalFixture({
+      preview: {
+        diff: {
+          fromRevision: 1,
+          toRevision: 2,
+          changes: Array.from({ length: 9 }, (_, index) => ({ kind: 'brick_added', entityId: `b${index}`, fields: [], destructive: false })),
+          destructive: false,
+        } as never,
+        driftedBrickIds: [],
+        invalidatedSiblingMocks: [],
+      },
+    });
+    assert.equal(attrOf(renderDiff(manySafe), 'proposal-diff-details', 'data-open'), 'false');
+    assert.equal(attrOf(renderDiff(cobaltProposalFixture()), 'proposal-diff-details', 'data-open'), 'true');
   });
 });
 
