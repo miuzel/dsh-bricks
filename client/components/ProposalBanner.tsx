@@ -23,6 +23,14 @@ import type { PendingApproval, PendingQuestion, Proposal } from '../types.ts';
 import type { TranslateFn } from '../i18n.ts';
 import { Button, Chip, Mono, Notice, Section } from '../ui.tsx';
 import { FONT, RADIUS, SPACE, TOKENS } from '../theme.ts';
+import {
+  describeProposalChanges,
+  fieldsLabel,
+  tallyParts,
+  type LabelRef,
+  type ProposalChangeRow,
+  type ProposalDiffSummary,
+} from '../proposal-diff.ts';
 
 export interface ProposalBannerProps {
   readonly proposals: readonly Proposal[];
@@ -40,6 +48,208 @@ export interface ProposalBannerProps {
   readonly brickTitle: (brickId: string) => string;
 }
 
+/** Resolve a `{ key, params }` label with the active-language translator. */
+function label(t: TranslateFn, ref: LabelRef): string {
+  return t(ref.key, ref.params ?? {});
+}
+
+/**
+ * The **always-visible** half of the change view: revision span, destructive verdict and a per-category
+ * tally. Deliberately capped in height and scrollable — three pending proposals each carrying a diff
+ * must not push the canvas off screen (g-016 requirement 4).
+ *
+ * The destructive line names the affected entities inline, so "is this dangerous?" is answered without
+ * opening the detail list, and the danger colour is `TOKENS.error` — visibly hotter than the `warn`
+ * border of the panel itself, which is what makes it stand out at a glance.
+ */
+function DiffSummaryBand(props: {
+  readonly summary: ProposalDiffSummary;
+  readonly t: TranslateFn;
+}): React.ReactElement {
+  const { summary, t } = props;
+  const revisionText = summary.fromRevision !== null && summary.toRevision !== null
+    ? t('proposal.diff.revision', { from: summary.fromRevision, to: summary.toRevision })
+    : t('proposal.diff.revisionUnknown');
+  return React.createElement(
+    'div',
+    {
+      'data-testid': 'proposal-diff-summary',
+      'data-destructive': summary.destructive ? 'true' : 'false',
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: SPACE.xs,
+        padding: `${SPACE.xs}px ${SPACE.sm}px`,
+        borderRadius: RADIUS.sm,
+        border: `1px solid ${summary.destructive ? TOKENS.error : TOKENS.borderL2}`,
+        background: summary.destructive ? TOKENS.warnTertiary : TOKENS.bgLayer2,
+        maxHeight: 132,
+        overflowY: 'auto',
+      },
+    },
+    React.createElement(
+      'div',
+      { style: { display: 'flex', alignItems: 'center', gap: SPACE.sm, flexWrap: 'wrap', fontSize: FONT.small } },
+      React.createElement(Mono, null, revisionText),
+      summary.unavailable
+        ? React.createElement(Chip, { tone: 'warn', testId: 'proposal-diff-unavailable' }, t('proposal.diff.unavailable'))
+        : summary.empty
+          ? React.createElement(Chip, { tone: 'neutral', testId: 'proposal-diff-empty' }, t('proposal.diff.empty'))
+          : React.createElement(Chip, { tone: 'neutral', testId: 'proposal-diff-total' },
+              t('proposal.diff.total', { count: summary.totalChanges })),
+      summary.unavailable || summary.empty
+        ? null
+        : summary.destructive
+          ? React.createElement(Chip, { tone: 'error', testId: 'proposal-diff-destructive' },
+              t('proposal.diff.destructive', { count: summary.destructiveCount }))
+          : React.createElement(Chip, { tone: 'success', testId: 'proposal-diff-safe' }, t('proposal.diff.safe')),
+    ),
+    summary.destructiveEntityIds.length > 0
+      ? React.createElement('span',
+          { 'data-testid': 'proposal-diff-destructive-ids', style: { fontSize: FONT.small, color: TOKENS.error, fontWeight: 600, wordBreak: 'break-all' } },
+          t('proposal.diff.destructiveIds', { ids: summary.destructiveEntityIds.join(', ') }))
+      : null,
+    summary.breakingContractIds.length > 0
+      ? React.createElement('span',
+          { 'data-testid': 'proposal-diff-breaking-contracts', style: { fontSize: FONT.small, color: TOKENS.error, wordBreak: 'break-all' } },
+          t('proposal.diff.breakingContracts', { ids: summary.breakingContractIds.join(', ') }))
+      : null,
+    summary.tallies.length > 0
+      ? React.createElement(
+          'div',
+          { 'data-testid': 'proposal-diff-tally', style: { display: 'flex', gap: SPACE.md, flexWrap: 'wrap', fontSize: FONT.small, color: TOKENS.labelSecondary } },
+          ...summary.tallies.map((tally) => React.createElement('span', {
+            key: tally.entity,
+            'data-entity': tally.entity,
+            style: tally.destructive > 0 ? { color: TOKENS.error } : undefined,
+          }, `${label(t, { key: `proposal.diff.category.${tally.entity}` })} ${tallyParts(tally).map((part) => label(t, part)).join(' ')}`)),
+        )
+      : null,
+  );
+}
+
+/**
+ * One readable change row: localized category + action, the entity id, the affected fields and — for a
+ * destructive change — the Master's own `reason`, verbatim. The reason is data from the Master, not UI
+ * copy, so it is shown untranslated (translating it would paraphrase the justification being reviewed).
+ */
+function ChangeRow(props: {
+  readonly row: ProposalChangeRow;
+  readonly t: TranslateFn;
+}): React.ReactElement {
+  const { row, t } = props;
+  return React.createElement(
+    'div',
+    {
+      'data-testid': 'proposal-diff-change',
+      'data-kind': row.kind,
+      'data-destructive': row.destructive ? 'true' : 'false',
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 2,
+        padding: `${SPACE.xs}px ${SPACE.sm}px`,
+        borderRadius: RADIUS.sm,
+        border: `1px solid ${row.destructive ? TOKENS.error : TOKENS.borderL1}`,
+        borderLeft: `3px solid ${row.destructive ? TOKENS.error : TOKENS.borderL3}`,
+        background: row.destructive ? TOKENS.warnTertiary : TOKENS.bgLayer1,
+        fontSize: FONT.small,
+      },
+    },
+    React.createElement(
+      'div',
+      { style: { display: 'flex', alignItems: 'center', gap: SPACE.sm, flexWrap: 'wrap' } },
+      row.destructive
+        ? React.createElement(Chip, { tone: 'error', testId: 'proposal-diff-destructive-badge' }, t('proposal.diff.destructiveShort'))
+        : null,
+      React.createElement('span', { style: { color: TOKENS.labelTertiary } },
+        `${label(t, row.categoryLabel)} · ${label(t, row.actionLabel)}`),
+      React.createElement(Mono, null, row.entityId),
+    ),
+    React.createElement('span', { style: { color: TOKENS.labelSecondary, wordBreak: 'break-all' } }, label(t, fieldsLabel(row))),
+    row.reason !== null
+      ? React.createElement('span',
+          { 'data-testid': 'proposal-diff-reason', style: { color: row.destructive ? TOKENS.error : TOKENS.labelTertiary, wordBreak: 'break-all' } },
+          t('proposal.diff.reason', { reason: row.reason }))
+      : null,
+  );
+}
+
+/**
+ * The **on-demand** half: the per-change rows.
+ *
+ * Collapsed by default *except* when the diff is destructive: a dangerous change should be shown, not
+ * merely countable. A plain `React.useState` toggle (not native `<details>`) because the label itself
+ * must switch with the locale, and this repo ships no CSS pipeline to style an open/closed summary —
+ * an inline style attribute is the only channel, and `details[open]` cannot be reached from one.
+ */
+function DiffDetail(props: {
+  readonly rows: readonly ProposalChangeRow[];
+  readonly destructive: boolean;
+  readonly t: TranslateFn;
+}): React.ReactElement | null {
+  const { rows, destructive, t } = props;
+  // Hooks must run before the early return; the empty-row case simply never paints.
+  const [open, setOpen] = React.useState(destructive);
+  // A new diff (different destructiveness) must re-seat the default; otherwise a proposal that was
+  // expanded leaves the *next* one expanded and the reader loses the glance-overview.
+  React.useEffect(() => {
+    setOpen(destructive);
+  }, [destructive, rows.length]);
+  if (rows.length === 0) return null;
+  return React.createElement(
+    'div',
+    { 'data-testid': 'proposal-diff-details', 'data-open': open ? 'true' : 'false', style: { fontSize: FONT.small } },
+    React.createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'proposal-diff-toggle',
+        'aria-expanded': open,
+        onClick: () => setOpen((value) => !value),
+        style: {
+          font: 'inherit',
+          fontSize: FONT.small,
+          color: TOKENS.labelSecondary,
+          background: 'transparent',
+          border: 'none',
+          padding: `${SPACE.xs}px 0`,
+          cursor: 'pointer',
+          textAlign: 'left',
+        },
+      },
+      `${open ? t('proposal.diff.hide') : t('proposal.diff.show')} · ${t('proposal.diff.total', { count: rows.length })}`,
+    ),
+    open
+      ? React.createElement(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs, marginTop: SPACE.xs } },
+          ...rows.map((row) => React.createElement(ChangeRow, { key: row.key, row, t })),
+        )
+      : null,
+  );
+}
+
+/**
+ * The whole change view for one proposal: summary band + collapsible rows.
+ *
+ * Split out (and exported) so the suite can render it alone, and so an unavailable diff produces a
+ * sentence instead of a blank region — the g-016 failure mode was exactly "the panel answered nothing".
+ */
+export function ProposalDiffView(props: {
+  readonly proposal: Proposal;
+  readonly t: TranslateFn;
+}): React.ReactElement {
+  const { proposal, t } = props;
+  const { summary, rows } = describeProposalChanges(proposal.preview?.diff ?? null);
+  return React.createElement(
+    'div',
+    { 'data-testid': 'proposal-diff', 'data-destructive': summary.destructive ? 'true' : 'false' },
+    React.createElement(DiffSummaryBand, { summary, t }),
+    React.createElement(DiffDetail, { rows, destructive: summary.destructive, t }),
+  );
+}
+
 export function PendingProposalSummary(props: {
   readonly proposal: Proposal;
   readonly t: TranslateFn;
@@ -52,8 +262,11 @@ export function PendingProposalSummary(props: {
     { style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs, fontSize: FONT.body } },
     React.createElement('span', { style: { color: TOKENS.labelTertiary, fontSize: FONT.small } },
       t('proposal.baseRevision', { revision: proposal.base_revision })),
+    // The change list comes first: it is what the decision is actually about (g-016).
+    React.createElement(ProposalDiffView, { proposal, t }),
     proposal.note !== undefined && proposal.note !== ''
-      ? React.createElement('span', { style: { color: TOKENS.labelSecondary } }, proposal.note)
+      ? React.createElement('span', { style: { color: TOKENS.labelSecondary } },
+          `${t('proposal.note')}: ${proposal.note}`)
       : null,
     drifted.length > 0
       ? React.createElement(Chip, { tone: 'warn', testId: 'proposal-drifted' },

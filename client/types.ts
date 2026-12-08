@@ -65,16 +65,56 @@ export interface SupervisorActivity {
   readonly summary?: string | null;
 }
 
-/** Blueprint diff preview attached to a proposal. */
+/**
+ * One entry of a proposal's `preview.diff.changes` (shape owned by `core/diff.ts`).
+ *
+ * Transcribed field-for-field from `core/diff.ts`'s `BlueprintChange`; `client/` never imports `core/`
+ * at runtime, so this is a *view* mirror, not a re-export.
+ */
+export interface BlueprintDiffChange {
+  readonly kind: string;
+  readonly entityId: string;
+  readonly fields: readonly string[];
+  readonly destructive: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * The structured diff `core/diff.ts` attaches to a proposal's preview (g-016).
+ *
+ * Every collection is optional: a proposal written by an older/leaner host must still be *readable*,
+ * so the UI degrades with an explicit sentence instead of rendering an empty box. The index signature
+ * keeps old fixtures (`diff: {}`) assignable while typed access stays checked for the known keys.
+ */
 export interface BlueprintDiff {
-  readonly added?: readonly unknown[];
-  readonly removed?: readonly unknown[];
-  readonly changed?: readonly unknown[];
+  readonly fromRevision?: number;
+  readonly toRevision?: number;
+  readonly changes?: readonly BlueprintDiffChange[];
+  readonly destructive?: boolean;
+  readonly destructiveChanges?: readonly BlueprintDiffChange[];
+  readonly addedBrickIds?: readonly string[];
+  readonly removedBrickIds?: readonly string[];
+  readonly modifiedBrickIds?: readonly string[];
+  readonly addedSiblingIds?: readonly string[];
+  readonly removedSiblingIds?: readonly string[];
+  readonly modifiedSiblingIds?: readonly string[];
+  readonly addedEdgeIds?: readonly string[];
+  readonly removedEdgeIds?: readonly string[];
+  readonly modifiedEdgeIds?: readonly string[];
+  readonly addedLayerIds?: readonly string[];
+  readonly removedLayerIds?: readonly string[];
+  readonly modifiedLayerIds?: readonly string[];
+  readonly addedContractIds?: readonly string[];
+  readonly removedContractIds?: readonly string[];
+  readonly modifiedContractIds?: readonly string[];
+  readonly breakingContractIds?: readonly string[];
+  readonly affectedBrickIds?: readonly string[];
   readonly [key: string]: unknown;
 }
 
 export interface ProposalPreview {
-  readonly diff: BlueprintDiff;
+  /** Absent only for a hand-written or very old proposal; the UI must still answer, not go blank. */
+  readonly diff?: BlueprintDiff | null | undefined;
   readonly driftedBrickIds: readonly string[];
   readonly invalidatedSiblingMocks: readonly {
     readonly siblingId: string;

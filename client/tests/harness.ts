@@ -408,6 +408,58 @@ export function proposalFixture(overrides: Partial<Proposal> = {}): Proposal {
   };
 }
 
+/**
+ * The **real** `prop-0001` diff from `cobalt-next` (g-016), transcribed verbatim.
+ *
+ * Copied from `.dsh-brick-project/.dsh-brick/proposals/prop-0001.json` rather than invented: the whole
+ * g-016 defect is that this exact payload was written by the Master and never displayed, so a fixture
+ * that merely "looks like" a diff would not have caught it. Keep this byte-faithful; if core's shape
+ * changes, this fixture should fail loudly.
+ *
+ * The narrowing single change is also the honest hard case: ONE destructive change and nothing else.
+ */
+export const cobaltProposalDiff = {
+  fromRevision: 30,
+  toRevision: 31,
+  changes: [
+    { kind: 'brick_modified', entityId: 'cobalt-telemetry', fields: ['layer'], destructive: true, reason: 'architectural boundary changed (layer)' },
+  ],
+  destructive: true,
+  destructiveChanges: [
+    { kind: 'brick_modified', entityId: 'cobalt-telemetry', fields: ['layer'], destructive: true, reason: 'architectural boundary changed (layer)' },
+  ],
+  addedBrickIds: [],
+  removedBrickIds: [],
+  modifiedBrickIds: ['cobalt-telemetry'],
+  addedSiblingIds: [],
+  removedSiblingIds: [],
+  modifiedSiblingIds: [],
+  addedEdgeIds: [],
+  removedEdgeIds: [],
+  modifiedEdgeIds: [],
+  addedLayerIds: [],
+  removedLayerIds: [],
+  modifiedLayerIds: [],
+  addedContractIds: [],
+  removedContractIds: [],
+  modifiedContractIds: [],
+  breakingContractIds: [],
+  affectedBrickIds: [],
+} as const;
+
+/** A pending proposal carrying the real cobalt-next diff, plus a non-destructive extra for variety. */
+export function cobaltProposalFixture(overrides: Partial<Proposal> = {}): Proposal {
+  return proposalFixture({
+    id: 'prop-0001',
+    title: 'Upsert brick cobalt-telemetry',
+    base_revision: 30,
+    // No `note`: this is exactly the real payload — `brick_propose_changes` note is optional.
+    note: undefined,
+    preview: { diff: cobaltProposalDiff, driftedBrickIds: [], invalidatedSiblingMocks: [] },
+    ...overrides,
+  });
+}
+
 export const translations = {
   zh: createTranslatorFor('zh'),
   en: createTranslatorFor('en'),
