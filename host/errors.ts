@@ -58,6 +58,7 @@ export type HostErrorCode =
   | 'HOST_CAPABILITY_MISSING'
   | 'HOST_WORKSPACE_UNRESOLVED'
   | 'MODEL_SELECTION_UNAVAILABLE'
+  | 'AGENT_PRESET_UNAVAILABLE'
   | 'TOOL_NOT_ACTIVATED'
   | 'BAD_JSON';
 
@@ -73,6 +74,9 @@ const HOST_STATUS_BY_CODE: Readonly<Record<HostErrorCode, number>> = {
   // The profile cannot name a model: a state the operator must fix, discovered before any session
   // is created. 409 (project/deploy state), not 400 (the request was well-formed).
   MODEL_SELECTION_UNAVAILABLE: 409,
+  // Same shape as the model route (g-018): a deployment fact discovered *before* a session exists,
+  // not a malformed request. 409 keeps it out of the 400 "your input was wrong" bucket.
+  AGENT_PRESET_UNAVAILABLE: 409,
   // A tool nobody was granted is a refusal of authority, not a missing server capability.
   TOOL_NOT_ACTIVATED: 403,
   BAD_JSON: 400,

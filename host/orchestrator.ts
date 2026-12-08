@@ -17,6 +17,17 @@
  *    tool. Registering on the agent ctx (not the plugin ctx) is what makes the tool invisible to
  *    unrelated sessions.
  *
+ *    **The setup must also compose an Agent preset (g-018).** A preset is what contributes the
+ *    Agent's ordinary tools (bash/read/write/edit/glob/grep…) and prompt sections, and the host
+ *    mounts it in its *own* setup callback — reached only through `composeAgent`, which the plugin
+ *    never goes through. `CreateAgentOptions.setup` is a single field with no merging, so supplying
+ *    ours replaces the host's, and a supervisor created that way had `terminal_*` and
+ *    `brick_report_brick` and nothing else: a session that looked bound and could not do the work.
+ *    So the plugin mounts the preset itself (`agentPresets.mount(agentCtx, resolvedId)`) **before**
+ *    registering its own tool — composition is added, never replaced. The id is resolved through the
+ *    registry (`resolve(undefined)` = the host's own default), never hard-coded, and both an absent
+ *    service and an unusable preset are refused **before** any session exists.
+ *
  *    `agentOptions` is not optional decoration: the host loop resolves the step's model with
  *    `AgentModel.current()`, which needs `provider` **and** `model` from somewhere. A session created
  *    without them throws `has no provider/model` on turn 1 (g-015: every dispatched supervisor did
@@ -50,6 +61,7 @@ import type {
   AgentHandle,
   AgentLike,
   AgentOptions,
+  AgentPresets,
   AgentRegistry,
   AgentSetup,
   Context,
@@ -96,6 +108,8 @@ export interface BindResult {
   readonly workspaceId: string | null;
   readonly attached: boolean;
   readonly created: boolean;
+  /** The Agent preset composed into the session (resolved before creation, g-018). */
+  readonly agentPreset: string;
 }
 
 export interface DispatchResult {
@@ -114,6 +128,14 @@ export interface OrchestratorDeps {
   readonly makeReportTool: (brickId: string, sessionId: string) => ToolDefinition;
   /** Session id factory (injectable for deterministic tests). */
   readonly newSessionId: () => SessionId;
+  /**
+   * Deployment-wide preset for spawned supervisors (plugin config `supervisorPreset`, g-018).
+   *
+   * Second in the resolution chain, after the brick project's own
+   * `supervisor.default_agent_preset` and before the registry default. Captured once at construction
+   * from `insert.config`, which is a static deployment value — the *project* knob is the one read
+   * live, so an operator changes that one without a reload.
+   */
   readonly agentPreset?: string | undefined;
   readonly log?: ((message: string) => void) | undefined;
 }
@@ -378,7 +400,14 @@ export class Orchestrator {
     const context = this.service.getSupervisorContext(brick.id);
     const previous = this.service.readBinding(brick.id)?.supervisor_session_id ?? null;
     const sessionId = (previous ?? this.deps.newSessionId()) as SessionId;
-    const setup = this.makeSetup(brick.id, sessionId, context);
+
+    // The preset is resolved **before** anything is created (g-018). A session whose setup cannot
+    // mount a preset has no ordinary tools at all, so creating it first and reporting the failure
+    // afterwards would leave exactly the crippled supervisor this target exists to remove. This
+    // also runs before `agents.get`, so a refusal is side-effect free even when a live session
+    // already exists: an unbound/dangling profile state is reported, not silently half-repaired.
+    const preset = await this.resolvePreset();
+    const setup = this.makeSetup(brick.id, sessionId, context, preset.id);
 
     let created = false;
     const existing = previous === null ? null : this.agents.get(sessionId);
@@ -400,7 +429,9 @@ export class Orchestrator {
               sessionId,
               meta: {
                 cwd: absolute,
-                ...(this.deps.agentPreset !== undefined ? { agentPreset: this.deps.agentPreset } : {}),
+                // Durable session data: the id `setup` mounts into this Agent's scope. It is the
+                // *resolved* id (not the raw override), so the header names what was composed.
+                agentPreset: preset.id,
               },
               agentOptions,
               setup,
@@ -420,12 +451,12 @@ export class Orchestrator {
 
     this.service.appendEvent(
       'supervisor.bound',
-      { brick_id: brick.id, session_id: String(sessionId), workspace_id: workspaceId, created },
+      { brick_id: brick.id, session_id: String(sessionId), workspace_id: workspaceId, created, agent_preset: preset.id },
       actor,
     );
     this.service.emit('supervisor/bound', { brickId: brick.id, sessionId: String(sessionId), created }, brick.id);
 
-    return { brickId: brick.id, sessionId: String(sessionId), workspaceId, attached, created };
+    return { brickId: brick.id, sessionId: String(sessionId), workspaceId, attached, created, agentPreset: preset.id };
   }
 
   private async attachToWorkspace(workspaceId: string, sessionId: SessionId): Promise<Workspace | null> {
@@ -434,6 +465,162 @@ export class Orchestrator {
     if (!workspace) return null;
     await workspace.attachSession(sessionId);
     return workspace;
+  }
+
+  /**
+   * Resolve the Agent preset a supervisor session will be composed from, or refuse **before**
+   * creating one (g-018).
+   *
+   * Resolution order — two configuration tiers, then the registry's own default:
+   *
+   * 1. **`.dsh-brick/config.yaml` → `supervisor.default_agent_preset`** (per project, edited through
+   *    the plugin, User-Only at the HTTP boundary). This is the real knob; it is read live on every
+   *    bind, so a change takes effect on the next `brick_bind_supervisor` without a restart.
+   * 2. **Plugin config `supervisorPreset`** — the deployment-wide override in `cordis.patch.yml`,
+   *    for a profile that pins every project's supervisors to one preset.
+   * 3. **The registry's default** — `resolve(undefined)`, the host's own `requested(undefined)` →
+   *    `defaultId` semantics. Deliberately *not* a hard-coded `'standard'`: preset ids are
+   *    deployment-defined, and a guess makes `resolve` throw `agent-preset/not-found`.
+   *
+   * Blank strings count as "not configured" for the same reason the model route refuses them: a
+   * whitespace-only row is not a preset id.
+   *
+   * Fail-loud, all **before** `agents.create`/`resume`:
+   *
+   * - no `agentPresets` service -> `AGENT_PRESET_UNAVAILABLE` (a minimal headless profile)
+   * - `resolve` rejects (`agent-preset/not-found`, `agent-preset/no-default`) -> `AGENT_PRESET_UNAVAILABLE`
+   * - `resolve` reports a `broken` diagnostic -> `AGENT_PRESET_UNAVAILABLE` (an unusable row would
+   *   make `mount` throw `agent-preset/invalid` later, after the session was already visible)
+   *
+   * Every refusal carries an actionable `hint`, so the Master reads the fix instead of a stack trace.
+   */
+  private async resolvePreset(): Promise<{ readonly id: string }> {
+    const presets = this.deps.ctx.get('agentPresets') as AgentPresets | undefined;
+    if (!presets || typeof presets.resolve !== 'function') {
+      throw this.presetError(
+        'This DSH profile exposes no agentPresets service, so a supervisor session could be created only ' +
+          'without its standard tools (bash/read/write/edit/glob/grep). Refusing to create such a session.',
+        {
+          reason: 'agent_preset_service_missing',
+          hint:
+            'Compose @deepseek-ai/dsh-agent-preset-registry with at least one preset row in the profile ' +
+            '(dsh-base does this by default), then call brick_bind_supervisor again.',
+        },
+      );
+    }
+
+    const fromProject = this.configuredProjectPreset();
+    const fromPlugin = nonBlank(this.deps.agentPreset);
+    const requested = fromProject ?? fromPlugin ?? undefined;
+    const source =
+      fromProject !== null
+        ? 'supervisor.default_agent_preset'
+        : fromPlugin !== null
+          ? 'plugin_config.supervisorPreset'
+          : 'agentPresets.default';
+
+    const resolved = await this.awaitPreset(presets.resolve(requested), requested, source);
+    const broken = typeof resolved.broken === 'string' && resolved.broken.length > 0 ? resolved.broken : null;
+    const id = typeof resolved.id === 'string' && resolved.id.length > 0 ? resolved.id : null;
+    if (broken !== null) {
+      throw this.presetError(
+        `Agent preset "${id ?? requested ?? '(default)'}" resolved but is not usable: ${broken}`,
+        {
+          reason: 'agent_preset_broken',
+          source,
+          ...(requested !== undefined ? { agentPreset: requested } : {}),
+          diagnostic: broken,
+          hint:
+            'That preset row failed to activate (one of its plugins is missing or misconfigured). Fix the row ' +
+            'in the profile, or point `supervisor.default_agent_preset` / plugin config `supervisorPreset` at a ' +
+            'working preset, then call brick_bind_supervisor again.',
+        },
+      );
+    }
+    if (id === null) {
+      throw this.presetError('The agentPresets service resolved no preset id for the supervisor session.', {
+        reason: 'agent_preset_unresolved',
+        source,
+        ...(requested !== undefined ? { agentPreset: requested } : {}),
+      });
+    }
+    return { id };
+  }
+
+  /**
+   * Settle `presets.resolve(...)`, turning a rejection into the one actionable refusal.
+   *
+   * A rejection the registry raises **synchronously** is reported on the spot, before this method's
+   * first `await`, which keeps the common misconfiguration (`agent-preset/not-found`,
+   * `agent-preset/no-default`) a same-tick refusal — no other bind can interleave with it. An actual
+   * asynchronous rejection is awaited and refused the same way before anything is created.
+   */
+  private awaitPreset(
+    pending: Promise<{ readonly id?: string; readonly broken?: string }>,
+    requested: string | undefined,
+    source: string,
+  ): Promise<{ readonly id?: string; readonly broken?: string }> {
+    // The registry's `requested()` throws synchronously for the two *configuration* mistakes that
+    // matter most (no default configured, unknown id) — before it even returns a promise. Probe that
+    // shape first so those stay a same-tick refusal; anything genuinely async is caught below.
+    let settled: Promise<{ readonly id?: string; readonly broken?: string }>;
+    try {
+      settled = Promise.resolve(pending);
+    } catch (error) {
+      throw this.resolveFailure(requested, source, error);
+    }
+    return settled.catch((error: unknown) => {
+      throw this.resolveFailure(requested, source, error);
+    });
+  }
+
+  /**
+   * `supervisor.default_agent_preset` from the brick project's own config (g-018).
+   *
+   * An uninitialized or unparsable project is not a preset problem: `brick_bind_supervisor` refuses
+   * an uninitialized project on its own path (before this runs), and a broken config is reported by
+   * every ordinary read. Returning `null` here keeps this resolver from masking either.
+   */
+  private configuredProjectPreset(): string | null {
+    try {
+      return nonBlank(this.service.readConfig().supervisor.default_agent_preset);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Turn a `presets.resolve` rejection into the one `AGENT_PRESET_UNAVAILABLE` refusal. */
+  private resolveFailure(requested: string | undefined, source: string, error: unknown): HostError {
+    const code = remoteErrorCode(error);
+    const upstream = error instanceof Error ? error.message : String(error);
+    const hint =
+      code === 'agent-preset/not-found'
+        ? `No agent preset named "${requested ?? '(unset)'}" exists in this profile. Fix the id ` +
+          `(${source === 'supervisor.default_agent_preset' ? 'config.yaml → supervisor.default_agent_preset' : 'plugin config supervisorPreset'}) ` +
+          "to one of the profile's preset ids, or remove the override so the registry default applies."
+        : code === 'agent-preset/no-default'
+          ? 'This profile configures no default agent preset. Set `default` on ' +
+            '@deepseek-ai/dsh-agent-preset-registry, or pin one with `supervisor.default_agent_preset` / ' +
+            'plugin config `supervisorPreset`.'
+          : 'Check that @deepseek-ai/dsh-agent-preset-registry is composed with at least one loadable preset ' +
+            'row, then call brick_bind_supervisor again.';
+    return this.presetError(
+      `Could not resolve the agent preset for the supervisor session` +
+        `${requested !== undefined ? ` ("${requested}")` : ''}: ${upstream.replace(/\.+$/, '')}. Refusing to ` +
+        'create a session without its standard tools.',
+      {
+        reason: 'agent_preset_unresolved',
+        source,
+        ...(requested !== undefined ? { agentPreset: requested } : {}),
+        ...(code !== null ? { upstreamCode: code } : {}),
+        hint,
+      },
+    );
+  }
+
+  /** One constructor for the whole preset refusal family, so every path carries a `hint`. */
+  private presetError(message: string, details: Readonly<Record<string, unknown>>): HostError {
+    return new HostError('AGENT_PRESET_UNAVAILABLE', message, details);
   }
 
   /**
@@ -516,8 +703,33 @@ export class Orchestrator {
   }
 
   /** Build the agent-scoped setup: contract context injection + exclusive report tool. */
-  private makeSetup(brickId: string, sessionId: SessionId, context: SupervisorContractContext): AgentSetup {
-    return (agentCtx: Context) => {
+  private makeSetup(
+    brickId: string,
+    sessionId: SessionId,
+    context: SupervisorContractContext,
+    presetId: string,
+  ): AgentSetup {
+    return async (agentCtx: Context) => {
+      // 1. Compose the preset first (g-018): this is what contributes the Agent's ordinary tools
+      //    and prompt sections. Everything below is *added* to that composition — the host's own
+      //    `composeAgent` setup does exactly these two steps, and this plugin does not pass through
+      //    it, so the mount has to happen here or not at all.
+      //
+      //    The service is looked up on the **agent** context, like the host's setup does (`agentCtx`
+      //    is a child of the plugin ctx and sees the same instance). Absence is a hard failure at
+      //    this point: a supervisor with no preset is precisely the defect, so do not degrade into
+      //    it — throwing here rolls the Agent's scope back, and `create`/`resume` rejects.
+      const presets = agentCtx.get('agentPresets') as AgentPresets | undefined;
+      if (!presets || typeof presets.mount !== 'function') {
+        throw this.presetError(
+          `The agent context exposes no agentPresets service, so the agent preset "${presetId}" cannot be ` +
+            'composed into this supervisor session. Refusing to create a session without its standard tools.',
+          { reason: 'agent_preset_service_missing_on_agent_context', agentPreset: presetId },
+        );
+      }
+      await presets.mount(agentCtx, presetId);
+
+      // 2. Then the session-exclusive report tool, and the read-only contract context.
       const tools = agentCtx.get('tools') as ToolsService | undefined;
       if (tools && typeof tools.register === 'function') {
         tools.register(this.deps.makeReportTool(brickId, String(sessionId)));
@@ -595,21 +807,30 @@ export class Orchestrator {
 
     const context = this.service.getSupervisorContext(brick.id);
     const markdown = renderDirective({ brick, context, blueprint, directive });
+
+    // A cold supervisor will have to be resumed to be woken, and a resume composes a preset (g-018).
+    // Resolve it **before** the directive artifact is written: an unusable preset must leave no
+    // half-dispatched directive behind for the supervisor to find later, exactly like the contract
+    // gate above leaves none.
+    const sessionId = this.service.readBinding(brick.id)?.supervisor_session_id ?? null;
+    const live = sessionId === null ? null : this.resolveAgent(sessionId);
+    const preset = sessionId !== null && live === null ? await this.resolvePreset() : null;
+
     const artifact = this.service.writeDirective(markdown);
 
-    const sessionId = this.service.readBinding(brick.id)?.supervisor_session_id ?? null;
     let woken = false;
     if (sessionId !== null) {
       // A bound supervisor that is not live cannot be woken. Resuming it needs the same model route
       // a fresh create does, so resolve that **first**: if the profile cannot name a model, refuse
       // here instead of writing a directive nobody will ever read (g-015).
-      const live = this.resolveAgent(sessionId);
       if (live !== null) {
         live.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
         woken = true;
       } else {
+        // Same ordering as bind: the preset is resolved and refused on **before** the resume, so
+        // the wake-up path can never materialize a preset-less supervisor either (g-018).
         const agentOptions = this.resolveAgentOptions();
-        const setup = this.makeSetup(brick.id, sessionId as SessionId, context);
+        const setup = this.makeSetup(brick.id, sessionId as SessionId, context, preset!.id);
         const handle = await this.agents.resume({ resumeSessionId: sessionId as SessionId, agentOptions, setup });
         this.handles.set(sessionId, handle);
         this.sessionIndex.set(sessionId, brick.id);
@@ -890,6 +1111,19 @@ function asString(value: unknown): string | null {
  */
 function nonBlank(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * The `code` of a host `RemoteError` (`dsh-agent-preset-registry` throws
+ * `agent-preset/not-found` / `agent-preset/no-default` / `agent-preset/invalid` with this shape).
+ *
+ * Structural, like `asBricksError`: the registry lives in the host's module graph, so an `instanceof`
+ * test against a class we cannot import would always be false.
+ */
+function remoteErrorCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const code = (error as { readonly code?: unknown }).code;
+  return typeof code === 'string' && code.length > 0 ? code : null;
 }
 
 function describeQuestion(request: unknown): string | null {

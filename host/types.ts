@@ -216,6 +216,56 @@ export interface AgentDefaultModel {
 }
 
 // ---------------------------------------------------------------------------
+// Agent presets (`@deepseek-ai/dsh-agent-preset-registry`)
+// ---------------------------------------------------------------------------
+
+/** What an Agent preset contributes to an Agent: these `plugins` are composed into its scope. */
+export interface AgentPresetRow {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly plugins: readonly unknown[];
+}
+
+/**
+ * The outcome of {@link AgentPresets.resolve}.
+ *
+ * `broken` is the registry's *activation diagnostic* (one line per unusable row) and is returned
+ * **instead of** throwing — an unusable preset row still resolves. Callers that would mount it must
+ * treat a non-undefined `broken` as "cannot compose" (the registry's own `retain`/`mount` then
+ * throws `agent-preset/invalid`); silently creating the session anyway produces an Agent whose tool
+ * set is whatever the plugin registered by hand and nothing else (g-018).
+ */
+export interface AgentPresetResolution {
+  readonly id: string;
+  readonly broken?: string;
+}
+
+/**
+ * `ctx.agentPresets` subset (`@deepseek-ai/dsh-agent-preset-registry`).
+ *
+ * **Why the plugin needs this at all (g-018).** A preset is what gives an Agent its tools and prompt
+ * sections, and the host binds one *inside the Agent's own setup callback*: the only call site of
+ * `presets.mount` in the whole `api-session-controller` is its `composeAgent` setup. The plugin
+ * reaches `ctx.agents.create({ setup })` directly and `CreateAgentOptions.setup` is a single callback
+ * with no merging semantics, so supplying a setup **replaces** the host's — and a supervisor session
+ * created that way has no preset, hence no bash/read/write/edit/glob/grep. Passing `agentPreset` in
+ * `meta` does not help: `meta` is durable session data, and the mount still has to happen.
+ *
+ * `resolve(undefined)` is the host's own "the default preset" semantics (`requested(undefined)` →
+ * `defaultId`), so the plugin calls it with `undefined` rather than guessing a preset name: an
+ * unknown id makes `resolve` throw `agent-preset/not-found`, which is refused, not papered over.
+ */
+export interface AgentPresets {
+  /** The preset a session created without an explicit choice would get, or `undefined` if unset. */
+  readonly defaultId?: string | undefined;
+  resolve(id?: string): Promise<AgentPresetResolution>;
+  /** Compose `id` into one Agent's scope. Must run inside that Agent's setup callback. */
+  mount(agentCtx: Context, id: string): Promise<{ readonly id: string }>;
+  list?(): Promise<readonly AgentPresetRow[]>;
+}
+
+// ---------------------------------------------------------------------------
 // Workspace
 // ---------------------------------------------------------------------------
 
@@ -335,6 +385,12 @@ export interface Context {
   readonly agents?: AgentRegistry | undefined;
   /** Default model selection; absent in a profile that composes no `dsh-agent-default-model`. */
   readonly agentDefaultModel?: AgentDefaultModel | undefined;
+  /**
+   * Agent presets; absent in a profile that composes no `dsh-agent-preset-registry`. dsh-bricks
+   * cannot compose a usable supervisor without it (g-018), so it is a *required* capability of the
+   * bind path — read it through `ctx.get('agentPresets')` on both the plugin and the agent context.
+   */
+  readonly agentPresets?: AgentPresets | undefined;
   readonly workspaceRegistry?: WorkspaceRegistry | undefined;
   readonly systemPrompt?: SystemPromptService | undefined;
   readonly skills?: SkillsService | undefined;

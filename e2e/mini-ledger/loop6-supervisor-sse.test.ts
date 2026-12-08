@@ -97,10 +97,23 @@ describe('loop 6 — supervisor binding', () => {
       assert.ok(workspace !== undefined, `workspace ${workspaceId} was not registered`);
       assert.deepEqual(workspace!.attached, [supervisorSession]);
 
+      // g-018: the session is composed from an Agent preset **in its own setup**, which is the only
+      // thing that gives a supervisor its ordinary tools. Without the mount this session had
+      // `brick_report_brick` and the host's terminal tools and nothing else.
+      assert.deepEqual(
+        host.agentPresets.mountsIn(`agent:${supervisorSession}`),
+        ['standard'],
+        'the supervisor scope must compose its preset exactly once',
+      );
+      // The plugin's own tool is added to that composition, never instead of it.
+      assert.equal(host.visible(supervisorSession, REPORT_TOOL_NAME), true);
+
       // Idempotent rebind: same session, not a second agent.
       const again = asRecord(await host.call(MASTER, 'brick_bind_supervisor', { brick_id: 'ledger-cli' }));
       assert.equal(again['sessionId'], supervisorSession);
       assert.equal(host.agents.created.filter((a) => a.sessionId === supervisorSession).length, 1);
+      // An already-live supervisor is not re-composed: still exactly one mount for this scope.
+      assert.deepEqual(host.agentPresets.mountsIn(`agent:${supervisorSession}`), ['standard']);
     } finally {
       host.dispose();
     }

@@ -21,6 +21,7 @@ import {
   MockSystemPrompt,
   MockTools,
   MockAgentDefaultModel,
+  MockAgentPresets,
   MockWebServer,
   MockWorkspaceRegistry,
   makeContext,
@@ -38,6 +39,12 @@ export interface Harness {
   readonly agents: MockAgents;
   /** `ctx.agentDefaultModel` stand-in; `null` when the simulated profile exposes none (g-015). */
   readonly agentDefaultModel: MockAgentDefaultModel | null;
+  /**
+   * `ctx.agentPresets` stand-in; `null` when the simulated profile exposes no preset registry.
+   *
+   * Hosts may hand the harness its own instance (to pre-mark rows broken or arm `failNextMount`).
+   */
+  readonly agentPresets: MockAgentPresets | null;
   readonly workspaces: MockWorkspaceRegistry;
   readonly systemPrompt: MockSystemPrompt;
   readonly skills: MockSkills;
@@ -88,6 +95,24 @@ export interface HarnessOptions {
    * the fail-loud cases the orchestrator must refuse before creating a session.
    */
   readonly agentDefaultModel?: AgentDefaultModelSelection | null;
+  /**
+   * The profile's agent-preset registry (g-018).
+   *
+   * Defaults to a mock with one usable `standard` preset that is also the default — a deployed
+   * profile (`dsh-base`) always composes the registry. Pass `null` to model a profile that exposes
+   * no preset service at all (the fail-loud case), or an instance the test has marked `broken` /
+   * armed to fail a mount. Omitting it is *not* the same as passing `null`: omission means "a normal
+   * profile".
+   */
+  readonly agentPresets?: MockAgentPresets | null;
+  /**
+   * Publish `agentPresets` on the plugin context but **not** on child agent contexts.
+   *
+   * Models a host whose service hierarchy does not reach the Agent's setup scope. The plugin must then
+   * refuse inside `setup` (rather than create a supervisor with no composition and no error), which is
+   * what this option exists to prove.
+   */
+  readonly withholdAgentPresetsFromAgentCtx?: boolean;
   /**
    * Load the plugin the way a real profile does: **no** absolute `root` in the config.
    *
@@ -295,7 +320,15 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   // and the harness records registrations per scope (see MockTools.register).
   agents.toolsFor = () => tools;
   // Agent contexts are children of the plugin context: they inherit these service instances.
-  agents.sharedFor = () => ({ systemPrompt, skills });
+  // `agentPresets` belongs here too (g-018): in the real host an agent ctx is a *child* of the plugin
+  // ctx, so the setup callback sees the same registry instance and can `mount` into its own scope.
+  agents.sharedFor = () => ({
+    systemPrompt,
+    skills,
+    // `withheldFromAgentCtx` models a host that publishes the registry on the plugin context but not on
+    // the child agent context — the only way to reach the setup's own fail-loud branch.
+    ...(agentPresets === null || options.withholdAgentPresetsFromAgentCtx === true ? {} : { agentPresets }),
+  });
 
   // The per-Agent registry the plugin fills and includes (target §A). Built here so the harness can
   // assert "this Agent was granted exactly these tools" without reaching into plugin internals.
@@ -305,10 +338,14 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const defaultModelSelection =
     options.agentDefaultModel === undefined ? { provider: 'deepseek-official', model: 'deepseek-flash' } : options.agentDefaultModel;
   const agentDefaultModel = defaultModelSelection === null ? undefined : new MockAgentDefaultModel(defaultModelSelection);
+  // g-018: a deployed profile composes dsh-agent-preset-registry, so the default harness provides one
+  // with a single usable `standard` preset (also the default). `null` models a profile without it.
+  const agentPresets = options.agentPresets === undefined ? new MockAgentPresets() : options.agentPresets;
   const parts: ContextParts = {
     tools,
     agents,
     ...(agentDefaultModel === undefined ? {} : { agentDefaultModel }),
+    ...(agentPresets === null ? {} : { agentPresets }),
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
@@ -451,6 +488,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     agentInWorkspace,
     agents,
     agentDefaultModel: agentDefaultModel ?? null,
+    agentPresets,
     workspaces,
     systemPrompt,
     skills,

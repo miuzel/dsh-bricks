@@ -32,6 +32,7 @@ import { MockAgentToolRegistry } from '../../host/tests/mock-agent-tools.ts';
 import {
   MockAgents,
   MockAgentDefaultModel,
+  MockAgentPresets,
   MockSkills,
   MockSystemPrompt,
   MockTools,
@@ -735,6 +736,8 @@ export interface E2EHost {
   readonly systemPrompt: MockSystemPrompt;
   readonly skills: MockSkills;
   readonly webServer: MockWebServer;
+  /** The preset registry the supervisor's setup composes from (g-018); records mounts per scope. */
+  readonly agentPresets: MockAgentPresets;
   /** Run one `brick_*` tool as the given session (the agent path). */
   call(sessionId: string, name: string, args?: unknown): Promise<unknown>;
   /**
@@ -812,7 +815,9 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
   const webServer = new MockWebServer();
 
   agents.toolsFor = () => tools;
-  agents.sharedFor = () => ({ systemPrompt, skills });
+  // g-018: an Agent ctx is a *child* of the plugin ctx in a real host, so the supervisor's setup
+  // callback sees the same preset registry and can mount into its own scope.
+  agents.sharedFor = () => ({ systemPrompt, skills, agentPresets });
 
   // The per-Agent tool registry (target §A): the plugin fills it, and each session joins only after
   // loading dsh-bricks-master. Without it the e2e host cannot observe the activation gate at all.
@@ -825,10 +830,15 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
       ? { provider: 'deepseek-official', model: 'deepseek-flash' }
       : options.agentDefaultModel,
   );
+  // Every real profile composes `@deepseek-ai/dsh-agent-preset-registry` (g-018): without a preset the
+  // supervisor session gets no standard tools, and `brick_bind_supervisor` now refuses rather than
+  // create it. The e2e host therefore provides a working registry, like `agentDefaultModel` above.
+  const agentPresets = new MockAgentPresets();
   const parts: ContextParts = {
     tools,
     agents,
     agentDefaultModel,
+    agentPresets,
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
@@ -868,6 +878,7 @@ export function createE2EHost(options: E2EHostOptions = {}): E2EHost {
     systemPrompt,
     skills,
     webServer,
+    agentPresets,
     // The Master session usually does not exist as a host-created agent: `standIn` gives it an
     // identity, which is exactly what the tool layer reads (`agent.session.id`).
     // Target §A: a session reaches the brick tools only after loading dsh-bricks-master, so the
