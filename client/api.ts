@@ -23,6 +23,7 @@ import type {
   IntegrateResult,
   LockComparisonRow,
   Proposal,
+  ProposalDrift,
   VerifyReport,
   WriteGuardResult,
 } from './types.ts';
@@ -230,7 +231,10 @@ export class BricksApi {
   // -- User-Only Gate -------------------------------------------------------
 
   /** Approve a pending proposal. **User-Only**: only this HTTP route can do it (no agent tool). */
-  approveProposal(proposalId: string, note?: string): Promise<{ readonly proposal: Proposal; readonly revision: number }> {
+  approveProposal(
+    proposalId: string,
+    note?: string,
+  ): Promise<{ readonly proposal: Proposal; readonly revision: number; readonly drift: ProposalDrift }> {
     return this.request('POST', `/proposals/${encodeURIComponent(proposalId)}/approve`, note === undefined ? {} : { note });
   }
 
@@ -488,6 +492,7 @@ export function computeLockComparison(
 export type ErrorTextKey =
   | 'error.revisionConflict'
   | 'error.staleProposal'
+  | 'error.proposalConflict'
   | 'error.userOnly'
   | 'error.notFound'
   | 'error.transport'
@@ -500,6 +505,10 @@ export function errorTextKey(error: unknown): ErrorTextKey {
       return 'error.revisionConflict';
     case 'PROPOSAL_NOT_PENDING':
       return 'error.staleProposal';
+    // A proposal that would overwrite newer work: actionable by rejecting and resubmitting, not by
+    // refreshing — the message names the conflicting item so the user knows what to tell the agents.
+    case 'PROPOSAL_CONFLICT':
+      return 'error.proposalConflict';
     case 'UNAUTHORIZED_ACTOR':
       return 'error.userOnly';
     case 'PROPOSAL_NOT_FOUND':

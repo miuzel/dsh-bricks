@@ -682,6 +682,163 @@ function indexById<T extends { readonly id: string }>(items: readonly T[]): Map<
   return new Map(items.map((i) => [i.id, i] as const));
 }
 
+/** One concrete item of a proposal that can no longer be applied onto the current blueprint. */
+export interface ProposalConflict {
+  readonly kind: 'brick' | 'contract' | 'edge' | 'sibling' | 'layer';
+  readonly entityId: string;
+  readonly fields: readonly string[];
+  /** Machine-readable reason, e.g. `entity_removed` / `entity_replaced`. */
+  readonly change: string;
+  /** Human sentence naming the change and the aftermath, surfaced verbatim in the error / UI. */
+  readonly message: string;
+}
+
+/**
+ * Detect the conflicts that make a proposal *un-appliable* — as opposed to merely **stale**.
+ *
+ * A proposal carries a complete candidate blueprint captured at `base_revision`. By the time the
+ * user approves it the on-disk blueprint may have moved on. That is not, by itself, a conflict:
+ * the user approves the *candidate contents*, and the engine lands them on top of whatever is
+ * current. What must not silently happen is a candidate **overwriting someone else's newer work**
+ * (interpolated approval = lost update) or **resurrecting an entity that was deleted since**.
+ *
+ * So the rule is precise, per changed entity, by comparing `base_snapshot` (the on-disk blueprint
+ * the proposal was created from) with the on-disk blueprint *now*:
+ *
+ * - the proposal changes an entity (bricks / contracts / edges / layers / siblings / structure)
+ *   **and** that same entity was also changed (or removed) between `base_revision` and now ⇒
+ *   conflict, and the message names the entity and the fields both sides touched;
+ * - the proposal edits a brick that no longer exists ⇒ conflict (`entity_removed`);
+ * - everything else — the proposal deleting a brick, changing an untouched entity, or the outside
+ *   world touching entities the proposal leaves alone — is **not** a conflict: drift is reported,
+ *   not refused.
+ *
+ * When `base_snapshot` is unavailable (a proposal file predating this field) nothing can be
+ * proven, so no conflict is raised and the honest fallback is drift reporting (`base_snapshot:
+ * null`) — never a silent "lands like a fresh proposal".
+ *
+ * Pure: no IO, no writes; callers reject before touching the tree.
+ */
+export function detectProposalConflicts(
+  baseSnapshot: Blueprint | null,
+  current: Blueprint,
+  candidate: Blueprint,
+): ProposalConflict[] {
+  if (baseSnapshot === null) return [];
+  const proposalDiff = diffBlueprints(baseSnapshot, candidate);
+  const outsideDiff = diffBlueprints(baseSnapshot, current);
+  const conflicts: ProposalConflict[] = [];
+
+  const outsideChanged = new Map<string, readonly string[]>();
+  for (const change of outsideDiff.changes) {
+    outsideChanged.set(`${change.kind.split('_')[0]}:${change.entityId}`, change.fields);
+  }
+  const projectField = (fields: readonly string[]): readonly string[] =>
+    fields.filter((f) => f !== 'revision' && f !== 'updated_at');
+
+  const nowBricks = indexById(current.bricks);
+  for (const change of proposalDiff.changes) {
+    const family = change.kind.split('_')[0]!;
+    const outside = outsideChanged.get(`${family}:${change.entityId}`);
+    const fields = projectField(change.fields);
+    if (outside !== undefined) {
+      conflicts.push({
+        kind: family as ProposalConflict['kind'],
+        entityId: change.entityId,
+        fields: [...new Set([...fields, ...projectField(outside)])].sort(),
+        change: 'entity_replaced',
+        message: `${family} "${change.entityId}" has changed since revision ${baseSnapshot.revision} (also touched by other changes: ${[
+          ...new Set([...fields, ...projectField(outside)]),
+        ]
+          .sort()
+          .join(', ')}); approving would overwrite that newer work`,
+      });
+      continue;
+    }
+    if (family === 'brick' && change.kind !== 'brick_added' && !nowBricks.has(change.entityId)) {
+      conflicts.push({
+        kind: 'brick',
+        entityId: change.entityId,
+        fields,
+        change: 'entity_removed',
+        message: `brick "${change.entityId}" no longer exists (removed after revision ${baseSnapshot.revision}); the proposal edits a deleted brick`,
+      });
+    }
+  }
+  return conflicts;
+}
+
+/** A list-valued blueprint section that is merged entity-by-entity (see {@link landProposalCandidate}). */
+type EntitySection = 'layers' | 'bricks' | 'siblings' | 'contracts' | 'edges';
+
+const MERGED_SECTIONS: readonly EntitySection[] = ['layers', 'bricks', 'siblings', 'contracts', 'edges'];
+
+/**
+ * Turn a *candidate snapshot* into the change that lands **on top of the current blueprint**.
+ *
+ * A proposal stores a complete blueprint captured at `base_revision`. Once the file has moved on,
+ * writing that snapshot verbatim would not "apply the proposal" — it would **revert** every entity
+ * the outside world created in the meantime, because the snapshot simply does not know about them.
+ * That is silent data loss, and with several proposals captured on the same old base it is the
+ * difference between "prop-0001/2/3 all land" and "each one deletes the previous two".
+ *
+ * So approval is a three-way merge `base → current` plus the proposal's own delta `base → candidate`:
+ *
+ * - for every entity of every list section the proposal **changed** (added / removed / modified),
+ *   its intent is applied to the *current* list (added → appended, removed → dropped, modified →
+ *   replaced by the candidate item);
+ * - every entity the proposal did **not** change is taken from `current` as-is.
+ *
+ * `structure` / `integration` are whole objects: they are taken from the current blueprint unless
+ * the proposal actually changed them, in which case the candidate's version wins (a concurrent
+ * change to the same block has already been reported as a conflict by
+ * {@link detectProposalConflicts}, so "both sides touched it" never reaches this function).
+ *
+ * Entity ids are unique across sections (validated), so "the proposal changed layer X" cannot be
+ * confused with a brick that happens to share the id.
+ *
+ * @param baseSnapshot `null` for a legacy proposal without a snapshot: there is no delta to compute,
+ *   so the candidate is returned unchanged (the pre-existing behaviour).
+ */
+export function landProposalCandidate(
+  baseSnapshot: Blueprint | null,
+  current: Blueprint,
+  candidate: Blueprint,
+): Blueprint {
+  if (baseSnapshot === null) return candidate;
+  const baseDiff = diffBlueprints(baseSnapshot, candidate);
+  const landing: Record<string, unknown> = { ...current, revision: candidate.revision };
+  const changedIn = (kind: string): Set<string> =>
+    new Set(baseDiff.changes.filter((c) => c.kind === kind).map((c) => c.entityId));
+
+  for (const section of MERGED_SECTIONS) {
+    const stem = section.slice(0, -1);
+    const added = changedIn(`${stem}_added`);
+    const removed = changedIn(`${stem}_removed`);
+    const modified = changedIn(`${stem}_modified`);
+    if (added.size === 0 && removed.size === 0 && modified.size === 0) continue;
+
+    const candidateItems = indexById(candidate[section] as readonly { readonly id: string }[]);
+    const next: { readonly id: string }[] = [];
+    // Current order first, applying removals and in-place modifications.
+    for (const item of current[section] as readonly { readonly id: string }[]) {
+      if (removed.has(item.id)) continue;
+      const replacement = modified.has(item.id) ? candidateItems.get(item.id) : undefined;
+      next.push(replacement ?? item);
+    }
+    // Then the proposal's additions, in the candidate's own order.
+    for (const item of candidate[section] as readonly { readonly id: string }[]) {
+      if (added.has(item.id)) next.push(item);
+    }
+    landing[section] = next;
+  }
+
+  if (baseDiff.changes.some((c) => c.kind === 'structure_modified')) landing['structure'] = candidate.structure;
+  if (baseDiff.changes.some((c) => c.kind === 'integration_modified')) landing['integration'] = candidate.integration;
+
+  return landing as unknown as Blueprint;
+}
+
 function asBrickStatusValue(value: unknown): BrickStatus | null {
   return typeof value === 'string' ? (value as BrickStatus) : null;
 }
@@ -943,6 +1100,13 @@ export interface Proposal {
   readonly status: ProposalStatus;
   readonly edit_mode: EditMode;
   readonly base_revision: number;
+  /**
+   * The on-disk blueprint as of `base_revision` — the reference the approval check compares the
+   * current file against to tell "stale but appliable" apart from "someone else changed the very
+   * entities I change" (see {@link detectProposalConflicts}). Absent on proposal files written
+   * before this field existed; approval then reports drift with `base_snapshot: null`.
+   */
+  readonly base_snapshot?: Blueprint;
   readonly created_at: string;
   readonly created_by: Actor;
   readonly updated_at: string;
@@ -1236,6 +1400,9 @@ function createProposalLocked(rootDir: string, options: CreateProposalOptions): 
     status: 'pending',
     edit_mode: config.edit_mode,
     base_revision: options.baseRevision,
+    // `current` is the blueprint `baseRevision` names (CAS-checked above): the exact base the
+    // approval check later diffs against to tell stale from conflicting.
+    base_snapshot: current,
     created_at: nowIso,
     created_by: options.actor,
     updated_at: nowIso,
@@ -1387,6 +1554,22 @@ export interface ApproveProposalResult {
   readonly revision: number;
   readonly event: BricksEvent;
   readonly applied: Blueprint;
+  /**
+   * How far the blueprint moved while the proposal waited. `proposal_base_revision` is when the
+   * proposal was created, `applied_on_revision` the revision it actually landed from (so the new
+   * revision is `applied_on_revision + 1`). `stale` is `proposal_base_revision !==
+   * applied_on_revision`; `base_snapshot: false` means the proposal predates the snapshot check,
+   * so no conflict could be *proven* (drift is reported, nothing was silently assumed).
+   */
+  readonly drift: ProposalDrift;
+}
+
+export interface ProposalDrift {
+  readonly proposal_base_revision: number;
+  readonly applied_on_revision: number;
+  readonly drift_span: number;
+  readonly stale: boolean;
+  readonly base_snapshot: boolean;
 }
 
 /**
@@ -1399,6 +1582,16 @@ export interface ApproveProposalResult {
  * — all inside the *same* single `writeBlueprint` as `proposal.approved`, so the contract never
  * appears changed while its consumers are still building against it. Zero siblings / siblings
  * without a mock simply contribute nothing.
+ *
+ * **Which revision the CAS is against** (g-019): the *current* on-disk revision, never
+ * `proposal.base_revision`. What the user approves is the proposal's *contents*; land them on top of
+ * whatever is current. Guarding the stale-write hazard is not "revision must be unchanged" (that
+ * made every proposal un-approvable the moment anything else wrote) but
+ * {@link detectProposalConflicts}: an entity the proposal changes must not have been changed or
+ * deleted elsewhere in the meantime, otherwise the approval is refused with `PROPOSAL_CONFLICT`
+ * naming the exact items, and the user is told to reject and resubmit on top of current. The
+ * revision gap itself is reported as a `ProposalDrift` and recorded on the `proposal.approved`
+ * event — never swallowed.
  */
 export function approveProposal(options: DecideProposalOptions): ApproveProposalResult {
   assertUserActor(options.actor, 'approveProposal');
@@ -1420,10 +1613,55 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
   // Recompute against the *current* on-disk blueprint: the preview stored at creation time can be
   // stale, and approval must reflect what is actually about to land.
   const current = readBlueprintYaml(rootDir);
+  // A caller that pins a base revision (e.g. "I looked at revision N") must still be honest: the
+  // approval lands on `current`, so a base that is neither the proposal's nor the current revision
+  // is a caller mistake, not something to paper over.
+  if (
+    options.baseRevision !== undefined &&
+    options.baseRevision !== current.revision &&
+    options.baseRevision !== proposal.base_revision
+  ) {
+    throw new BricksError(
+      'REVISION_CONFLICT',
+      `REVISION_CONFLICT: base_revision ${options.baseRevision} is neither the current revision ${current.revision} nor the proposal's base revision ${proposal.base_revision}. Reload the blueprint and approve again.`,
+      {
+        expected: options.baseRevision,
+        actual: current.revision,
+        proposalBaseRevision: proposal.base_revision,
+        changes: summarizeRevisionRange(
+          readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) }),
+          Math.min(options.baseRevision, current.revision),
+          Math.max(options.baseRevision, current.revision),
+        ),
+      },
+    );
+  }
+
+  // The precision check that replaces "revision must be unchanged": refuse only when this
+  // proposal would overwrite newer work on the very entities it changes.
+  const conflicts = detectProposalConflicts(proposal.base_snapshot ?? null, current, proposal.blueprint);
+  if (conflicts.length > 0) {
+    throw new BricksError(
+      'PROPOSAL_CONFLICT',
+      `PROPOSAL_CONFLICT: proposal ${proposal.id} cannot be applied — ${conflicts.length} of its change(s) conflict with work done since revision ${proposal.base_revision}: ${conflicts
+        .map((c) => `${c.kind} "${c.entityId}" (${c.message})`)
+        .join(' | ')}. Reject this proposal and resubmit it on top of the current revision ${current.revision}.`,
+      {
+        proposalId: proposal.id,
+        proposalBaseRevision: proposal.base_revision,
+        currentRevision: current.revision,
+        conflicts,
+      },
+    );
+  }
+
   const preview = previewProposal(current, proposal.blueprint);
+  // What actually lands: the proposal's delta on top of the current blueprint (never the raw
+  // snapshot, which would revert everything the outside world added since `base_revision`).
+  const landing = landProposalCandidate(proposal.base_snapshot ?? null, current, proposal.blueprint);
 
   const currentBrickById = indexById(current.bricks);
-  const candidateBrickById = indexById(proposal.blueprint.bricks);
+  const candidateBrickById = indexById(landing.bricks);
   const driftedIds: string[] = [];
   for (const brickId of preview.driftedBrickIds) {
     const before = currentBrickById.get(brickId);
@@ -1438,10 +1676,10 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
 
   const nextBlueprint: Blueprint =
     driftedIds.length === 0
-      ? proposal.blueprint
+      ? landing
       : {
-          ...proposal.blueprint,
-          bricks: proposal.blueprint.bricks.map((b) =>
+          ...landing,
+          bricks: landing.bricks.map((b) =>
             driftedIds.includes(b.id) ? { ...b, status: 'drifted' as BrickStatus } : b,
           ),
         };
@@ -1454,16 +1692,28 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
     payload: { brick_id: brickId, contract_ids: breakingContractIds, cause: 'proposal-approved' },
   }));
 
-  const baseRevision = options.baseRevision ?? proposal.base_revision;
+  // CAS against what is on disk *now*. The write guard compares "what I read" with "what is there";
+  // the proposal's own age is expressed as drift (`proposal_base_revision`), not as a stale base.
+  const drift: ProposalDrift = {
+    proposal_base_revision: proposal.base_revision,
+    applied_on_revision: current.revision,
+    drift_span: current.revision - proposal.base_revision,
+    stale: proposal.base_revision !== current.revision,
+    base_snapshot: proposal.base_snapshot !== undefined,
+  };
   const written = writeBlueprintLocked(rootDir, {
     rootDir,
-    baseRevision,
+    baseRevision: current.revision,
     next: nextBlueprint,
     actor: options.actor,
     type: 'proposal.approved',
     payload: {
       proposal_id: proposal.id,
       title: proposal.title,
+      proposal_base_revision: drift.proposal_base_revision,
+      applied_on_revision: drift.applied_on_revision,
+      drift_span: drift.drift_span,
+      drift: drift.stale,
       drifted_bricks: driftedIds.sort(),
       breaking_contracts: breakingContractIds,
       invalidated_sibling_mocks: invalidatedSiblings,
@@ -1484,7 +1734,7 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
   };
   writeProposalFile(rootDir, decided);
 
-  return { proposal: decided, revision: written.revision, event: written.event, applied: written.blueprint };
+  return { proposal: decided, revision: written.revision, event: written.event, applied: written.blueprint, drift };
 }
 
 export function rejectProposal(options: DecideProposalOptions): Proposal {

@@ -137,9 +137,24 @@ export interface Proposal {
   readonly note?: string;
   readonly blueprint: Blueprint;
   readonly preview: ProposalPreview;
+  /**
+   * The blueprint as of `base_revision`, captured at creation. Present so the *browser* can show how
+   * far the proposal has drifted without a second round-trip, and so the approval check has a base
+   * to diff against. Absent on proposals written before the field existed.
+   */
+  readonly base_snapshot?: Blueprint;
   readonly decided_at?: string;
   readonly decision_note?: string;
   readonly applied_revision?: number;
+}
+
+/** Where a proposal actually landed, as returned by the approve route (g-019). */
+export interface ProposalDrift {
+  readonly proposal_base_revision: number;
+  readonly applied_on_revision: number;
+  readonly drift_span: number;
+  readonly stale: boolean;
+  readonly base_snapshot: boolean;
 }
 
 export interface WriteGuardConfig {

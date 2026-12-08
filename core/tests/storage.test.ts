@@ -710,21 +710,37 @@ describe('core/storage: Proposal lifecycle', () => {
     assert.equal(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.approved');
   });
 
-  it('refuses to approve a proposal whose base has moved on (REVISION_CONFLICT, nothing written)', () => {
+  /**
+   * g-019 changed *why* a moved-on base is refused.
+   *
+   * Before: any revision bump anywhere made approval impossible forever (CAS on `base_revision`).
+   * Now: a proposal captured at an older revision is appliable — what is refused is a proposal that
+   * would silently overwrite work done on the *same entity* in the meantime, with a precise
+   * `PROPOSAL_CONFLICT` naming the change. Here the outside write renames the very structure title
+   * the proposal renames, so this is a genuine conflict, not mere staleness.
+   */
+  it('refuses a proposal that would overwrite newer work on a changed entity (PROPOSAL_CONFLICT, nothing written)', () => {
     const { root } = init('no-siblings');
     const id = pendingProposal(root);
     const bp = readBlueprintYaml(root);
     writeBlueprint({
       rootDir: root,
       baseRevision: bp.revision,
-      next: { ...bp, structure: { ...bp.structure, description: 'concurrent edit' } },
+      next: { ...bp, structure: { ...bp.structure, title: 'Renamed elsewhere' } },
       actor: master,
       type: 'structure.init',
     });
     const before = snapshotTree(root);
-    const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'REVISION_CONFLICT');
-    assert.equal(err.details['expected'], 1);
-    assert.equal(err.details['actual'], 2);
+    const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+    assert.equal(err.details['proposalBaseRevision'], 1);
+    assert.equal(err.details['currentRevision'], 2);
+    const conflicts = err.details['conflicts'] as readonly { entityId: string; change: string }[];
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0]!.change, 'entity_replaced');
+    // The message names the conflicting item, not just a code.
+    assert.match(err.message, /PROPOSAL_CONFLICT/);
+    assert.match(err.message, /structure_modified .*Renamed elsewhere|structure .*changed since revision 1/);
+    assert.match(err.message, /Reject this proposal and resubmit/);
     assert.deepEqual(snapshotTree(root), before);
     assert.equal(getProposal(root, id).status, 'pending');
   });
@@ -1242,6 +1258,277 @@ describe('core/storage: B4 approveProposal lands drift + mock invalidation', () 
     // `auth` was already drifted by the proposal itself => no extra drift event is emitted.
     assert.deepEqual(batch.filter((e) => e.type === 'brick.drifted'), []);
     assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'auth')!.status, 'drifted');
+  });
+});
+
+/**
+ * g-019: a proposal captured at revision N must stay appliable after the blueprint moved on.
+ *
+ * The old CAS (`baseRevision: proposal.base_revision`) turned *any* intervening write into a
+ * permanent `REVISION_CONFLICT`, so the Human Gate jammed shut. The review content is what the user
+ * approves; the write must be guarded against *overwriting someone else's newer work on the same
+ * entity*, which is a content question, not a revision-equality question.
+ */
+describe('core/storage: g-019 approving a stale (cross-revision) proposal', () => {
+  const eventsFile = (root: string) => join(root, '.dsh-brick/events.jsonl');
+
+  /** A brick the proposal adds under its own layer: nothing else will touch it. */
+  function withNewBrick(bp: Blueprint, id: string, title: string): Blueprint {
+    return {
+      ...bp,
+      bricks: [...bp.bricks, { id, title, layer: 'application', kind: 'local' as const, path: `bricks/${id}`, version: '0.1.0', status: 'scaffolded' as const }],
+    };
+  }
+
+  /**
+   * Advance the blueprint by one revision, touching only `audit` — a brick the proposals in this
+   * block never name, so each bump is genuine *staleness*, not a content conflict. (Bumping
+   * `structure.description` would be a conflict for a proposal that rewrites the whole `structure`
+   * block, which is exactly what requirement ④ asserts instead.)
+   */
+  function bumpAudit(root: string, version: string): Blueprint {
+    const bp = readBlueprintYaml(root);
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version } : b)) },
+      actor: master,
+      type: 'blueprint.brick_upserted',
+    });
+    return readBlueprintYaml(root);
+  }
+
+  it('① approves a proposal whose base revision is now several revisions old', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    bumpAudit(root, '1.0.1');
+    bumpAudit(root, '1.0.2');
+    assert.equal(readBlueprintYaml(root).revision, 3);
+
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    assert.equal(approved.proposal.status, 'approved');
+    assert.equal(approved.applied.bricks.some((b) => b.id === 'reports'), true);
+    assert.equal(readBlueprintYaml(root).bricks.some((b) => b.id === 'reports'), true);
+    // The intervening work survives: approval lands *on top of* it, not instead of it.
+    assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'audit')!.version, '1.0.2');
+  });
+
+  it('② the new revision is current + 1, not proposal.base_revision + 1', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    bumpAudit(root, '1.0.1');
+    bumpAudit(root, '1.0.2'); // base 1 -> current 3
+
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    assert.equal(approved.drift.proposal_base_revision, 1);
+    assert.equal(approved.drift.applied_on_revision, 3);
+    assert.equal(approved.drift.drift_span, 2);
+    assert.equal(approved.drift.stale, true);
+    assert.equal(approved.revision, 4, 'revision must advance from the current 3, not from the base 1');
+    assert.equal(readBlueprintYaml(root).revision, 4);
+    assert.equal(getProposal(root, id).applied_revision, 4);
+  });
+
+  it('③ proposal.approved records proposal_base_revision and applied_on_revision', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    bumpAudit(root, '1.0.1');
+
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    const event = readEvents({ file: eventsFile(root) }).find((e) => e.type === 'proposal.approved' && e.payload['proposal_id'] === id)!;
+    assert.equal(event.payload['proposal_base_revision'], 1);
+    assert.equal(event.payload['applied_on_revision'], 2);
+    assert.equal(event.payload['drift_span'], 1);
+    assert.equal(event.payload['drift'], true);
+    // The CAS base the engine actually used is the current revision, never the proposal's.
+    assert.equal(event.payload['base_revision'], 2);
+    assert.equal(event.payload['revision'], 3);
+    assert.equal(approved.event.payload['applied_on_revision'], 2);
+  });
+
+  it('③-bis an up-to-date approval is not reported as drift', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    assert.equal(approved.drift.stale, false);
+    assert.equal(approved.drift.drift_span, 0);
+    assert.equal(approved.revision, 2);
+  });
+
+  it('④ a real conflict is refused and the message names the conflicting change', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const next = { ...bp, structure: { ...bp.structure, title: 'Proposal Title' } };
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next, actor: master, title: 'Retitle' }).id;
+    // Someone else renames the structure first.
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: { ...bp, structure: { ...bp.structure, title: 'Other Title' } },
+      actor: master,
+      type: 'structure.init',
+    });
+    const before = snapshotTree(root);
+    const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+    assert.match(err.message, /structure .*has changed since revision 1/i);
+    assert.match(err.message, /reject this proposal and resubmit/i);
+    assert.deepEqual(snapshotTree(root), before);
+    assert.equal(getProposal(root, id).status, 'pending');
+    assert.equal(readBlueprintYaml(root).structure.title, 'Other Title');
+  });
+
+  it('④-bis a brick removed elsewhere but edited by the proposal is named as a conflict', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const next = { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version: '9.9.9' } : b)) };
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next, actor: master, title: 'Bump audit' }).id;
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: {
+        ...bp,
+        bricks: bp.bricks.filter((b) => b.id !== 'audit'),
+        edges: bp.edges.filter((e) => e.from !== 'audit' && e.to !== 'audit'),
+        // The provider's contract has to go with it, or the blueprint fails validation.
+        contracts: bp.contracts.filter((c) => c.id !== 'audit/log'),
+      },
+      actor: master,
+      type: 'blueprint.brick_removed',
+    });
+    const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+    assert.match(err.message, /brick "audit"/);
+    assert.equal(readBlueprintYaml(root).bricks.some((b) => b.id === 'audit'), false);
+  });
+
+  it('④-ter drift on entities the proposal does not touch is NOT a conflict (precision, not blanket refusal)', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    // Outside work on a brick the proposal never named, plus a structure edit.
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: bp.revision,
+      next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'billing' ? { ...b, version: '0.6.0' } : b)) },
+      actor: master,
+      type: 'blueprint.brick_upserted',
+    });
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    assert.equal(approved.revision, 3);
+    assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'billing')!.version, '0.6.0');
+  });
+
+  it('⑤ several proposals on the same old base approve one after another', () => {
+    const { root } = init('no-siblings');
+    const base = readBlueprintYaml(root);
+    const ids = [
+      createProposal({ rootDir: root, baseRevision: base.revision, next: withNewBrick(base, 'reports', 'Reports'), actor: master, title: 'p1' }).id,
+      createProposal({ rootDir: root, baseRevision: base.revision, next: withNewBrick(base, 'alerts', 'Alerts'), actor: master, title: 'p2' }).id,
+      createProposal({ rootDir: root, baseRevision: base.revision, next: withNewBrick(base, 'search', 'Search'), actor: master, title: 'p3' }).id,
+    ];
+    // An unrelated write moves the base before any of them is approved.
+    bumpAudit(root, '1.0.1');
+
+    const revisions: number[] = [];
+    let previous = readBlueprintYaml(root).revision;
+    for (const id of ids) {
+      const approved = approveProposal({ rootDir: root, id, actor: user });
+      assert.equal(approved.drift.proposal_base_revision, 1, 'every proposal keeps its own creation base');
+      assert.equal(approved.drift.applied_on_revision, previous, 'each one lands on the *then-current* revision');
+      assert.equal(approved.revision, previous + 1);
+      revisions.push(approved.revision);
+      previous = approved.revision;
+    }
+    assert.deepEqual(revisions, [3, 4, 5]);
+    // Each approval applied only its own brick: the last one did not revert the earlier two.
+    const final = readBlueprintYaml(root);
+    for (const brickId of ['reports', 'alerts', 'search']) {
+      assert.equal(final.bricks.some((b) => b.id === brickId), true, `${brickId} must survive`);
+    }
+    assert.equal(final.bricks.find((b) => b.id === 'audit')!.version, '1.0.1');
+    assert.equal(final.revision, 5);
+  });
+
+  /**
+   * The silent-data-loss counterpart of ⑤: a proposal stores a *snapshot*, so writing it verbatim
+   * would delete every entity created since its base. Landing must be a three-way merge.
+   */
+  it('⑤-bis an approval never reverts entities created by others since the proposal base', () => {
+    const { root } = init('no-siblings');
+    const base = readBlueprintYaml(root);
+    // The proposal is captured at revision 1 …
+    const id = createProposal({ rootDir: root, baseRevision: base.revision, next: withNewBrick(base, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    // … and then the outside world adds a brick of its own.
+    writeBlueprint({
+      rootDir: root,
+      baseRevision: base.revision,
+      next: withNewBrick(base, 'outsider', 'Outsider'),
+      actor: master,
+      type: 'blueprint.brick_upserted',
+    });
+    assert.equal(getProposal(root, id).base_revision, 1);
+
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    const onDisk = readBlueprintYaml(root);
+    assert.deepEqual(onDisk.bricks.map((b) => b.id).sort(), ['audit', 'auth', 'billing', 'gateway', 'outsider', 'reports']);
+    assert.equal(onDisk.revision, 3);
+    assert.equal(approved.applied.bricks.some((b) => b.id === 'outsider'), true);
+  });
+
+  it('⑤-ter landing preserves the proposal’s own removals and modifications on top of current', () => {
+    const { root } = init('no-siblings');
+    const base = readBlueprintYaml(root);
+    // Proposal: bump `auth`, drop `gateway` (and its edge/contract).
+    const candidate: Blueprint = {
+      ...base,
+      bricks: base.bricks.filter((b) => b.id !== 'gateway').map((b) => (b.id === 'auth' ? { ...b, version: '1.3.0' } : b)),
+      edges: base.edges.filter((e) => e.from !== 'gateway' && e.to !== 'gateway'),
+      contracts: base.contracts.filter((c) => c.id !== 'billing/invoice'),
+    };
+    const id = createProposal({ rootDir: root, baseRevision: base.revision, next: candidate, actor: master, title: 'Slim down' }).id;
+    // Meanwhile an unrelated brick is created.
+    bumpAudit(root, '1.0.1');
+
+    approveProposal({ rootDir: root, id, actor: user });
+    const onDisk = readBlueprintYaml(root);
+    assert.equal(onDisk.bricks.some((b) => b.id === 'gateway'), false, 'the proposal’s removal must land');
+    assert.equal(onDisk.bricks.find((b) => b.id === 'auth')!.version, '1.3.0', 'the proposal’s edit must land');
+    assert.equal(onDisk.bricks.find((b) => b.id === 'audit')!.version, '1.0.1', 'outside work must survive');
+  });
+
+  it('a proposal written before base_snapshot existed still approves, but says it cannot prove a conflict', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    // Strip the snapshot, exactly like a proposal file written by an older engine.
+    const file = join(root, '.dsh-brick/proposals', `${id}.json`);
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    delete parsed['base_snapshot'];
+    writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
+    bumpAudit(root, '1.0.1');
+
+    const approved = approveProposal({ rootDir: root, id, actor: user });
+    assert.equal(approved.drift.base_snapshot, false);
+    assert.equal(approved.drift.stale, true);
+    assert.equal(approved.revision, 3);
+  });
+
+  it('an approver-pinned base that matches neither the proposal nor the disk is still a REVISION_CONFLICT (no side effects)', () => {
+    const { root } = init('no-siblings');
+    const bp = readBlueprintYaml(root);
+    const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+    bumpAudit(root, '1.0.1');
+    const before = snapshotTree(root);
+    const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user, baseRevision: 7 }), 'REVISION_CONFLICT');
+    assert.equal(err.details['actual'], 2);
+    assert.equal(err.details['proposalBaseRevision'], 1);
+    assert.deepEqual(snapshotTree(root), before);
+    // Pinning either the proposal's base or the current revision is accepted (both land on current).
+    const ok = approveProposal({ rootDir: root, id, actor: user, baseRevision: 1 });
+    assert.equal(ok.revision, 3);
   });
 });
 

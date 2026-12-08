@@ -46,6 +46,8 @@ export interface ProposalBannerProps {
   /** Error text (already translated) shown when the last decision failed. */
   readonly errorText?: string | null;
   readonly brickTitle: (brickId: string) => string;
+  /** Blueprint revision currently on disk, used to say how far a pending proposal has drifted. */
+  readonly currentRevision?: number;
 }
 
 /** Resolve a `{ key, params }` label with the active-language translator. */
@@ -307,15 +309,32 @@ export function ProposalDiffView(props: {
 export function PendingProposalSummary(props: {
   readonly proposal: Proposal;
   readonly t: TranslateFn;
+  /**
+   * Revision the on-disk blueprint is at right now (from `GET /state`). A proposal captured at an
+   * older revision can still be approved — the engine lands it on top of the current blueprint — but
+   * the user must be told that *before* pressing approve, not surprised afterwards (g-019).
+   */
+  readonly currentRevision?: number;
 }): React.ReactElement {
-  const { proposal, t } = props;
+  const { proposal, t, currentRevision } = props;
   const drifted = proposal.preview?.driftedBrickIds ?? [];
   const mocks = proposal.preview?.invalidatedSiblingMocks ?? [];
+  // `currentRevision === undefined` ⇒ the state has not loaded yet; claiming "up to date" would be
+  // a lie, so the drift band is simply not rendered.
+  const span = currentRevision === undefined ? 0 : currentRevision - proposal.base_revision;
+  const stale = currentRevision !== undefined && span > 0;
+  const staleParams = { base: proposal.base_revision, current: currentRevision ?? proposal.base_revision, span };
   return React.createElement(
     'div',
     { style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs, fontSize: FONT.body } },
     React.createElement('span', { style: { color: TOKENS.labelTertiary, fontSize: FONT.small } },
       t('proposal.baseRevision', { revision: proposal.base_revision })),
+    stale
+      ? React.createElement(Chip, { tone: 'warn', testId: 'proposal-stale' }, t(
+          proposal.base_snapshot === undefined ? 'proposal.stale.unknownBase' : 'proposal.stale',
+          staleParams,
+        ))
+      : null,
     // The change list comes first: it is what the decision is actually about (g-016).
     React.createElement(ProposalDiffView, { proposal, t }),
     proposal.note !== undefined && proposal.note !== ''
@@ -420,7 +439,7 @@ export function ProposalBanner(props: ProposalBannerProps): React.ReactElement |
               testId: 'approve-proposal',
             }, t('proposal.approve')),
           ),
-          React.createElement(PendingProposalSummary, { proposal: selected, t }),
+          React.createElement(PendingProposalSummary, { proposal: selected, t, ...(props.currentRevision === undefined ? {} : { currentRevision: props.currentRevision }) }),
           // Review switch when several proposals are pending.
           pending.length > 1
             ? React.createElement(

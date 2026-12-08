@@ -18,7 +18,7 @@ import * as React from 'react';
 import type { BricksStore, StoreState } from '../store.ts';
 import type { TranslateFn } from '../i18n.ts';
 import type { BricksApi } from '../api.ts';
-import type { Brick, BricksLock, Contract, IntegrateResult, Proposal, Sibling } from '../types.ts';
+import type { Brick, BricksLock, Contract, IntegrateResult, Proposal, ProposalDrift, Sibling } from '../types.ts';
 import { Button, Chip, Mono, Notice } from '../ui.tsx';
 import { FONT, SPACE, TOKENS } from '../theme.ts';
 import { LayeredCanvas } from './LayeredCanvas.tsx';
@@ -147,13 +147,39 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
     async (proposalId: string) => {
       setDeciding(true);
       setActionError(null);
+      setActionNotice(null);
+      // The notice is chosen by *what actually landed*, so a proposal approved several revisions
+      // late cannot be reported as if it had been created against the current blueprint (g-019).
+      let approved: ProposalDrift | null = null;
       const value = await store.action(
         (client) => client.approveProposal(proposalId),
-        { successKey: 'proposal.approved', successParams: (result: { revision: number }) => ({ revision: result.revision }) },
+        {
+          successKey: 'proposal.approved',
+          successParams: (result: { revision: number }) => ({ revision: result.revision }),
+        },
       );
+      if (value !== null && typeof value === 'object' && 'drift' in value) {
+        approved = (value as { readonly drift: ProposalDrift }).drift;
+      }
       setDeciding(false);
-      if (value !== null) setPendingProposalId(null);
-      else if (store.getState().conflict !== null) setActionError(t(store.getState().conflict!.textKey));
+      if (value !== null) {
+        setPendingProposalId(null);
+        if (approved !== null && approved.stale) {
+          // Derived facts (which revision it was captured at, which one it landed on) can only be
+          // rendered here, not through a dictionary key with fixed params in `action()`.
+          setActionNotice(t('proposal.approvedDrifted', {
+            base: approved.proposal_base_revision,
+            applied: approved.applied_on_revision,
+            revision: approved.applied_on_revision + 1,
+            span: approved.drift_span,
+          }));
+        }
+      } else if (store.getState().conflict !== null) {
+        // A content conflict carries the engine's sentence naming *which* change clashes; showing
+        // only a generic key would hide the one actionable detail (g-019).
+        const conflict = store.getState().conflict!;
+        setActionError(conflict.code === 'PROPOSAL_CONFLICT' ? conflict.message : t(conflict.textKey));
+      }
     },
     [store, t],
   );
@@ -340,6 +366,12 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
     state.status === 'reconnecting'
       ? React.createElement(Notice, { tone: 'warn', testId: 'reconnecting' }, t('error.reconnecting'))
       : null,
+    // Outcome of the last action that must be read where the action happened (the proposal panel
+    // closes on success, so the inspector drawer — previously the only consumer of this text — is
+    // not on screen to carry it).
+    actionNotice !== null
+      ? React.createElement(Notice, { tone: 'success', testId: 'action-notice' }, actionNotice)
+      : null,
     // -- proposals & approvals ---------------------------------------------
     React.createElement(ProposalBanner, {
       proposals: data.proposals,
@@ -349,6 +381,7 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
       deciding,
       t,
       brickTitle,
+      ...(data.blueprint === null ? {} : { currentRevision: data.blueprint.revision }),
       onSelectProposal: (proposalId: string) => setPendingProposalId(proposalId),
       onApprove: (proposalId: string) => void handleApprove(proposalId),
       onReject: (proposalId: string, comment: string) => void handleReject(proposalId, comment),

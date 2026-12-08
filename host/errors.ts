@@ -44,6 +44,9 @@ export const HTTP_STATUS_BY_CODE: Readonly<Record<string, number>> = {
   MOCK_NOT_FOUND: 404,
   PROPOSAL_NOT_FOUND: 404,
   PROPOSAL_NOT_PENDING: 409,
+  // A real content conflict (the proposal would overwrite newer work on the entities it changes):
+  // understood and refused until the user rejects + resubmits, exactly like a CAS conflict.
+  PROPOSAL_CONFLICT: 409,
   UNAUTHORIZED_ACTOR: 403,
   WRITE_GUARD_DENIED: 403,
 };
