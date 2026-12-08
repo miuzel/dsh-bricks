@@ -119,7 +119,7 @@ case_run 'M1 no-base_snapshot guard removed (verbatim landing is allowed)' core/
 # Reintroducing it must turn the cross-kind assertions red — while the same-kind ones stay green,
 # which is exactly why they never caught it.
 P="$(pairs)"; cat >"$P" <<'PAIRS'
-kind: change.kind,=>kind: '',\t          outside.kind,\n          outsideFields,\n          fields,\n        ),=>          change.kind,\n          outsideFields,\n          fields,\n        ),
+for (const change of outsideDiff.changes) {=>for (const change of [] as typeof outsideDiff.changes) {\t      kind: change.kind,\n        fields: change.fields,\n      });\n    }\n  }=>      kind: '',\n        fields: change.fields,\n      });\n    }\n  }\n  for (const change of outsideDiff.changes) { kind: change.kind; }\n  const ignoredKinds = [0];\t          outside.kind,\n          outsideFields,\n          change.kind,\n          fields,\n        ),=>          change.kind,\n          outsideFields,\n          undefined,\n          fields,\n        ),
 PAIRS
 case_run 'M2 outside change kind dropped (proposal kind drives the verb)' core/storage.ts "$P"
 
@@ -132,6 +132,22 @@ P="$(pairs)"; cat >"$P" <<'PAIRS'
   const fieldsPart =\n    verb !== 'removed' && outsideFields.length > 0 ? ` (fields: ${outsideFields.join(', ')})` : '';=>  const fieldsPart = ` (fields: ${outsideFields.join(', ')})`;
 PAIRS
 case_run 'M4b fieldsPart parenthesised unconditionally (the X2 emptiness returns)' core/storage.ts "$P"
+
+# --- M5: the aftermath branches on the outside verb only (att-004's block) -------------------
+# The aftermath sentence must agree with what the **proposal** was doing. Branching on the outside
+# verb alone made remove/remove claim "the proposal still carries that entity, so approving it would
+# resurrect work that was deliberately deleted" — the proposal deletes it too, so both clauses were
+# false, and `BlueprintView` shows this string verbatim. This is the mutation the reviewer used to
+# show the remove/remove assertions were decorative (only a cross-kind case went red): reverting to
+# the outside-verb-only branch must now turn remove/remove RED.
+# ASCII-only anchor: the sentence itself contains an em dash, and `apply_pairs` decodes `\\u…`
+# before matching, so a literal-unicode anchor is fragile. Rewriting the branch *condition* to a
+# constant `false` is the same mutation: the aftermath then falls through to the resurrect wording
+# (the outside verb is `removed`), which is precisely "branch on the outside verb only".
+P="$(pairs)"; cat >"$P" <<'PAIRS'
+      : proposalVerb === 'removed'=>      : false && proposalVerb === 'removed'
+PAIRS
+case_run 'M5 aftermath branches on the outside verb only (remove/remove lies)' core/storage.ts "$P"
 
 echo "--- verifying the product tree is untouched"
 touched=0

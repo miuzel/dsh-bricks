@@ -1588,6 +1588,17 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
       // The dangling edge went with the brick, and is named too.
       assert.match(err.message, /edge "e-gateway-billing"/);
       assert.doesNotMatch(err.message, /fields:/);
+      // Both sides delete `gateway`, so neither "the proposal still carries that entity" nor
+      // "would resurrect" is true — the proposal deletes it too. Branching the aftermath on the
+      // *outside* verb alone regressed exactly this after the cross-kind fix.
+      assert.doesNotMatch(err.message, /still carries that entity/);
+      assert.doesNotMatch(err.message, /would resurrect/);
+      assert.doesNotMatch(err.message, /would overwrite that newer work/);
+      // …and the proposal's own side is described with its own verb, never "would have changed".
+      assert.doesNotMatch(err.message, /would have changed/);
+      assert.match(err.message, /both sides delete it/);
+      const conflicts = err.details['conflicts'] as Array<{ entityId: string; message: string }>;
+      assert.equal(conflicts.some((c) => c.entityId === 'gateway' && /both sides delete it/.test(c.message)), true);
     });
 
     /**
@@ -1632,10 +1643,38 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
         // `title` is what the *proposal* wanted; it is not what happened. It may only appear as the
         // proposal's own side, never as the outside world's `(fields: …)`.
         assert.doesNotMatch(err.message, /\(fields: [^)]*title/);
-        assert.match(err.message, /your proposal would have changed: title/);
+        // The proposal's side is stated with its own verb as a clause — `title` is what the
+        // proposal wanted, and it is never rendered as what actually happened.
+        assert.match(err.message, /your proposal would have changed title/);
+        assert.doesNotMatch(err.message, /would have removed it too/);
         assert.match(err.message, /resurrect work that was deliberately deleted/);
+        // A proposal that *edits* a brick deleted elsewhere genuinely would resurrect it — this is
+        // the case the resurrect wording is true for, and it must stay true here.
+        assert.doesNotMatch(err.message, /both sides delete it/);
         const conflicts = err.details['conflicts'] as Array<{ entityId: string; message: string }>;
         assert.equal(conflicts.some((c) => c.entityId === 'audit' && /was also removed by other work/.test(c.message)), true);
+      });
+
+      it('proposal adds / outside removes: the proposal’s side is said with *its* verb', () => {
+        const { root } = init('no-siblings');
+        const bp = readBlueprintYaml(root);
+        // Proposal: retitle `audit` on top of a snapshot… and the outside world deletes it. The
+        // point here is the proposal-side clause: a proposal that adds/edits must never be described
+        // as if it had deleted the entity.
+        const id = createProposal({
+          rootDir: root,
+          baseRevision: bp.revision,
+          next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, title: 'Audit Trail' } : b)) },
+          actor: master,
+          title: 'Rename audit',
+        }).id;
+        writeBlueprint({ rootDir: root, baseRevision: bp.revision, next: dropBrick(bp, 'audit'), actor: master, type: 'blueprint.brick_removed' });
+
+        const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+        assertNoEmptyParenthesis(err.message);
+        assert.match(err.message, /your proposal would have changed title/);
+        assert.doesNotMatch(err.message, /would have removed it too/, 'the proposal edits, it does not remove');
+        assert.doesNotMatch(err.message, /both sides delete it/);
       });
 
       it('proposal removes / outside modifies: says changed with the *outside* fields', () => {

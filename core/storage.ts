@@ -722,6 +722,8 @@ function actionVerb(kind: string): 'added' | 'removed' | 'changed' {
  *
  * @param outsideKind the outside world's `BlueprintChange.kind` for the same entity — the verb.
  * @param outsideFields the outside world's changed fields (empty when there are none to name).
+ * @param proposalKind the proposal's own `BlueprintChange.kind` for the same entity, or `undefined`
+ *   when the proposal did not touch it at all.
  * @param proposalFields the proposal's own changed fields, said out loud only when `proposalFields`
  *   rather than the outside change is the list a reader might otherwise assume.
  */
@@ -729,6 +731,7 @@ function describeOutsideChange(
   outsideKind: string,
   outsideFields: readonly string[],
   baseRevision: number,
+  proposalKind: string | undefined,
   proposalFields: readonly string[] = [],
 ): string {
   const verb = actionVerb(outsideKind);
@@ -736,8 +739,21 @@ function describeOutsideChange(
   // reintroduces the "changed (fields: …)" lie this function exists to prevent.
   const fieldsPart =
     verb !== 'removed' && outsideFields.length > 0 ? ` (fields: ${outsideFields.join(', ')})` : '';
-  const yoursPart =
-    verb !== 'changed' && proposalFields.length > 0 ? ` (your proposal would have changed: ${proposalFields.join(', ')})` : '';
+  // The proposal's side, in the proposal's own verb. It used to be a single parenthetical —
+  // "your proposal would have changed: title" — attached to *any* sentence whose outside verb was
+  // not `changed`. Once both sides can delete, that reads backwards: a proposal that wants to
+  // delete the entity it is being told was deleted elsewhere would be described as "would have
+  // changed" the very thing it removes. So the verb comes from the proposal's kind too, and a
+  // deletion/link is said as a clause rather than dangling off a noun.
+  const proposalVerb = proposalKind === undefined ? undefined : actionVerb(proposalKind);
+  let yoursPart = '';
+  if (proposalVerb === 'removed') {
+    yoursPart = '; your proposal would have removed it too';
+  } else if (proposalVerb === 'added') {
+    yoursPart = '; your proposal would have added it as well';
+  } else if (proposalVerb === 'changed' && proposalFields.length > 0) {
+    yoursPart = `; your proposal would have changed ${proposalFields.join(', ')}`;
+  }
   // "also": the message always follows a clause about the *proposal*'s change, so this sentence
   // is the second half of a comparison ("you did X; the other side **also** did Y"). It stays for
   // every kind — add/add and remove/remove read "was also added/removed", modify/modify reads
@@ -752,6 +768,7 @@ function describeOverwriteConflict(
   baseRevision: number,
   outsideKind: string,
   outsideFields: readonly string[],
+  proposalKind: string | undefined,
   proposalFields: readonly string[] = [],
 ): string {
   // `structure` / `integration` are singleton sections keyed by the structure id; naming them
@@ -760,11 +777,21 @@ function describeOverwriteConflict(
     family === 'structure' || family === 'integration'
       ? 'the structure block'
       : `${family} "${entityId}"`;
+  // The aftermath sentence must agree with what the **proposal** was trying to do, not only with
+  // what the outside world did. Branching on the outside verb alone produced a plain falsehood: when
+  // both sides deleted `gateway` the message said "the proposal still carries that entity, so
+  // approving it would resurrect work that was deliberately deleted" — but the proposal deletes it
+  // too. There is nothing to resurrect and nothing to overwrite: the approval is refused because
+  // the entity is already gone, not because landing it would undo anything. `BlueprintView` shows
+  // the engine string verbatim, so the user was reading exactly those two wrong sentences.
+  const proposalVerb = proposalKind === undefined ? undefined : actionVerb(proposalKind);
   const aftermath =
-    actionVerb(outsideKind) === 'removed'
-      ? '; the proposal still carries that entity, so approving it would resurrect work that was deliberately deleted.'
-      : '; approving this proposal would overwrite that newer work.';
-  return `${subject} ${describeOutsideChange(outsideKind, outsideFields, baseRevision, proposalFields)}${aftermath}`;
+    actionVerb(outsideKind) !== 'removed'
+      ? '; approving this proposal would overwrite that newer work.'
+      : proposalVerb === 'removed'
+        ? '; both sides delete it, so there is nothing left to apply — reject this proposal and drop it from your backlog.'
+        : '; the proposal still carries that entity, so approving it would resurrect work that was deliberately deleted.';
+  return `${subject} ${describeOutsideChange(outsideKind, outsideFields, baseRevision, proposalKind, proposalFields)}${aftermath}`;
 }
 
 /**
@@ -824,6 +851,14 @@ export function detectProposalConflicts(
     const fields = projectField(change.fields);
     if (outside !== undefined) {
       const outsideFields = projectField(outside.fields);
+      // `fields` is the **union** of both sides' touched fields, and it is a payload, not a label:
+      // it is the structured form of "what this conflict involves" for anyone inspecting
+      // `PROPOSAL_CONFLICT.details.conflicts`. Do not read it as what the UI renders — the client
+      // diff list (`client/proposal-diff.ts`) reads each proposal *diff row*'s own `fields`, and the
+      // human sentence reaches the UI through `message`, not through this array. An earlier comment
+      // claimed "the UI list needs both sides"; that consumer does not exist. The union is kept
+      // because shrinking it to the outside side would silently drop half the collision from the
+      // machine-readable record at zero benefit.
       const merged = [...new Set([...fields, ...outsideFields])].sort();
       conflicts.push({
         kind: family as ProposalConflict['kind'],
@@ -836,6 +871,7 @@ export function detectProposalConflicts(
           baseSnapshot.revision,
           outside.kind,
           outsideFields,
+          change.kind,
           fields,
         ),
       });
