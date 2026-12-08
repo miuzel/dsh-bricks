@@ -740,7 +740,8 @@ describe('core/storage: Proposal lifecycle', () => {
     assert.equal(conflicts[0]!.change, 'entity_replaced');
     // The message names the conflicting item, not just a code.
     assert.match(err.message, /PROPOSAL_CONFLICT/);
-    assert.match(err.message, /structure_modified .*Renamed elsewhere|structure .*changed since revision 1/);
+    assert.match(err.message, /structure .*changed/);
+    assert.match(err.message, /fields: title/);
     assert.match(err.message, /Reject this proposal and resubmit/);
     assert.deepEqual(snapshotTree(root), before);
     assert.equal(getProposal(root, id).status, 'pending');
@@ -1375,7 +1376,8 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
     });
     const before = snapshotTree(root);
     const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
-    assert.match(err.message, /structure .*has changed since revision 1/i);
+    assert.match(err.message, /structure .*changed/i);
+    assert.match(err.message, /fields: title/i);
     assert.match(err.message, /reject this proposal and resubmit/i);
     assert.deepEqual(snapshotTree(root), before);
     assert.equal(getProposal(root, id).status, 'pending');
@@ -1422,7 +1424,10 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
     assert.equal(readBlueprintYaml(root).bricks.find((b) => b.id === 'billing')!.version, '0.6.0');
   });
 
-  it('⑤ several proposals on the same old base approve one after another', () => {
+  // Criterion 4 holds *with a base snapshot*: each proposal keeps its own creation base, yet each
+  // approval lands on the then-current revision. (The no-snapshot variant is deliberately refused
+  // when stale — see "legacy proposals without base_snapshot" — so this title says which one it is.)
+  it('⑤ with base_snapshot, several proposals on the same old base approve one after another', () => {
     const { root } = init('no-siblings');
     const base = readBlueprintYaml(root);
     const ids = [
@@ -1501,6 +1506,108 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
   });
 
   /**
+   * Criterion 3: the refusal has to *name what conflicts*. The conflict message is the only
+   * explanation the user ever sees — it travels verbatim from the engine through `client/api.ts`,
+   * `store` and into `BlueprintView` — so it must read as a sentence on its own.
+   *
+   * The regression this guards is a specific one: the message used to append the merged list of
+   * changed fields, and add/add and remove/remove have **no** fields on either side, so both
+   * rendered the same empty parenthesis `(also touched by other changes: )` as the whole
+   * explanation of what went wrong.
+   */
+  describe('conflict messages name the entity and what happened to it', () => {
+    /** No message may ever contain an empty parenthesis — that is the X2 regression. */
+    function assertNoEmptyParenthesis(message: string): void {
+      assert.doesNotMatch(message, /also touched by other changes:\s*\)/, 'empty parenthesis in conflict message');
+      assert.doesNotMatch(message, /\(\s*\)/, 'empty parenthesis in conflict message');
+      assert.doesNotMatch(message, /:\s*\)/, 'dangling colon before a closing parenthesis');
+    }
+
+    it('modify/modify names the entity and the fields both sides touched', () => {
+      const { root } = init('no-siblings');
+      const bp = readBlueprintYaml(root);
+      const next = { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version: '1.0.5' } : b)) };
+      const id = createProposal({ rootDir: root, baseRevision: bp.revision, next, actor: master, title: 'Bump audit' }).id;
+      writeBlueprint({
+        rootDir: root,
+        baseRevision: bp.revision,
+        next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'audit' ? { ...b, version: '1.0.9' } : b)) },
+        actor: master,
+        type: 'blueprint.brick_upserted',
+      });
+
+      const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+      assertNoEmptyParenthesis(err.message);
+      // Names the entity, the action, and the field.
+      assert.match(err.message, /brick "audit"/);
+      assert.match(err.message, /was also changed/);
+      assert.match(err.message, /fields: version/);
+      const conflicts = err.details['conflicts'] as Array<{ kind: string; entityId: string; message: string }>;
+      assert.equal(conflicts.length, 1);
+      assert.equal(conflicts[0]!.entityId, 'audit');
+      assertNoEmptyParenthesis(conflicts[0]!.message);
+    });
+
+    it('add/add says the entity was also added (no empty parenthesis)', () => {
+      const { root } = init('no-siblings');
+      const bp = readBlueprintYaml(root);
+      // Both sides independently create `reports`; a diff of finalized states cannot tell them
+      // apart, which is exactly the "no field to name" shape that used to yield `(... : )`.
+      const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+      writeBlueprint({
+        rootDir: root,
+        baseRevision: bp.revision,
+        next: withNewBrick(bp, 'reports', 'Reports'),
+        actor: master,
+        type: 'blueprint.brick_upserted',
+      });
+
+      const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+      assertNoEmptyParenthesis(err.message);
+      assert.match(err.message, /brick "reports"/);
+      assert.match(err.message, /was also added/);
+      assert.doesNotMatch(err.message, /fields:/, 'two additions share no field to overwrite — do not invent one');
+    });
+
+    it('remove/remove says the entity was also removed (no empty parenthesis)', () => {
+      const { root } = init('no-siblings');
+      const bp = readBlueprintYaml(root);
+      const drop = (base: Blueprint): Blueprint => ({
+        ...base,
+        bricks: base.bricks.filter((b) => b.id !== 'gateway'),
+        edges: base.edges.filter((e) => e.from !== 'gateway' && e.to !== 'gateway'),
+        contracts: base.contracts.filter((c) => !c.id.startsWith('gateway/')),
+      });
+      const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: drop(bp), actor: master, title: 'Drop gateway' }).id;
+      writeBlueprint({ rootDir: root, baseRevision: bp.revision, next: drop(bp), actor: master, type: 'blueprint.brick_removed' });
+
+      const err = expectBricksError(() => approveProposal({ rootDir: root, id, actor: user }), 'PROPOSAL_CONFLICT');
+      assertNoEmptyParenthesis(err.message);
+      assert.match(err.message, /brick "gateway"/);
+      assert.match(err.message, /was also removed/);
+      // The dangling edge went with the brick, and is named too.
+      assert.match(err.message, /edge "e-gateway-billing"/);
+      assert.doesNotMatch(err.message, /fields:/);
+    });
+
+    it('no conflict means no conflict message (the precision control)', () => {
+      // The messages above only exist for *real* overlap; an unrelated outside edit must approve.
+      const { root } = init('no-siblings');
+      const bp = readBlueprintYaml(root);
+      const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, 'reports', 'Reports'), actor: master, title: 'Add reports' }).id;
+      writeBlueprint({
+        rootDir: root,
+        baseRevision: bp.revision,
+        next: { ...bp, bricks: bp.bricks.map((b) => (b.id === 'billing' ? { ...b, version: '0.6.0' } : b)) },
+        actor: master,
+        type: 'blueprint.brick_upserted',
+      });
+      const approved = approveProposal({ rootDir: root, id, actor: user });
+      assert.equal(approved.revision, 3);
+    });
+  });
+
+  /**
    * The legacy path is not a corner case: every proposal already sitting in `cobalt-next` was written
    * before `base_snapshot` existed, so this is the code that will actually run there.
    *
@@ -1543,6 +1650,18 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
       assert.match(err.message, /without a creation-time blueprint snapshot/);
       assert.match(err.message, /would revert every change made since revision 1/);
       assert.match(err.message, /Reject this proposal and resubmit/);
+      // Criterion 3's scope, made explicit: without a base snapshot nothing can be proven to be the
+      // item in the way, so the message must say it cannot itemise *and* must not pretend to.
+      assert.match(err.message, /cannot compare them one by one/);
+      assert.match(err.message, /does not single out any particular entity/);
+      // It may report how much happened… (coarse attribution)
+      const range = err.details['changes'] as { baseRevision: number; currentRevision: number; totalChanges: number };
+      assert.equal(range.baseRevision, 1);
+      assert.equal(range.currentRevision, 2);
+      assert.ok(range.totalChanges > 0, 'the audit bump is one recorded change');
+      // …but it must not fabricate a named culprit.
+      assert.doesNotMatch(err.message, /brick "[^"]+" has changed since revision/);
+      assert.deepEqual(err.details['conflicts'], []);
       assert.deepEqual(snapshotTree(root), before);
       assert.equal(getProposal(root, id).status, 'pending');
       // The audit bump is still on disk: the refusal did not touch it.

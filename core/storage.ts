@@ -694,6 +694,44 @@ export interface ProposalConflict {
 }
 
 /**
+ * One sentence, in plain language, saying *what the other side did to this entity* since the
+ * proposal's base revision.
+ *
+ * The conflict message is the **only** explanation the user ever sees: the engine string is handed
+ * through `client/api.ts` → `store` → `BlueprintView` verbatim, so it has to read well on its own.
+ * An earlier version appended the list of touched fields only (`also touched by other changes: `)
+ * and every add/add and remove/remove rendered an **empty parenthesis** — the two sides have
+ * nothing to overwrite field-by-field, they both created or both deleted the entity. So branch on
+ * what the *outer* change actually was, and only quote fields when there are fields to quote.
+ *
+ * @param outsideKind the outside world's `BlueprintChange.kind` for the same entity.
+ * @param fields the union of both sides' changed fields (empty when there are none to name).
+ */
+function describeOutsideChange(outsideKind: string, fields: readonly string[], baseRevision: number): string {
+  const endings: Record<string, string> = { removed: 'removed', added: 'added' };
+  const verb = endings[outsideKind.slice(outsideKind.lastIndexOf('_') + 1)] ?? 'changed';
+  const fieldsPart = fields.length > 0 ? ` (fields: ${fields.join(', ')})` : '';
+  return `was also ${verb}${fieldsPart} by other work since revision ${baseRevision}`;
+}
+
+/** The user-facing text for one "both sides moved this entity" conflict. */
+function describeOverwriteConflict(
+  family: string,
+  entityId: string,
+  baseRevision: number,
+  outsideKind: string,
+  fields: readonly string[],
+): string {
+  // `structure` / `integration` are singleton sections keyed by the structure id; naming them
+  // `structure "acme"` reads as a brick-like entity, so call the block itself what it is.
+  const subject =
+    family === 'structure' || family === 'integration'
+      ? 'the structure block'
+      : `${family} "${entityId}"`;
+  return `${subject} ${describeOutsideChange(outsideKind, fields, baseRevision)}; approving this proposal would overwrite that newer work.`;
+}
+
+/**
  * Detect the conflicts that make a proposal *un-appliable* — as opposed to merely **stale**.
  *
  * A proposal carries a complete candidate blueprint captured at `base_revision`. By the time the
@@ -742,16 +780,14 @@ export function detectProposalConflicts(
     const outside = outsideChanged.get(`${family}:${change.entityId}`);
     const fields = projectField(change.fields);
     if (outside !== undefined) {
+      const outsideFields = projectField(outside);
+      const merged = [...new Set([...fields, ...outsideFields])].sort();
       conflicts.push({
         kind: family as ProposalConflict['kind'],
         entityId: change.entityId,
-        fields: [...new Set([...fields, ...projectField(outside)])].sort(),
+        fields: merged,
         change: 'entity_replaced',
-        message: `${family} "${change.entityId}" has changed since revision ${baseSnapshot.revision} (also touched by other changes: ${[
-          ...new Set([...fields, ...projectField(outside)]),
-        ]
-          .sort()
-          .join(', ')}); approving would overwrite that newer work`,
+        message: describeOverwriteConflict(family, change.entityId, baseSnapshot.revision, change.kind, merged),
       });
       continue;
     }
@@ -1619,6 +1655,12 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
   // A caller that pins a base revision (e.g. "I looked at revision N") must still be honest: the
   // approval lands on `current`, so a base that is neither the proposal's nor the current revision
   // is a caller mistake, not something to paper over.
+  //
+  // Note this guard only validates the *input*: `options.baseRevision` is never used as the CAS
+  // baseline. Accepting either the proposal's base or the current revision (and refusing anything
+  // else) is deliberate — a pin of 1 or 2 is accepted, 3 is refused — because a stale pin is still
+  // a legitimate statement ("I knew the blueprint at either of these points"), whereas the write
+  // itself is always CAS'd against `current.revision` further down.
   if (
     options.baseRevision !== undefined &&
     options.baseRevision !== current.revision &&
@@ -1647,8 +1689,8 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
     throw new BricksError(
       'PROPOSAL_CONFLICT',
       `PROPOSAL_CONFLICT: proposal ${proposal.id} cannot be applied — ${conflicts.length} of its change(s) conflict with work done since revision ${proposal.base_revision}: ${conflicts
-        .map((c) => `${c.kind} "${c.entityId}" (${c.message})`)
-        .join(' | ')}. Reject this proposal and resubmit it on top of the current revision ${current.revision}.`,
+        .map((c) => c.message)
+        .join(' ')} Reject this proposal and resubmit it on top of the current revision ${current.revision}.`,
       {
         proposalId: proposal.id,
         proposalBaseRevision: proposal.base_revision,
@@ -1665,17 +1707,30 @@ function approveProposalLocked(rootDir: string, options: DecideProposalOptions):
    * diff it against. If the blueprint has not moved, that snapshot *is* the landing and nothing can
    * be lost. If it has moved, applying the snapshot verbatim reverts every entity created since —
    * silent data loss. We refuse rather than guess, and say exactly what to do about it.
+   *
+   * Criterion 3's "name the conflicting item" deliberately does **not** apply here, and the message
+   * says so rather than leaving the user to guess. Nothing on disk can attribute a specific overlap:
+   * without the base there is no `base → current` delta to intersect with the proposal's. What the
+   * event log *can* prove is how much happened in between, so that is reported as a count and
+   * labelled as a count — an honest "N events across M revisions", never a fake itemised blame list.
    */
   if (proposal.base_snapshot === undefined && proposal.base_revision !== current.revision) {
+    const range = summarizeRevisionRange(
+      readEvents({ file: pathIn(rootDir, BRICKS_PATHS.events) }),
+      proposal.base_revision,
+      current.revision,
+    );
+    const span = current.revision - proposal.base_revision;
     throw new BricksError(
       'PROPOSAL_CONFLICT',
-      `PROPOSAL_CONFLICT: proposal ${proposal.id} was created at revision ${proposal.base_revision} without a creation-time blueprint snapshot, and the blueprint is now at revision ${current.revision}. Applying its snapshot verbatim would revert every change made since revision ${proposal.base_revision}, and without a base snapshot the engine cannot tell which of its changes overlap with those. Reject this proposal and resubmit it on top of the current revision ${current.revision}.`,
+      `PROPOSAL_CONFLICT: proposal ${proposal.id} was created at revision ${proposal.base_revision} without a creation-time blueprint snapshot, and the blueprint is now at revision ${current.revision}. Applying its snapshot verbatim would revert every change made since revision ${proposal.base_revision}. ${span} revision(s) passed in between and the event log recorded ${range.totalChanges} change(s) in that window, but without a base snapshot the engine cannot compare them one by one: this rejection does not single out any particular entity, because none can be proven to be the one in the way. Reject this proposal and resubmit it on top of the current revision ${current.revision}.`,
       {
         proposalId: proposal.id,
         proposalBaseRevision: proposal.base_revision,
         currentRevision: current.revision,
         reason: 'no_base_snapshot',
         conflicts: [],
+        changes: range,
       },
     );
   }
