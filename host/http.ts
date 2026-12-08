@@ -221,8 +221,13 @@ function routeTable(): readonly RouteDefinition[] {
           ...(typeof body.note === 'string' ? { note: body.note } : {}),
           ...(typeof body.base_revision === 'number' ? { baseRevision: body.base_revision } : {}),
         });
+        // The proposal may have been created several revisions ago; say so, or the Master keeps
+        // reasoning about a base that is no longer on disk.
+        const driftNote = result.drift.stale
+          ? `该提案基于 revision ${result.drift.proposal_base_revision}，已在 revision ${result.drift.applied_on_revision} 之上落地（间隔 ${result.drift.drift_span} 个 revision，期间未发现冲突）。`
+          : '';
         notifyMaster(
-          `用户已批准提案 ${result.proposal.id}，当前蓝图 revision=${result.revision}。请 brick_get_blueprint 对齐后再继续。`,
+          `用户已批准提案 ${result.proposal.id}，当前蓝图 revision=${result.revision}。${driftNote}请 brick_get_blueprint 对齐后再继续。`,
         );
         return result;
       },

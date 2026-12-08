@@ -58,6 +58,7 @@ import {
   type BricksConfig,
   type BlueprintChangeOutcome,
   type Proposal,
+  type ProposalDrift,
 } from '../core/index.ts';
 import { evaluateContractDispatch, type ContractDispatchReport } from '../core/machine.ts';
 import { diffBlueprints, type BlueprintDiff } from '../core/diff.ts';
@@ -689,7 +690,7 @@ export class BricksService {
     id: string,
     actor: Actor,
     options: { readonly note?: string | undefined; readonly baseRevision?: number | undefined } = {},
-  ): { readonly proposal: Proposal; readonly revision: number } {
+  ): { readonly proposal: Proposal; readonly revision: number; readonly drift: ProposalDrift } {
     assertUserActor(actor, 'approve_proposal');
     const result = approveProposal({
       rootDir: this.rootDir,
@@ -700,7 +701,7 @@ export class BricksService {
     });
     this.emit('proposal/changed', { proposalId: id, status: 'approved' });
     this.emit('blueprint/changed', { op: 'approve_proposal', proposalId: id });
-    return { proposal: result.proposal, revision: result.revision };
+    return { proposal: result.proposal, revision: result.revision, drift: result.drift };
   }
 
   /** Reject a pending proposal. **User-Only**; the comment travels back to the Master. */

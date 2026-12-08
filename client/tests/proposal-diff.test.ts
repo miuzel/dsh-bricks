@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import * as React from 'react';
 
-import { attrOf, clippingRegions, cobaltProposalDiff, cobaltProposalFixture, outsideClippingRegions, proposalFixture, render, translations } from './harness.ts';
+import { attrOf, blueprintFixture, clippingRegions, cobaltProposalDiff, cobaltProposalFixture, outsideClippingRegions, proposalFixture, render, translations } from './harness.ts';
 import { ProposalBanner, ProposalDiffView } from '../components/ProposalBanner.tsx';
 import { describeProposalChanges } from '../proposal-diff.ts';
 import { dictionaryShape, en as enDict, zh as zhDict } from '../i18n.ts';
@@ -606,5 +606,87 @@ describe('describeProposalChanges — classification and degradation rules', () 
       destructive: true,
     } as never);
     assert.equal(summary.destructive, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// g-019 — a stale proposal is approvable, and the browser says so *before* the click
+// ---------------------------------------------------------------------------
+
+describe('g-019 — the banner shows how far a pending proposal has drifted', () => {
+  const bannerProps = {
+    proposals: [proposalFixture()],
+    approvals: [],
+    questions: [],
+    pendingProposalId: null,
+    deciding: false,
+    t: translations.zh,
+    brickTitle: (id: string) => id,
+    onSelectProposal: noop,
+    onApprove: noop,
+    onReject: noop,
+    onJump: noop,
+  };
+
+  it('marks a proposal captured at an older revision, naming base / current / span', () => {
+    // Fixture base is revision 7; the blueprint on disk is at 19. The fixture carries no
+    // `base_snapshot`, so this case attaches one: it is the *provable* branch.
+    const withSnapshot = proposalFixture({ base_snapshot: blueprintFixture() });
+    const markup = render(React.createElement(ProposalBanner, { ...bannerProps, proposals: [withSnapshot], currentRevision: 19 }));
+    const stale = regions(markup, 'proposal-stale');
+    assert.equal(stale.length, 1, 'a stale proposal must carry the drift band');
+    assert.match(stale[0]!, /revision 7/);
+    assert.match(stale[0]!, /revision 19/);
+    assert.match(stale[0]!, /12/);
+    // The approvable verdict is honest: it says it will land on the current blueprint.
+    assert.match(stale[0]!, /当前蓝图/);
+  });
+
+  it('an up-to-date proposal shows no drift band', () => {
+    const markup = render(React.createElement(ProposalBanner, { ...bannerProps, currentRevision: 7 }));
+    assert.equal(regions(markup, 'proposal-stale').length, 0);
+  });
+
+  it('says so when the proposal predates the snapshot and drift cannot be proven harmless', () => {
+    const legacy = proposalFixture();
+    delete (legacy as { base_snapshot?: unknown }).base_snapshot;
+    const markup = render(React.createElement(ProposalBanner, { ...bannerProps, proposals: [legacy], currentRevision: 19 }));
+    // The warn chip still reports the span …
+    const stale = regions(markup, 'proposal-stale');
+    assert.equal(stale.length, 1);
+    assert.match(stale[0]!, /revision 7/);
+    // … but "the check could not run" is its own, louder, error-tone band (g-019 ruling 2).
+    const unprovable = regions(markup, 'proposal-unprovable');
+    assert.equal(unprovable.length, 1, 'an unprovable proposal must carry its own warning band');
+    assert.match(unprovable[0]!, /没有保存创建时的蓝图快照/);
+    // It states the *outcome* truthfully (approval will be refused), not a vague "be careful".
+    assert.match(unprovable[0]!, /批准会被拒绝/);
+    assert.match(unprovable[0]!, /驳回.*重新提交/);
+    // Announced as an alert (error tone), not a passive status: `Notice` maps error -> role="alert".
+    assert.equal(attrOf(markup, 'proposal-unprovable', 'role'), 'alert');
+  });
+
+  it('the unprovable band is reserved for the no-snapshot case, not for every stale proposal', () => {
+    // Same drift, but with a snapshot: the overwrite check *did* run, so shouting would be noise.
+    const markup = render(React.createElement(ProposalBanner, {
+      ...bannerProps,
+      proposals: [proposalFixture({ base_snapshot: blueprintFixture() })],
+      currentRevision: 19,
+    }));
+    assert.equal(regions(markup, 'proposal-stale').length, 1);
+    assert.equal(regions(markup, 'proposal-unprovable').length, 0);
+  });
+
+  it('an up-to-date proposal without a snapshot is not shouted about either', () => {
+    // Nothing has moved, so there is nothing to overwrite; the missing snapshot is not a hazard yet.
+    const legacy = proposalFixture();
+    delete (legacy as { base_snapshot?: unknown }).base_snapshot;
+    const markup = render(React.createElement(ProposalBanner, { ...bannerProps, proposals: [legacy], currentRevision: 7 }));
+    assert.equal(regions(markup, 'proposal-unprovable').length, 0);
+  });
+
+  it('renders no verdict at all when the current revision is unknown (loading)', () => {
+    const markup = render(React.createElement(ProposalBanner, bannerProps));
+    assert.equal(regions(markup, 'proposal-stale').length, 0, 'absence of data must not read as "up to date"');
   });
 });
