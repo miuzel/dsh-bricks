@@ -330,6 +330,50 @@ export function bandLevels(markup: string): readonly string[] {
   return [...markup.matchAll(/data-testid="layer-band-[^"]*" data-level="(\d+)"/g)].map((match) => match[1]!);
 }
 
+/**
+ * Every element in `markup` whose inline `style` clips its own content — `overflow: auto|scroll|hidden`,
+ * or *any* `max-height`. g-016/N-1 needs exactly this: a danger line that lives inside such an element
+ * can be scrolled out of sight, so "is it rendered?" is not the same question as "is it visible?".
+ *
+ * Returned as `{ testId, tag }`; an element with no `data-testid` gets `null` (still a clipper).
+ */
+export function clippingRegions(markup: string): Array<{ readonly testId: string | null; readonly tag: string }> {
+  const out: Array<{ testId: string | null; tag: string }> = [];
+  for (const match of markup.matchAll(/<([a-z][^\s>]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+    const attrs = match[2] ?? '';
+    const style = /\bstyle="([^"]*)"/.exec(attrs)?.[1] ?? '';
+    const clipped = /overflow(-y)?\s*:\s*(auto|scroll|hidden)/.test(style) || /max-height\s*:/.test(style);
+    if (!clipped) continue;
+    out.push({ testId: /\bdata-testid="([^"]*)"/.exec(attrs)?.[1] ?? null, tag: match[0] });
+  }
+  return out;
+}
+
+/**
+ * Is the element carrying `data-testid="<testId>"` rendered **outside** every clipping region?
+ *
+ * This is the structural form of N-1's "the danger must not be clipped". For each clipping element, the
+ * target's position is compared with that element's own mutable range — `[end of open tag, start of its
+ * closing tag)`. Being inside any such range means the reader could have to scroll to find it.
+ *
+ * The markup this component emits has no nested clipping containers; the N-1 test asserts that, so the
+ * "first closing tag of the same name" scan below cannot be fooled by nesting.
+ */
+export function outsideClippingRegions(markup: string, testId: string): boolean {
+  const target = markup.indexOf(`data-testid="${testId}"`);
+  if (target === -1) return false;
+  for (const match of markup.matchAll(/<([a-z][^\s>]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+    const attrs = match[2] ?? '';
+    const style = /\bstyle="([^"]*)"/.exec(attrs)?.[1] ?? '';
+    if (!/overflow(-y)?\s*:\s*(auto|scroll|hidden)/.test(style) && !/max-height\s*:/.test(style)) continue;
+    const openEnd = (match.index ?? 0) + match[0].length;
+    if (target < openEnd) continue;
+    const closeAt = markup.indexOf(`</${match[1]!}>`, openEnd);
+    if (closeAt !== -1 && target < closeAt) return false;
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -406,6 +450,58 @@ export function proposalFixture(overrides: Partial<Proposal> = {}): Proposal {
     preview: { diff: {}, driftedBrickIds: ['api-gateway'], invalidatedSiblingMocks: [] },
     ...overrides,
   };
+}
+
+/**
+ * The **real** `prop-0001` diff from `cobalt-next` (g-016), transcribed verbatim.
+ *
+ * Copied from `.dsh-brick-project/.dsh-brick/proposals/prop-0001.json` rather than invented: the whole
+ * g-016 defect is that this exact payload was written by the Master and never displayed, so a fixture
+ * that merely "looks like" a diff would not have caught it. Keep this byte-faithful; if core's shape
+ * changes, this fixture should fail loudly.
+ *
+ * The narrowing single change is also the honest hard case: ONE destructive change and nothing else.
+ */
+export const cobaltProposalDiff = {
+  fromRevision: 30,
+  toRevision: 31,
+  changes: [
+    { kind: 'brick_modified', entityId: 'cobalt-telemetry', fields: ['layer'], destructive: true, reason: 'architectural boundary changed (layer)' },
+  ],
+  destructive: true,
+  destructiveChanges: [
+    { kind: 'brick_modified', entityId: 'cobalt-telemetry', fields: ['layer'], destructive: true, reason: 'architectural boundary changed (layer)' },
+  ],
+  addedBrickIds: [],
+  removedBrickIds: [],
+  modifiedBrickIds: ['cobalt-telemetry'],
+  addedSiblingIds: [],
+  removedSiblingIds: [],
+  modifiedSiblingIds: [],
+  addedEdgeIds: [],
+  removedEdgeIds: [],
+  modifiedEdgeIds: [],
+  addedLayerIds: [],
+  removedLayerIds: [],
+  modifiedLayerIds: [],
+  addedContractIds: [],
+  removedContractIds: [],
+  modifiedContractIds: [],
+  breakingContractIds: [],
+  affectedBrickIds: [],
+} as const;
+
+/** A pending proposal carrying the real cobalt-next diff, plus a non-destructive extra for variety. */
+export function cobaltProposalFixture(overrides: Partial<Proposal> = {}): Proposal {
+  return proposalFixture({
+    id: 'prop-0001',
+    title: 'Upsert brick cobalt-telemetry',
+    base_revision: 30,
+    // No `note`: this is exactly the real payload — `brick_propose_changes` note is optional.
+    note: undefined,
+    preview: { diff: cobaltProposalDiff, driftedBrickIds: [], invalidatedSiblingMocks: [] },
+    ...overrides,
+  });
 }
 
 export const translations = {
