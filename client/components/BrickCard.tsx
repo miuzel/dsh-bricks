@@ -69,7 +69,13 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
         height: '100%',
         minWidth: 0,
         boxSizing: 'border-box',
-        padding: `${SPACE.sm}px ${SPACE.md}px ${SPACE.md}px ${SPACE.md}`,
+        // Longhands only, never the `padding` shorthand: mixing the two lets one side reset the others
+        // (the bottom padding collapsed to 0, which is why the brick id text sat flush against the card
+        // edge and the out-port overlapped it).
+        paddingTop: SPACE.sm,
+        paddingRight: SPACE.md,
+        // Extra room at the bottom for the brick id line and the port dot that hangs below it.
+        paddingBottom: SPACE.md + 6,
         paddingLeft: SPACE.md + 4,
         borderRadius: RADIUS.md,
         border: `1px solid ${props.selected ? TOKENS.business : TOKENS.borderL2}`,
