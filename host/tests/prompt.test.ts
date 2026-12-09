@@ -409,15 +409,18 @@ describe('the situation block reaches builders only (g-020)', () => {
     }
   });
 
-  it('the guide hint (a section, not context) is untouched by this change', async () => {
+  it('the guide hint is a section too, and it is builder-only as well (g-022)', async () => {
+    // g-020 left the hint global on the believed grounds that a *section* cannot render empty per
+    // session. g-022 checked the host: `assemble()` resolves `section.text` with the same
+    // `(context) => string` signature it gives a context, so the hint is now builder-only in place.
+    // Its own suite (`guide-hint.test.ts`) drives the real host; here we only pin the boundary.
     const h = await initialized();
     try {
-      // Out of scope for g-020: the hint is a global *section*, so it still reaches a non-master
-      // session. Asserted so that scope boundary is explicit rather than accidental.
       const hint = h.systemPrompt.sections.find((s) => s.name === GUIDE_HINT_SECTION);
       assert.ok(hint !== undefined);
-      assert.equal(typeof hint!.text, 'string');
-      assert.ok(h.systemPrompt.render(assemblyFor(h, 'session-supervisor')).includes(hint!.text as string));
+      assert.equal(typeof hint!.text, 'function', 'a constant string would reach every session again');
+      assert.ok(h.systemPrompt.render(assemblyFor(h, MASTER)).includes(loadPromptAssets().guideHint));
+      assert.ok(!h.systemPrompt.render(assemblyFor(h, 'session-supervisor')).includes(loadPromptAssets().guideHint));
     } finally {
       h.dispose();
     }

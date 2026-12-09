@@ -11,9 +11,14 @@
  *    and still guesses wrong; with it, one screen of text answers "what is the state right now".
  *    It is a *context* (operational, refreshed each assembly) rather than a *section* precisely
  *    because it must change between steps.
- * 2. **`dsh-bricks-master` Skill** (`ctx.skills.register`): the standard work loop and the four
+ * 2. **The builder's guide hint** (`ctx.systemPrompt.section`, order 10): how to work in a brick
+ *    master repo. A section, because its *placement* is fixed ahead of the situation (10 < 40); but
+ *    its text is a per-assembly provider, so — like the situation — only the repo's bound
+ *    `master_session_id` gets it (g-022). Everything else in the profile, subagents included, gets
+ *    an empty string, which the host drops.
+ * 3. **`dsh-bricks-master` Skill** (`ctx.skills.register`): the standard work loop and the four
  *    Human Gates, loaded on demand — a long guide that must not sit in every request.
- * 3. **Prompt assets** from `prompts/`: the text lives in markdown so it is editable without
+ * 4. **Prompt assets** from `prompts/`: the text lives in markdown so it is editable without
  *    touching code, and a missing asset degrades to a built-in fallback rather than crashing a turn.
  *
  * Sub-supervisor contract context is injected separately on the agent-scoped context by
@@ -39,7 +44,7 @@ Report contract doubts through brick_report_brick, never by editing a brick's so
 const FALLBACK_GUIDE_HINT = `dsh-bricks: this repo is a brick master repo. Use the brick_* tools to read and change
 blueprint.yaml, and brick_dispatch_directive (never direct edits) to change a brick's source.`;
 
-/** Section name of the always-on hint; exported so tests can assert it is literal-safe. */
+/** Section name of the builder-only hint (g-022); exported so tests can assert it is literal-safe. */
 export const GUIDE_HINT_SECTION = 'dsh-bricks-guide-hint';
 export const SITUATION_CONTEXT = 'dsh-bricks-situation';
 export const MASTER_SKILL_NAME = 'dsh-bricks-master';
@@ -264,6 +269,55 @@ export function makeMasterSkill(assets: PromptAssets): SkillRegistration {
   };
 }
 
+/**
+ * Render the guide hint **for the session this assembly is for** (g-022).
+ *
+ * The hint is registered as a global *section*, and a section's text is fixed at registration: the
+ * plugin cannot ask the host to re-evaluate a constant per assembly. So the session decision has to
+ * happen where the constant is chosen — here, at registration time, via a provider whose answer the
+ * host asks for on every assembly.
+ *
+ * Whether that is even possible was the fork in this defect's plan, and the answer is yes: the host
+ * resolves `section.text` exactly like `context.text` — `dsh-system-prompt/lib/index.js`
+ * `assemble()` does `const text = typeof section.text === "function" ? section.text(context) : section.text`
+ * with the same `AssemblyContext` (`{session, scope, …}`) that reaches a context provider. So this is
+ * the same rule, the same helper, and the same precedence as `renderSituation` (g-020): an empty
+ * string and "not the builder" are the same answer, and a "you are not the master" notice would be
+ * the very pollution the fix removes.
+ *
+ * What a *section* does with the empty string is not the same as a context, and it is worth being
+ * precise because the section path has two stages:
+ *
+ * - **Render** (`renderPrompt`) drops it: sections are trimmed, and `.filter(text => text.length > 0)`
+ *   removes empty ones before joining — the joining is exact, so no separator is left behind.
+ * - **Commit** (`assembleSystemAdmission`) drops it too *at first admission* — a section the session
+ *   has never seen is appended only `if (complete || section.text.length > 0)`. In the other two
+ *   cases the empty text is *not* dropped, and both are honest rather than silent:
+ *   - the section was already committed with text and now renders empty → the host writes a visible
+ *     retirement notice (`The earlier instructions from <name> no longer apply.`) and the old text is
+ *     superseded, never left standing;
+ *   - a **rebuilt** prompt (`state.needsRebuild`, e.g. after compaction) keeps a name that had a
+ *     committed entry, and `appendSection` trims — so it contributes a zero-length text block.
+ *
+ * The second case is why `''` — rather than, say, a single space — is the right answer: `''.trim()`
+ * stays empty, so a rebuilt prompt has no shell heading and no stray blank line either. The three
+ * cases are pinned in `host/tests/guide-hint.test.ts` against the **real** host package.
+ *
+ * Cost: one small JSON read (the bindings) per assembly, which the plugin's other providers already
+ * pay — the host never calls section providers twice per step (`refreshContext` refreshes contexts
+ * only), so this is the cheapest possible placement for a per-session section.
+ */
+export function renderGuideHint(
+  source: BricksService | (() => BricksService | null) | null,
+  assets: PromptAssets,
+  context?: unknown,
+): string {
+  const service = typeof source === 'function' ? source() : source;
+  // No workspace ⇒ no builder ⇒ no hint (g-020's rule, verbatim). Blueprint state is irrelevant:
+  // the hint explains *how to work here*, so an uninitialised repo's builder needs it most.
+  return isMasterSession(service, context) ? assets.guideHint : '';
+}
+
 export interface PromptRegistrationResult {
   readonly guideHint: boolean;
   readonly situation: boolean;
@@ -294,7 +348,9 @@ export function registerPrompts(
         name: GUIDE_HINT_SECTION,
         order: 10,
         interpolate: false,
-        text: assets.guideHint,
+        // A section's `text` is resolved per assembly by the host (g-022), so the hint can be
+        // builder-only without giving up the section — and therefore without moving the order.
+        text: (assembly) => renderGuideHint(serviceOrResolver, assets, assembly),
       });
       result.guideHint = true;
     } catch (error) {
