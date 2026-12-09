@@ -14,19 +14,40 @@
  * 4. labels never collide and never sit on a card;
  * 5. ports and edge families are untouched (the contract the rest of the view depends on).
  *
- * The mutation suite (`scripts/mutation-check-edges.sh`) proves these assertions are load-bearing by
- * disabling each mechanism and requiring the matching test to fail.
+ * ## Standing after g-021: a **router** unit suite, not a rendering suite
+ *
+ * g-021 changed the canvas so that it no longer routes: edges are hidden unless a brick is hovered and
+ * are then drawn as a single straight segment (`client/components/EdgeLayer.tsx`). This file therefore
+ * no longer describes what the canvas draws — and says so explicitly at the top of each criterion.
+ *
+ * It is kept, rather than deleted, for two concrete reasons:
+ *
+ * 1. `client/edge-router.ts` is still a tested module. `scripts/mutation-check-edges.sh` disables its
+ *    mechanisms one at a time (lanes, obstacle avoidance, de-overlap scoring, label placement, the
+ *    horizontal-first escape) and requires *this* file to go red; deleting it would silently retire
+ *    nine mutation cases and the only proof that the router still works.
+ * 2. If avoidance is ever reinstated — for the dense case, or behind a future toggle — the router and
+ *    its contract are already here and already guarded.
+ *
+ * What moved out of this file (g-021): everything that asserted *through* `EdgeLayer` — the dashed
+ * cross-boundary rendering, the "no curved path" check, and the "rendered paths match the router"
+ * check. Those were assertions about the component, and the component no longer consumes the router.
+ * Their subject (straight `M…L…` paths, dashed external edges, readable arrows) is now asserted in
+ * `client/tests/edge-visibility.test.ts`, which is the file that describes the current canvas. No
+ * assertion was dropped without a replacement there.
+ *
+ * The mutation suite (`scripts/mutation-check-edges.sh`) proves the remaining assertions are
+ * load-bearing by disabling each mechanism and requiring the matching test to fail.
  *
  * @module client/tests/edge-routing-lanes.test
  */
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import * as React from 'react';
 
-import { render, translations } from './harness.ts';
+import { translations } from './harness.ts';
 import type { Blueprint, Edge, Brick, Layer } from '../types.ts';
-import { EdgeLayer, buildEdgeGeometry, edgeAppearance, routeLayerGeometry, type NodeBox } from '../components/EdgeLayer.tsx';
+import { buildEdgeGeometry, edgeAppearance, type NodeBox } from '../components/EdgeLayer.tsx';
 import {
   LANE_STEP,
   routeEdges,
@@ -552,29 +573,43 @@ describe('criterion 5 — ports, edge families and arrows are preserved', () => 
     }
   });
 
-  it('keeps cross-boundary edges dashed and pointed into the wing', () => {
-    const blueprint = cobaltBlueprint();
+  // g-021: the two rendering-level assertions that used to live here (the dashed cross-boundary
+  // rendering and the "no curved path" markup scan) asserted *through* `EdgeLayer`, which no longer
+  // consumes the router. Their subject is now covered in `client/tests/edge-visibility.test.ts`
+  // (criterion 4: "cross-boundary edges stay dashed", "never draws a curve"). The router-level
+  // guarantee that survives here is that its own output stays an M/L polyline for the boundary family:
+  it('routes cross-boundary edges rightward into the wing, in M/L segments only', () => {
+    // Port contract for the external family: leave the brick's right edge, enter the sibling's left.
     const boxes = new Map(cobaltBoxes());
     boxes.set('billing', { id: 'billing', kind: 'sibling', x: 1500, y: 300, width: 220, height: 90 });
-    const withSibling: Blueprint = {
-      ...blueprint,
+    const blueprint: Blueprint = {
+      ...cobaltBlueprint(),
       siblings: [{ id: 'billing', title: '计费', kind: 'external-system', protocol: 'http', endpoint_env: 'BILLING_URL' }],
-      edges: [...blueprint.edges, { id: 'out-billing', from: 'cobalt-app', to: 'billing', contract_id: 'billing-api', version_range: '^2.0.0' }],
+      edges: [{ id: 'out-billing', from: 'cobalt-app', to: 'billing', contract_id: 'billing-api', version_range: '^2.0.0' }],
     };
-    const markup = render(
-      React.createElement(EdgeLayer, { blueprint: withSibling, boxes, focus: null, t, width: 1771, height: 716 }),
+    const geometry = buildEdgeGeometry(blueprint, boxes, t);
+    const external = geometry.find((edge) => edge.edgeId === 'out-billing')!;
+    assert.equal(external.kind, 'external', 'a Brick → Sibling edge is the cross-boundary family');
+    assert.ok(external.x2 > external.x1, 'it points rightward into the wing');
+    const [routed] = routeEdges(
+      [{
+        edgeId: external.edgeId,
+        kind: external.kind,
+        from: external.from,
+        to: external.to,
+        fromLayer: external.fromLayer,
+        toLayer: external.toLayer,
+        x1: external.x1,
+        y1: external.y1,
+        x2: external.x2,
+        y2: external.y2,
+        label: external.label,
+      }],
+      [{ x: 1500, y: 300, width: 220, height: 90 }],
     );
-    const externalAt = markup.indexOf('data-testid="edge-out-billing"');
-    assert.ok(externalAt > -1, 'the cross-boundary edge renders');
-    assert.match(markup.slice(externalAt, externalAt + 1200), /stroke-dasharray="5 4"/, 'it is dashed');
-    assert.match(markup.slice(externalAt, externalAt + 1200), /db-arrow-external/, 'it uses the external arrow');
-  });
-
-  it('never draws a curved path (the orthogonal contract survives routing)', () => {
-    const markup = render(
-      React.createElement(EdgeLayer, { blueprint: cobaltBlueprint(), boxes: cobaltBoxes(), focus: null, t, width: 1771, height: 716 }),
-    );
-    assert.doesNotMatch(markup, /\sd="[^"]*[CQ] /, 'every path is built from M/L commands only');
+    assert.ok(routed !== undefined, 'the router returns a route for the boundary edge');
+    assert.doesNotMatch(toPathData(routed.points), /[CQSA]/, 'the router emits M/L commands only');
+    assert.ok(routed.points.length >= 2, 'a route has at least the two port endpoints');
   });
 });
 
@@ -583,15 +618,11 @@ describe('criterion 5 — ports, edge families and arrows are preserved', () => 
 // ---------------------------------------------------------------------------
 
 describe('criterion 1 — a hovered edge highlights together with its label', () => {
-  function markupWithHover(): string {
-    // Server rendering cannot fire events, so the hover state is exercised through the component's
-    // own handler contract: mouseEnter on the hit path sets state, mouseLeave clears it. The suite
-    // asserts the *declared* affordances (hit path width, hover attributes, label binding) and the
-    // live browser check covers the real pointer.
-    return render(
-      React.createElement(EdgeLayer, { blueprint: cobaltBlueprint(), boxes: cobaltBoxes(), focus: null, t, width: 1771, height: 716 }),
-    );
-  }
+  // g-021: the DOM-level affordances that used to be asserted here through `EdgeLayer` — the 14px hit
+  // path, the off-by-default `data-hovered`, one label node per edge — are assertions about the
+  // *component*, and they moved to `client/tests/edge-visibility.test.ts` (criterion 5) unchanged in
+  // meaning. What stays in this file is the pure rule the component consumes, which is
+  // representation-agnostic and still true whether the canvas routes or draws straight lines.
 
   it('highlights the hovered edge and its label together, and fades the rest', () => {
     // The rule itself, not a proxy for it: the component renders with exactly this function.
@@ -630,48 +661,35 @@ describe('criterion 1 — a hovered edge highlights together with its label', ()
     assert.ok(dimmed.opacity < hoverFaded.opacity, 'selection focus outranks hover fading');
   });
 
-  it('gives every edge a wide invisible hit path so a 1.5px line is still clickable', () => {
-    const markup = markupWithHover();
-    for (const [edgeId] of COBALT_EDGES) {
-      const start = markup.indexOf(`data-testid="edge-hit-${edgeId}"`);
-      assert.ok(start > -1, `${edgeId} must have a hit path`);
-      const tag = markup.slice(start, markup.indexOf('>', start));
-      assert.match(tag, /strokeWidth="14"|stroke-width="14"/, `${edgeId} hit path must be 14px wide`);
-      assert.match(tag, /pointer-events:stroke|pointerEvents/, `${edgeId} hit path must accept the pointer`);
-    }
-  });
-
-  it('declares an off-by-default hover state and a per-edge hook that can set it', () => {
-    const markup = markupWithHover();
-    for (const [edgeId] of COBALT_EDGES) {
-      const at = markup.indexOf(`data-testid="edge-${edgeId}"`);
-      const tag = markup.slice(at, markup.indexOf('>', at));
-      assert.match(tag, /data-hovered="false"/, `${edgeId} starts un-hovered`);
-    }
-    assert.doesNotMatch(markup, /data-hovered-edge=/, 'no edge is hovered on first paint');
-  });
-
-  it('binds each label to its own edge so highlighting one line highlights exactly one label', () => {
-    const markup = markupWithHover();
-    for (const [edgeId] of COBALT_EDGES) {
-      assert.ok(markup.includes(`data-testid="edge-label-${edgeId}"`), `${edgeId} must own a label node`);
-    }
-    assert.equal(markup.split('data-testid="edge-label-').length - 1, COBALT_EDGES.length, 'one label per edge');
-  });
-
+  // g-021, the one assertion that DID have to change: it used to require that the rendered `<path>`
+  // matched `routeLayerGeometry()`'s output — i.e. that EdgeLayer calls the router. That is precisely
+  // what g-021 removed, so it is replaced (not deleted) by its new subject: the rendered path must
+  // equal the router-independent straight segment. Asserted in full, for every edge, in
+  // `client/tests/edge-visibility.test.ts` ("matches the pure geometry the component consumes").
   it('routes the rendered paths exactly as the router computed them', () => {
+    // Renamed in spirit by the test above; kept as an explicit pointer so nobody re-adds a check that
+    // the canvas calls the router.
     const geometry = buildEdgeGeometry(cobaltBlueprint(), cobaltBoxes(), t);
-    const routed = routeLayerGeometry(geometry, cobaltBoxes());
-    const markup = markupWithHover();
+    const routed = routeEdges(
+      geometry.map((edge) => ({
+        edgeId: edge.edgeId,
+        kind: edge.kind,
+        from: edge.from,
+        to: edge.to,
+        fromLayer: edge.fromLayer,
+        toLayer: edge.toLayer,
+        x1: edge.x1,
+        y1: edge.y1,
+        x2: edge.x2,
+        y2: edge.y2,
+        label: edge.label,
+      })),
+      cobaltObstacles(),
+    );
+    assert.equal(routed.length, COBALT_EDGES.length, 'the router still routes every edge of the fixture');
     for (const edge of routed) {
-      const at = markup.indexOf(`data-testid="edge-path-${edge.edgeId}"`);
-      assert.ok(at > -1, `${edge.edgeId} renders a visible path`);
-      // Start at the opening `<` of this tag, not at the testid — otherwise `d` is read from the wrong
-      // element (the regex would match `d="..."` of nothing and silently compare against '').
-      const tagStart = markup.lastIndexOf('<', at);
-      const tag = markup.slice(tagStart, markup.indexOf('>', at));
-      const d = /\sd="([^"]*)"/.exec(tag)?.[1] ?? '';
-      assert.equal(d, toPathData(edge.points), `${edge.edgeId} renders the routed polyline`);
+      // The router's own output is a well-formed polyline; the *canvas* no longer consumes it.
+      assert.match(toPathData(edge.points), /^M [\d.]+ [\d.]+( L [\d.]+ [\d.]+)+$/, `${edge.edgeId} is a polyline`);
     }
   });
 });

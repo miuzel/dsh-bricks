@@ -14,6 +14,7 @@ import type { TranslateFn } from '../i18n.ts';
 import { Chip, Dot } from '../ui.tsx';
 import { FONT, MOCK_LIGHT, RADIUS, SPACE, TOKENS } from '../theme.ts';
 import { mockHealth, type MockHealth } from '../canvas-model.ts';
+import type { CardRelation } from './BrickCard.tsx';
 
 export interface SiblingCardProps {
   readonly sibling: Sibling;
@@ -22,6 +23,8 @@ export interface SiblingCardProps {
   readonly callerCount: number;
   readonly selected: boolean;
   readonly dimmed: boolean;
+  /** Relation to the currently hovered/selected brick (a sibling is only ever an in-edge). */
+  readonly relation?: CardRelation;
   readonly t: TranslateFn;
   readonly onSelect: (siblingId: string) => void;
   readonly onHover: (siblingId: string | null) => void;
@@ -71,7 +74,10 @@ export function SiblingCard(props: SiblingCardProps): React.ReactElement {
         boxSizing: 'border-box',
         padding: `${SPACE.sm}px ${SPACE.md}px`,
         // Dashed outline = "outside this building".
-        border: `1px dashed ${props.selected ? TOKENS.business : TOKENS.borderL3}`,
+        border: `1px ${props.selected || props.relation === 'in' ? 'solid' : 'dashed'} ${props.selected ? TOKENS.business : props.relation === 'in' ? TOKENS.link : TOKENS.borderL3}`,
+        // The wing keeps its dashed "outside the building" outline by default; only an active relation
+        // switches it to solid, which is exactly the moment the reader is looking at this card.
+        outline: props.relation === 'in' ? `2px solid ${TOKENS.link}` : undefined,
         borderRadius: RADIUS.md,
         background: TOKENS.bgLayer1,
         color: TOKENS.labelPrimary,

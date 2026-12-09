@@ -13,7 +13,15 @@ import type { Brick, BindingRecord, PendingApproval, PendingQuestion, Supervisor
 import type { TranslateFn } from '../i18n.ts';
 import { Badge, Chip, Dot } from '../ui.tsx';
 import { FONT, RADIUS, RUNTIME_LIGHT, SPACE, STATUS_BAND, TOKENS } from '../theme.ts';
-import { runtimeLight } from '../canvas-model.ts';
+import { runtimeLight, type DegreeLabel } from '../canvas-model.ts';
+
+/**
+ * How a card relates to the brick the pointer is on (g-021).
+ *
+ * With every line hidden by default the hover has to carry the relation *itself*: the hovered brick
+ * states what it is, and each one-hop neighbour states which way the arrow would run.
+ */
+export type CardRelation = 'self' | 'out' | 'in' | 'both' | 'other';
 
 export interface BrickCardProps {
   readonly brick: Brick;
@@ -23,6 +31,10 @@ export interface BrickCardProps {
   readonly questions: readonly PendingQuestion[];
   readonly selected: boolean;
   readonly dimmed: boolean;
+  /** In/out degree, shown on the card so connectivity survives the default "no lines" state. */
+  readonly degree?: DegreeLabel;
+  /** Relation to the currently hovered/selected brick, if any. */
+  readonly relation?: CardRelation;
   readonly t: TranslateFn;
   readonly onSelect: (brickId: string) => void;
   readonly onHover: (brickId: string | null) => void;
@@ -38,6 +50,16 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
   const light = runtimeLight(props.binding, props.activity);
   const band = STATUS_BAND[brick.status] ?? TOKENS.labelTertiary;
   const dimmed = props.dimmed;
+  const relation = props.relation ?? 'other';
+  const degree = props.degree;
+  // A neighbour of the hovered brick gets a coloured ring; the hovered brick itself gets the selection
+  // ring. `out`/`in` differ so the direction is readable without a single line being drawn.
+  const relationColor = relation === 'self' ? TOKENS.business : relation === 'other' ? null : TOKENS.link;
+  const borderColor = props.selected || relation === 'self'
+    ? TOKENS.business
+    : relationColor !== null
+      ? relationColor
+      : TOKENS.borderL2;
   return React.createElement(
     'div',
     {
@@ -46,6 +68,7 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
       'data-brick-id': brick.id,
       'data-selected': props.selected ? 'true' : 'false',
       'data-dimmed': dimmed ? 'true' : 'false',
+      'data-relation': relation,
       tabIndex: 0,
       role: 'button',
       'aria-pressed': props.selected,
@@ -78,7 +101,12 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
         paddingBottom: SPACE.md + 6,
         paddingLeft: SPACE.md + 4,
         borderRadius: RADIUS.md,
-        border: `1px solid ${props.selected ? TOKENS.business : TOKENS.borderL2}`,
+        border: `${relation === 'self' || relationColor !== null ? 2 : 1}px solid ${borderColor}`,
+        // A neighbour lifts above the unrelated cards instead of merely tinting: at nine cards the
+        // border alone is easy to miss, and the ring must still read when the card is on a busy band.
+        boxShadow: relation === 'out' || relation === 'in' || relation === 'both'
+          ? `0 0 0 2px ${TOKENS.link}, 0 2px 10px ${TOKENS.bgMask}`
+          : undefined,
         background: TOKENS.bgLayer2,
         color: TOKENS.labelPrimary,
         cursor: 'pointer',
@@ -125,12 +153,41 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
       React.createElement(Chip, { tone: 'neutral' }, `v${brick.version}`),
     ),
     React.createElement(
-      'span',
-      {
-        style: { marginTop: 'auto', fontSize: FONT.small, color: TOKENS.labelTertiary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-        title: brick.id,
-      },
-      brick.id,
+      'div',
+      { style: { marginTop: 'auto', display: 'flex', alignItems: 'center', gap: SPACE.sm, minWidth: 0 } },
+      React.createElement(
+        'span',
+        {
+          style: { fontSize: FONT.small, color: TOKENS.labelTertiary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: '1 1 auto' },
+          title: brick.id,
+        },
+        brick.id,
+      ),
+      // `↗out ↙in` — the answer to "who is this brick connected to?" without spending a hover. Omitted
+      // entirely for an isolated brick so the card does not advertise a meaningless `↗0 ↙0`.
+      degree !== undefined && degree.text !== ''
+        ? React.createElement(
+            'span',
+            {
+              'data-testid': `brick-degree-${brick.id}`,
+              'data-degree-in': String(degree.in),
+              'data-degree-out': String(degree.out),
+              title: t('canvas.edge.degree', { out: degree.out, in: degree.in }),
+              style: {
+                flex: '0 0 auto',
+                fontSize: FONT.small,
+                fontVariantNumeric: 'tabular-nums',
+                color: TOKENS.labelSecondary,
+                background: TOKENS.bgLayer1,
+                border: `1px solid ${TOKENS.borderL1}`,
+                borderRadius: RADIUS.sm,
+                padding: '0 4px',
+                whiteSpace: 'nowrap',
+              },
+            },
+            degree.text,
+          )
+        : null,
     ),
     // Bottom consume port: the only legal drag origin for a down-edge.
     React.createElement('span', {

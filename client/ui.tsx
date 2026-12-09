@@ -28,6 +28,8 @@ export function Button(props: {
   readonly title?: string | undefined;
   readonly testId?: string | undefined;
   readonly style?: React.CSSProperties | undefined;
+  /** Toggle state, for buttons that latch something on/off (e.g. "show every edge"). */
+  readonly active?: boolean | undefined;
 }): React.ReactElement {
   const { tone = 'default' } = props;
   return h(
@@ -37,16 +39,17 @@ export function Button(props: {
       'data-testid': props.testId,
       title: props.title,
       disabled: props.disabled === true,
+      ...(props.active === undefined ? {} : { 'data-active': props.active ? 'true' : 'false', 'aria-pressed': props.active }),
       onClick: props.disabled === true ? undefined : props.onClick,
       style: {
         font: 'inherit',
         fontSize: FONT.body,
         padding: `${SPACE.xs + 1}px ${SPACE.md}px`,
         borderRadius: RADIUS.sm,
-        border: `1px solid ${TOKENS.borderL2}`,
+        border: `1px solid ${props.active === true ? TOKENS.business : TOKENS.borderL2}`,
         cursor: props.disabled === true ? 'not-allowed' : 'pointer',
         opacity: props.disabled === true ? 0.55 : 1,
-        background: tone === 'primary' ? TOKENS.buttonPrimaryFill : 'transparent',
+        background: tone === 'primary' ? TOKENS.buttonPrimaryFill : props.active === true ? TOKENS.hover : 'transparent',
         color: tone === 'primary' ? TOKENS.labelPrimaryForeground : tone === 'danger' ? TOKENS.error : TOKENS.labelPrimary,
         ...props.style,
       },

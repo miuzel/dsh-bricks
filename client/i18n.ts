@@ -112,7 +112,10 @@ export const zh: Readonly<Record<string, string>> = {
   'canvas.siblingsWing.hide': '收起隔壁建筑侧翼',
   'canvas.tidy': '一键极简重排',
   'canvas.hovered': '聚焦：{title}',
-  'canvas.selectHint': '点击砖块 / 隔壁建筑查看详情',
+  'canvas.selectHint': '悬停砖块查看连线',
+  'canvas.edgesAll.show': '显示全部连线',
+  'canvas.edgesAll.hide': '隐藏全部连线',
+  'canvas.edge.degree': '依赖 {out} 项，被 {in} 项依赖',
   'canvas.boundary': '本建筑边界 | 隔壁建筑',
 
   'brick.kind.local': '本地砖块',
@@ -334,7 +337,10 @@ export const en: Readonly<Record<string, string>> = {
   'canvas.siblingsWing.hide': 'Collapse siblings wing',
   'canvas.tidy': 'Tidy layout',
   'canvas.hovered': 'Focus: {title}',
-  'canvas.selectHint': 'Click a brick or sibling to inspect it',
+  'canvas.selectHint': 'Hover a brick to see its edges',
+  'canvas.edgesAll.show': 'Show all edges',
+  'canvas.edgesAll.hide': 'Hide all edges',
+  'canvas.edge.degree': 'Depends on {out}, depended on by {in}',
   'canvas.boundary': 'This structure | Siblings',
 
   'brick.kind.local': 'Local brick',

@@ -31,7 +31,9 @@ import type { ConnectionViolation, NodeRef } from '../canvas-model.ts';
 import {
   buildLayerBands,
   connectableTargets,
+  degreeLabel,
   focusSet,
+  incidenceOf,
   isDimmed,
   levelOfLayer,
   siblingWingState,
@@ -65,6 +67,12 @@ export interface LayeredCanvasProps {
   readonly onWingExpandedChange?: (expanded: boolean) => void;
   /** Called when a drop resolves a legal connection; the parent performs the CAS write. */
   readonly onConnection?: (candidate: { readonly from: NodeRef; readonly to: NodeRef }) => void;
+  /**
+   * "显示全部连线" (default off). Edges are hidden unless a node is hovered/selected, so this is the
+   * opt-in way to survey the whole topology at once.
+   */
+  readonly showAllEdges?: boolean;
+  readonly onShowAllEdgesChange?: (show: boolean) => void;
 }
 
 /** The drag state machine, kept tiny: idle → dragging(src) → hovering(target, violation). */
@@ -88,14 +96,39 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
   const [hovered, setHovered] = React.useState<NodeRef | null>(null);
   const [drag, setDrag] = React.useState<DragState | null>(null);
   const [boxes, setBoxes] = React.useState<ReadonlyMap<string, NodeBox>>(new Map());
+  // Uncontrolled fallback: the toggle works even when the parent does not persist a preference.
+  const [showAllLocal, setShowAllLocal] = React.useState(false);
+  const showAllEdges = props.showAllEdges ?? showAllLocal;
   const [canvasSize, setCanvasSize] = React.useState<{ width: number; height: number }>({ width: 900, height: 480 });
   const containerRef = React.useRef<HTMLElement | null>(null);
   const nodeRefs = React.useRef(new Map<string, HTMLElement>());
 
   const bands = React.useMemo(() => buildLayerBands(blueprint, props.order ?? []), [blueprint, props.order]);
   const wing = siblingWingState(blueprint, props.wingExpanded ?? null);
-  const focusNode = drag?.source ?? props.selected ?? hovered;
+  // The node whose edges are on screen. Hover wins over selection so moving the pointer around answers
+  // "who is this brick connected to?" without disturbing what the user has selected; a drag pins the
+  // edge set to the node being connected *from*.
+  const focusNode = drag?.source ?? hovered ?? props.selected;
   const focus = React.useMemo(() => (focusNode === null ? null : focusSet(blueprint, focusNode)), [blueprint, focusNode]);
+  // The *direct* neighbourhood of the focus — the bricks that are one hop away. These are the ones the
+  // hover gets to advertise, so "hover a brick" answers "who does it talk to?" at a glance.
+  const neighbors = React.useMemo(
+    () => (focusNode === null ? { out: new Set<string>(), in: new Set<string>() } : incidenceOf(blueprint, focusNode.id)),
+    [blueprint, focusNode],
+  );
+  const relationOf = React.useCallback(
+    (id: string): 'self' | 'out' | 'in' | 'both' | 'other' => {
+      if (focusNode === null) return 'other';
+      if (id === focusNode.id) return 'self';
+      const isOut = neighbors.out.has(id);
+      const isIn = neighbors.in.has(id);
+      if (isOut && isIn) return 'both';
+      if (isOut) return 'out';
+      if (isIn) return 'in';
+      return 'other';
+    },
+    [focusNode, neighbors],
+  );
   const connectTargets = React.useMemo(
     () => (drag === null ? [] : connectableTargets(blueprint, drag.source)),
     [blueprint, drag],
@@ -191,6 +224,18 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
         testId: 'tidy-layout',
         title: t('canvas.tidy'),
       }, t('canvas.tidy')),
+      // "Show every edge" — OFF by default. Edges appear by hovering a brick; this is only for the
+      // rare moment a reader wants the whole topology at once.
+      React.createElement(Button, {
+        onClick: () => {
+          const next = !showAllEdges;
+          if (props.onShowAllEdgesChange === undefined) setShowAllLocal(next);
+          props.onShowAllEdgesChange?.(next);
+        },
+        testId: 'toggle-all-edges',
+        title: t(showAllEdges ? 'canvas.edgesAll.hide' : 'canvas.edgesAll.show'),
+        active: showAllEdges,
+      }, t(showAllEdges ? 'canvas.edgesAll.hide' : 'canvas.edgesAll.show')),
       React.createElement('span', { style: { flex: '1 1 auto' } }),
       React.createElement(Chip, { testId: 'canvas-hint', tone: 'neutral' }, t('canvas.selectHint')),
     ),
@@ -235,6 +280,10 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
               questions,
               selected: props.selected?.kind === 'brick' && props.selected.id === brick.id,
               dimmed: isDimmed(focus, brick.id),
+              // g-021 option B: the in/out degree is on the card so connectivity survives the default
+              // "no lines at all" state.
+              degree: degreeLabel(blueprint, brick.id),
+              relation: relationOf(brick.id),
               t,
               innerRef: registerNode(brick.id),
               onSelect: (id: string) => props.onSelect({ kind: 'brick', id }),
@@ -303,7 +352,9 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
           ? React.createElement(EdgeLayer, {
               blueprint,
               boxes,
+              focusNode,
               focus,
+              showAllEdges,
               t,
               width: canvasSize.width,
               height: canvasSize.height,
@@ -368,6 +419,7 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
                 callerCount,
                 selected: props.selected?.kind === 'sibling' && props.selected.id === sibling.id,
                 dimmed: isDimmed(focus, sibling.id),
+                relation: relationOf(sibling.id),
                 t,
                 innerRef: registerNode(sibling.id),
                 onSelect: (id: string) => props.onSelect({ kind: 'sibling', id }),
