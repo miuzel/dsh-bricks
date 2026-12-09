@@ -692,11 +692,34 @@ export class MockSystemPrompt implements SystemPromptService {
     return this.sections.filter((_, index) => this.sectionsScope[index] === scope);
   }
 
-  /** Render every section + context, exactly as assembly would (text providers invoked). */
-  render(): string {
+  /**
+   * Render every section + context for one assembly, exactly as the host does.
+   *
+   * `context` is the host's `AssembleContext` (`{session, scope}`): text providers are **called
+   * with it** (`dsh-system-prompt` `resolveContext`), and a contribution that renders to the empty
+   * string contributes nothing (`renderContextSections` filters `text.length === 0`). Both details
+   * matter, or this stub cannot tell one session's prompt from another's — which is how g-020
+   * shipped: the old `render()` passed `{}` and joined every contribution unconditionally.
+   *
+   * With no `context` this reproduces a **registry-only** assembly (the host's `{}`), which is the
+   * shape a provider must still tolerate.
+   */
+  render(context: unknown = {}): string {
     const parts: string[] = [];
     for (const entry of [...this.sections, ...this.contexts]) {
-      parts.push(typeof entry.text === 'function' ? entry.text({}) : entry.text);
+      const text = typeof entry.text === 'function' ? entry.text(context as never) : entry.text;
+      if (text.length > 0) parts.push(text);
+    }
+    return parts.join('\n\n');
+  }
+
+  /** Render only the situational context for one session, or `''` when it does not contribute. */
+  renderContext(name: string, context: unknown = {}): string {
+    const parts: string[] = [];
+    for (const entry of this.contexts) {
+      if (entry.name !== name) continue;
+      const text = typeof entry.text === 'function' ? entry.text(context as never) : entry.text;
+      if (text.length > 0) parts.push(text);
     }
     return parts.join('\n\n');
   }
