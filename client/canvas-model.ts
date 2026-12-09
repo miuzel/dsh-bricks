@@ -240,6 +240,129 @@ export function isDimmed(focus: ReadonlySet<string> | null, nodeId: string): boo
   return !focus.has(nodeId);
 }
 
+// ---------------------------------------------------------------------------
+// Edges: when to draw one, and how.
+//
+// The owner's call (g-021) was to stop optimising the router and simplify the diagram instead:
+// **no line unless you ask for one, and a straight line when you do**. Both halves live here so the
+// rule is asserted as data, not only through a rendered DOM.
+// ---------------------------------------------------------------------------
+
+/**
+ * Where the pointer/selection sits on one brick — the *direct* neighbourhood that gets drawn.
+ *
+ * This is deliberately **not** {@link focusSet}: that set is the transitive closure (downstream chain
+ * plus every reverse dependent) and is the right answer for "what is affected if this changes". A
+ * direct-neighbourhood edge set is what answers the much smaller question the owner asked when
+ * hovering a card — "who does *this* brick talk to?" — and drawing the closure instead is how the
+ * board ended up looking like a net.
+ */
+export interface EdgeIncidence {
+  /** Bricks the focus reach directly (`from = focus`, i.e. its out-edges). */
+  readonly out: ReadonlySet<string>;
+  /** Bricks that reach the focus directly (`to = focus`, i.e. its in-edges). */
+  readonly in: ReadonlySet<string>;
+}
+
+export function incidenceOf(blueprint: Blueprint | null, focusId: string): EdgeIncidence {
+  const out = new Set<string>();
+  const incoming = new Set<string>();
+  if (blueprint === null) return { out, in: incoming };
+  for (const edge of blueprint.edges) {
+    if (edge.from === focusId && edge.to !== focusId) out.add(edge.to);
+    if (edge.to === focusId && edge.from !== focusId) incoming.add(edge.from);
+  }
+  return { out, in: incoming };
+}
+
+/**
+ * Does this edge touch the focus at all — either leaving it or arriving at it?
+ *
+ * With no focus (`null`) the answer is `false` for every edge: that is the default state of the
+ * canvas, where **no edge is drawn at all**. The negation is the whole point — "dimmed" was the old
+ * contract and it kept the net on screen; "hidden" is the new one.
+ */
+export function edgeTouchesFocus(focusId: string | null, edge: { readonly from: string; readonly to: string }): boolean {
+  if (focusId === null) return false;
+  return edge.from === focusId || edge.to === focusId;
+}
+
+/** Which way an edge runs relative to the focused node: it leaves it, or it arrives at it. */
+export type EdgeDirection = 'out' | 'in' | 'none';
+
+/**
+ * The direction of one edge relative to a focus.
+ *
+ * Defined on the edge's own endpoints rather than on neighbour sets: for an edge that touches the
+ * focus it is simply "does it start here". Anything that does not touch the focus is `none` (and is
+ * not drawn anyway), and with no focus everything is `none`.
+ *
+ * The earlier attempt asked "is the far end an out-neighbour, else an in-neighbour", which reports
+ * `none` for exactly the in-edges it was supposed to classify — an in-edge's far end is the *source*,
+ * which is by definition a member of the in-set, not the out-set.
+ */
+export function edgeDirection(
+  focusId: string | null,
+  edge: { readonly from: string; readonly to: string },
+): EdgeDirection {
+  if (focusId === null) return 'none';
+  if (edge.from === focusId) return 'out';
+  if (edge.to === focusId) return 'in';
+  return 'none';
+}
+
+/** One end of a dependency, in canvas coordinates. */
+export interface EdgePoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * The drawn shape of an edge: a **single straight segment** from one port to the other.
+ *
+ * There is no middle point, no lane offset and no detour — that is the contract, and the rendered
+ * `d` must be exactly `M x1 y1 L x2 y2`. Called out as its own function so a test can compare against
+ * the exact string the SVG gets, instead of eyeballing a box.
+ */
+export function straightEdgePath(from: EdgePoint, to: EdgePoint): string {
+  return `M ${from.x} ${from.y} L ${to.x} ${to.y}`;
+}
+
+/**
+ * The midpoint of a straight edge — where its label goes.
+ *
+ * On a straight segment the midpoint is the unique point equidistant from both ports, so labels of a
+ * fan-in spread out along their own lines instead of collapsing on one coordinate.
+ */
+export function straightEdgeMidpoint(from: EdgePoint, to: EdgePoint): EdgePoint {
+  return { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+}
+
+/** How a brick card should present its own in/out degree without a hover. */
+export interface DegreeLabel {
+  readonly in: number;
+  readonly out: number;
+  /** Already-human text, e.g. `↗3 ↙2`; empty for an isolated brick. */
+  readonly text: string;
+}
+
+/**
+ * In-degree / out-degree of one node, in the compact `↗out ↙in` form.
+ *
+ * This is the owner's option **B**: the canvas hides every line by default, so without this a brick
+ * that talks to five others looks exactly like an isolated one. The arrows point the way the reader
+ * thinks: `↗` = "what I depend on is drawn upward", `↙` = "what depends on me is drawn downward".
+ */
+export function degreeLabel(blueprint: Blueprint | null, nodeId: string): DegreeLabel {
+  const incidence = incidenceOf(blueprint, nodeId);
+  const out = incidence.out.size;
+  const inCount = incidence.in.size;
+  const parts: string[] = [];
+  if (out > 0) parts.push(`↗${out}`);
+  if (inCount > 0) parts.push(`↙${inCount}`);
+  return { in: inCount, out, text: parts.join(' ') };
+}
+
 /**
  * Barycenter tidy-up: order each layer's bricks by the mean horizontal rank of their lower neighbors.
  *

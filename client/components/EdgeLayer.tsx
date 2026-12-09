@@ -1,16 +1,29 @@
 /**
  * `client/components/EdgeLayer.tsx` — the SVG layer that draws dependencies.
  *
- * Two edge families, and the visual distinction is the *contract*:
+ * ## Two rules, both the owner's call (g-021)
  *
- * - **Internal** (`Brick → Brick`): solid, orthogonal, always pointing **downwards** because the host
- *   forbids any other direction. Drawn as a smooth orthogonal polyline so a dependency never crosses
- *   its own layer band.
- * - **Cross-boundary** (`Brick → Sibling`): dashed, routed to the right into the Siblings Wing, so
- *   "inside the building" and "calls something next door" stay visually orthogonal (DESIGN §7.1).
+ * 1. **Hidden unless you ask.** With nothing focused the layer draws **no** edges at all: the board is
+ *    cards and layer bands. Hovering (or selecting, or dragging from) a node draws exactly the edges
+ *    that **leave** it and the edges that **arrive** at it, and nothing else. This replaced the older
+ *    "draw everything, fade the unrelated ones" contract — fading still leaves a net on screen, which
+ *    is the thing the owner objected to.
+ * 2. **Straight, always.** Each drawn edge is one segment from the source port to the target port. No
+ *    lanes, no obstacle avoidance, no dog-legs: the g-017 router is no longer consulted here (it stays
+ *    as a tested module for the dense case, but the canvas does not route).
  *
- * `data-edge-kind` / `data-dimmed` on every path are what the interaction tests assert on — checking
- * the DOM's own declarations rather than a screenshot.
+ * What the two families still say is unchanged, and it is the *contract*: **internal** (`Brick →
+ * Brick`) is a solid line falling from the source's bottom port to the target's top port, and
+ * **cross-boundary** (`Brick → Sibling`) is **dashed** and leaves the brick's right port for the
+ * sibling's left port, so "inside the building" and "calls something next door" never look alike
+ * (DESIGN §7.1).
+ *
+ * The hover machinery itself is g-017's and is kept verbatim: a 14px invisible hit path under each
+ * visible line drives `data-hovered`, and {@link edgeAppearance} decides the look for the edge *and*
+ * its label together — verified with a real CDP mouse earlier, so it is reused rather than rewritten.
+ *
+ * `data-edge-kind` / `data-dimmed` / `data-visible` on every edge group are what the interaction tests
+ * assert on — the DOM's own declarations rather than a screenshot.
  *
  * @module components/EdgeLayer
  */
@@ -18,10 +31,10 @@
 import * as React from 'react';
 import type { Blueprint } from '../types.ts';
 import type { NodeRef } from '../canvas-model.ts';
-import { isDimmed, indexBlueprint } from '../canvas-model.ts';
+import { edgeDirection, edgeTouchesFocus, indexBlueprint, isDimmed, straightEdgeMidpoint, straightEdgePath } from '../canvas-model.ts';
 import type { TranslateFn } from '../i18n.ts';
 import { EXTERNAL_EDGE_DASH, TOKENS } from '../theme.ts';
-import { routeEdges, toPathData, type Rect, type RouteRequest } from '../edge-router.ts';
+
 
 export interface EdgeGeometry {
   readonly edgeId: string;
@@ -51,19 +64,35 @@ export interface NodeBox {
 export interface EdgeStyleProps {
   readonly blueprint: Blueprint;
   readonly boxes: ReadonlyMap<string, NodeBox>;
-  readonly focus: ReadonlySet<string> | null;
+  /**
+   * The node whose edges are on screen — the hovered / selected / drag-source node, or `null`.
+   *
+   * This is `NodeRef | null`, not the old transitive `focusSet`: drawing the closure is what made the
+   * board a net (see the module doc). `null` means **nothing is drawn**.
+   */
+  readonly focusNode: NodeRef | null;
+  /**
+   * The transitive focus closure, used only to decide `data-dimmed` for edges the "show every edge"
+   * toggle puts back on screen. It never decides *whether* an edge is drawn — {@link isEdgeVisible}
+   * does, and it uses the direct neighbourhood only.
+   */
+  readonly focus?: ReadonlySet<string> | null;
+  /**
+   * Show every edge (the owner's opt-in escape hatch, C in the goal). Off by default; when on, the
+   * straight lines are restored for the whole blueprint so a reader can still survey the topology.
+   */
+  readonly showAllEdges?: boolean;
   readonly t: TranslateFn;
   readonly width: number;
   readonly height: number;
 }
 
 /**
- * Route one internal edge: exit the source's bottom port, enter the target's top port, with a
- * mid-height dog-leg. Cross-boundary edges leave the right port and enter the sibling's left port.
+ * The ports of one edge: internal exits the source's bottom-centre and enters the target's top-centre;
+ * cross-boundary leaves the brick's right edge and enters the sibling's left edge.
  *
- * This returns the **ports only**; how the line gets between them (lanes, detours, label position) is
- * `client/edge-router.ts`'s job. Keeping the two apart is what lets the port contract stay simple and
- * the routing stay testable on its own.
+ * Ports are a **contract** (the drag affordances are drawn at those exact spots), so they are computed
+ * here and nowhere else. The interior is a single straight segment: {@link straightEdgePath}.
  */
 export function buildEdgeGeometry(blueprint: Blueprint, boxes: ReadonlyMap<string, NodeBox>, t: TranslateFn): readonly EdgeGeometry[] {
   const index = indexBlueprint(blueprint);
@@ -110,27 +139,25 @@ export function buildEdgeGeometry(blueprint: Blueprint, boxes: ReadonlyMap<strin
 }
 
 /**
- * Route every edge's interior, and place its label.
+ * The drawn form of every edge: its straight `d`, and its label position at the segment's midpoint.
  *
- * Exported so the geometry suites can assert on routing without a DOM — the component and the tests
- * consume the exact same numbers.
+ * Exported so the geometry suites can assert on the exact strings the SVG receives without a DOM — the
+ * component and the tests consume the same numbers.
  */
-export function routeLayerGeometry(geometry: readonly EdgeGeometry[], boxes: ReadonlyMap<string, NodeBox>): ReturnType<typeof routeEdges> {
-  const requests: RouteRequest[] = geometry.map((edge) => ({
-    edgeId: edge.edgeId,
-    kind: edge.kind,
-    from: edge.from,
-    to: edge.to,
-    fromLayer: edge.fromLayer,
-    toLayer: edge.toLayer,
-    x1: edge.x1,
-    y1: edge.y1,
-    x2: edge.x2,
-    y2: edge.y2,
-    label: edge.label,
-  }));
-  const obstacles: Rect[] = [...boxes.values()].map((box) => ({ x: box.x, y: box.y, width: box.width, height: box.height }));
-  return routeEdges(requests, obstacles);
+export interface StraightEdge {
+  readonly edgeId: string;
+  readonly d: string;
+  readonly labelX: number;
+  readonly labelY: number;
+}
+
+export function straightEdgeGeometry(geometry: readonly EdgeGeometry[]): readonly StraightEdge[] {
+  return geometry.map((edge) => {
+    const start = { x: edge.x1, y: edge.y1 };
+    const end = { x: edge.x2, y: edge.y2 };
+    const mid = straightEdgeMidpoint(start, end);
+    return { edgeId: edge.edgeId, d: straightEdgePath(start, end), labelX: mid.x, labelY: mid.y };
+  });
 }
 
 /** How much a hover is allowed to lift a line's weight. */
@@ -155,6 +182,11 @@ export interface EdgeAppearance {
  * rest fade" is the goal's first requirement, and a rule that only exists inside a JSX tree can only
  * be tested by driving a real browser. As a pure function it is asserted directly, for every edge,
  * with no DOM — and the component uses this exact function, so the test cannot drift from the UI.
+ *
+ * `dimmed` keeps its g-017 meaning for the edges that *are* on screen: an edge is dimmed only when
+ * neither endpoint belongs to the hovered brick's neighbourhood. An edge that is not on screen at all
+ * never reaches this function — visibility is decided before appearance, by
+ * {@link edgeTouchesFocus}.
  */
 export function edgeAppearance(input: {
   readonly edgeId: string;
@@ -163,7 +195,8 @@ export function edgeAppearance(input: {
   readonly hoveredEdge: string | null;
 }): EdgeAppearance {
   const hovered = input.hoveredEdge === input.edgeId;
-  // Hovering one edge fades the rest: the point of the gesture is to answer "which line is this?".
+  // Hovering one edge fades the others that are *on screen*: the point of the gesture is to answer
+  // "which line is this?".
   const fadedByHover = input.hoveredEdge !== null && !hovered;
   const base = input.kind === 'external' ? 1.25 : 1.5;
   return {
@@ -176,6 +209,21 @@ export function edgeAppearance(input: {
   };
 }
 
+/**
+ * Is this edge on screen?
+ *
+ * True only when the edge touches the focus node (leaves it or arrives at it), or when the reader has
+ * switched "show every edge" on. With no focus and the toggle off, **nothing is drawn** — the default
+ * state of the board.
+ */
+export function isEdgeVisible(input: {
+  readonly focusId: string | null;
+  readonly showAllEdges: boolean;
+  readonly edge: { readonly from: string; readonly to: string };
+}): boolean {
+  return input.showAllEdges || edgeTouchesFocus(input.focusId, input.edge);
+}
+
 export function EdgeLayer(props: EdgeStyleProps): React.ReactElement {
   // Which edge the pointer is over, or `null`. Purely local — hovering an edge is a reading aid, not a
   // selection, so it never reaches the parent's state or the store.
@@ -185,7 +233,23 @@ export function EdgeLayer(props: EdgeStyleProps): React.ReactElement {
     () => buildEdgeGeometry(props.blueprint, props.boxes, props.t),
     [props.blueprint, props.boxes, props.t],
   );
-  const routed = React.useMemo(() => routeLayerGeometry(geometry, props.boxes), [geometry, props.boxes]);
+  const straightById = React.useMemo(
+    () => new Map(straightEdgeGeometry(geometry).map((edge) => [edge.edgeId, edge])),
+    [geometry],
+  );
+  const focusId = props.focusNode?.id ?? null;
+
+  // Moving the pointer from a brick to its line, or leaving the board, must not leave a highlight
+  // stranded on a line that is about to be hidden.
+  React.useEffect(() => {
+    if (hoveredEdge === null) return;
+    const stillVisible = isEdgeVisible({
+      focusId,
+      showAllEdges: props.showAllEdges === true,
+      edge: geometry.find((edge) => edge.edgeId === hoveredEdge) ?? { from: '', to: '' },
+    });
+    if (!stillVisible) setHoveredEdge(null);
+  }, [focusId, props.showAllEdges, geometry, hoveredEdge]);
 
   return React.createElement(
     'svg',
@@ -216,24 +280,37 @@ export function EdgeLayer(props: EdgeStyleProps): React.ReactElement {
     ),
     ...geometry.map((edge) => {
       const dashed = edge.kind === 'external';
-      const dimmed = isDimmed(props.focus, edge.from) && isDimmed(props.focus, edge.to);
-      const route = routed.find((candidate) => candidate.edgeId === edge.edgeId);
-      const d = route === undefined ? '' : toPathData(route.points);
+      const visible = isEdgeVisible({ focusId: props.focusNode?.id ?? null, showAllEdges: props.showAllEdges === true, edge });
+      // `dimmed` keeps its g-017 meaning for what *is* drawn: an edge is dimmed only when neither end
+      // belongs to the hovered brick's direct neighbourhood. A fan-in/out edge always has one end on
+      // the focused brick, so it is never dimmed — the dim branch survives for edges the "show every
+      // edge" toggle puts back on screen.
+      const dimmed = isDimmed(props.focus ?? null, edge.from) && isDimmed(props.focus ?? null, edge.to);
+      const straight = straightById.get(edge.edgeId);
+      const d = straight === undefined ? '' : straight.d;
       const look = edgeAppearance({ edgeId: edge.edgeId, kind: edge.kind, dimmed, hoveredEdge });
-      const label = route?.label;
       return React.createElement(
         'g',
         {
           key: edge.edgeId,
           'data-testid': `edge-${edge.edgeId}`,
           'data-edge-kind': edge.kind,
+          // The g-021 contract: an edge that is not drawn declares itself hidden *and* carries no hit
+          // path, so it cannot be hovered, clicked or tabbed into.
+          'data-visible': visible ? 'true' : 'false',
           'data-dimmed': dimmed ? 'true' : 'false',
           'data-hovered': look.hovered ? 'true' : 'false',
-          'data-lane': String(route?.lane ?? 0),
+          // Which way this edge runs relative to the hovered brick: `out` = it leaves the brick (the
+          // brick depends on the target), `in` = it arrives (something depends on the brick).
+          'data-direction': edgeDirection(focusId, edge),
           style: {
             color: look.color,
             opacity: look.opacity,
             transition: 'opacity 120ms ease',
+            // Hidden, not removed: the group keeps its node identity across hover changes so React
+            // never has to tear down and rebuild the SVG, and `display: none` keeps it out of the
+            // hit-test, the accessibility tree and any layout.
+            display: visible ? undefined : 'none',
           },
         },
         // The invisible, wide hit path is drawn first so it sits *under* the visible line and never
@@ -261,17 +338,19 @@ export function EdgeLayer(props: EdgeStyleProps): React.ReactElement {
         React.createElement(
           'text',
           {
-            x: label === undefined ? edge.x2 : label.x + label.width / 2,
-            y: label === undefined ? edge.y2 : label.y + label.height * 0.8,
+            x: straight === undefined ? edge.x2 : straight.labelX,
+            y: straight === undefined ? edge.y2 : straight.labelY,
             'data-testid': `edge-label-${edge.edgeId}`,
             textAnchor: 'middle',
+            // The bg-coloured halo keeps a label readable where it crosses its own line.
+            dominantBaseline: 'middle',
             fontSize: 9,
             fontWeight: look.labelWeight,
             fill: look.labelFill,
             stroke: TOKENS.bgBase,
             strokeWidth: 2.5,
             paintOrder: 'stroke',
-            style: { pointerEvents: 'none' },
+            style: { pointerEvents: 'none', opacity: visible ? 1 : 0 },
           },
           edge.label,
         ),
