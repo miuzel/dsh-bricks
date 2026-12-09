@@ -93,6 +93,42 @@ export function loadPromptAssets(moduleUrl?: string): PromptAssets {
 }
 
 /**
+ * Session id of the session a prompt assembly is for, or `null`.
+ *
+ * `AssembleContext.session` is the whole host `Session` object (`assembleContextFor` passes
+ * `agent.session`), and its `id` is the `SessionId` brand — a plain string at runtime, which is
+ * exactly what `master_session_id` stores. Shape-read it rather than asserting a class: the prompt
+ * layer must keep working against a host that passes nothing (registry-only assemblies pass `{}`).
+ */
+export function promptSessionId(context: unknown): string | null {
+  const session = (context as { readonly session?: { readonly id?: unknown } } | null | undefined)?.session;
+  const candidate = session?.id;
+  return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+}
+
+/**
+ * Is this prompt assembly for the repo's bound Brick Master?
+ *
+ * Same rule as the write guard (`host/guard.ts` `isBoundMaster`): **no** binding means no master, so
+ * nothing is a builder and no session gets master-only prompt text. Read fresh on every assembly
+ * because `brick_claim_master` happens *after* the plugin registers its providers.
+ *
+ * `null` (no workspace context) is not a builder either: there are no bindings to match, and a
+ * workspace that does not resolve is a missing capability, not a promotion.
+ */
+export function isMasterSession(service: BricksService | null, context: unknown): boolean {
+  const sid = promptSessionId(context);
+  if (sid === null || service === null) return false;
+  try {
+    const master = service.readBindings().master_session_id;
+    return master !== null && master === sid;
+  } catch {
+    // An unreadable bindings file is "not the master", never a broken turn.
+    return false;
+  }
+}
+
+/**
  * Render the Master's situational block.
  *
  * Deliberately terse and stable-ordered: this text is rebuilt on every assembly, so it must be
@@ -101,16 +137,32 @@ export function loadPromptAssets(moduleUrl?: string): PromptAssets {
  * failing the turn.
  */
 /**
- * Render the situational context for one repo.
+ * Render the situational context for **the session this assembly is for** (defect D).
  *
  * A function (or `null`) is accepted instead of only a service because the situation must describe
- * **the session's own workspace** (defect D): the provider is registered once on the plugin context
- * but re-evaluated per assembly. A resolver returning `null` means "this profile has no workspace
- * yet", which renders an honest prompt rather than a cwd-derived guess.
+ * the session's own workspace: the provider is registered once on the plugin context but
+ * re-evaluated per assembly. A resolver returning `null` means "this profile has no workspace yet",
+ * which renders an honest prompt rather than a cwd-derived guess.
+ *
+ * **It also decides whether to render at all (g-020).** `systemPrompt.context()` is a *global*
+ * registration: the host calls every provider for every session. Without a session check the
+ * "call `brick_init`" text reached every session in the profile — including ones whose workspace is
+ * not a brick master repo at all. So the block is returned only when the assembly's session is that
+ * repo's bound `master_session_id`; every other session gets the empty string, which the host drops
+ * (`PromptContext.text` — "Empty text contributes nothing"; `renderContextSections` filters empty
+ * text). The alternative — a "you are not the master" notice — is the same pollution in reverse.
  */
-export function renderSituation(source: BricksService | (() => BricksService | null) | null): string {
+export function renderSituation(
+  source: BricksService | (() => BricksService | null) | null,
+  context?: unknown,
+): string {
   const service = typeof source === 'function' ? source() : source;
+  if (!isMasterSession(service, context)) return '';
   if (service === null) {
+    // Kept verbatim (wording and shape) but no longer reachable: with no service there are no
+    // bindings, so the gate above already answered `false`. It stays because it is the *builder's*
+    // view of a profile whose workspace does not resolve yet — the moment a resolver can name a
+    // builder for such a profile, this is what that builder must see, not generic advice.
     return '## dsh-bricks state\n\nunavailable: no workspace context yet.\n';
   }
   let situation;
@@ -250,7 +302,8 @@ export function registerPrompts(
         name: SITUATION_CONTEXT,
         order: 40,
         interpolate: false,
-        text: () => renderSituation(serviceOrResolver),
+        // The assembly context carries `session`; dropping it is what made this text global (g-020).
+        text: (assembly) => renderSituation(serviceOrResolver, assembly),
       };
       systemPrompt.context(context);
       result.situation = true;
