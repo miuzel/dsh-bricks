@@ -151,6 +151,11 @@ export function isMasterSession(service: BricksService | null, context: unknown)
  * repo's bound `master_session_id`; every other session gets the empty string, which the host drops
  * (`PromptContext.text` — "Empty text contributes nothing"; `renderContextSections` filters empty
  * text). The alternative — a "you are not the master" notice — is the same pollution in reverse.
+ *
+ * Cost: `isMasterSession` runs once per `resolveContext` (the host re-resolves contexts in
+ * `assemble()` and again in `refreshContext()`, i.e. twice per model step) and reads one small JSON
+ * file. Measured ~3.4 µs per call, ~7 µs per step — against the ~58 µs the situation itself already
+ * costs, so re-reading on every assembly (rather than caching) is worth the freshness it buys.
  */
 export function renderSituation(
   source: BricksService | (() => BricksService | null) | null,
