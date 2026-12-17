@@ -25,7 +25,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import type { Actor } from '../core/events.ts';
+import { readBindings } from '../core/storage.ts';
 import { BricksService, MASTER_ACTOR } from './service.ts';
 import { Orchestrator } from './orchestrator.ts';
 import { createMasterWriteGuard } from './guard.ts';
@@ -47,10 +49,12 @@ import {
   type ActivationReason,
 } from './activation.ts';
 import {
+  DEFAULT_ROOT_DIRNAME,
   RootResolver,
   ServiceRegistry,
   canonicalize,
   rootUnderWorkspace,
+  sessionCwdOf,
   unresolvedWorkspaceError,
   type ResolvedRoot,
 } from './workspaces.ts';
@@ -332,10 +336,38 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     log(`session/event observation unavailable: ${String(error)}`);
   }
 
-  // Resumed sessions re-derive activation from their recorded request tools.
+  /**
+   * Re-apply the session-scoped supervisor setup when the host restores an Agent on its own
+   * (g-023). The host's `agent/created` fires for fresh creation, resume, clear and compaction; for
+   * any of those, a session already recorded as some repo's bound supervisor must keep its report
+   * tool, contract context and question observer. This is what removes the dependency on the
+   * plugin's own `setup` having run (UI open after restart, session-controller resume).
+   */
+  const restoreSupervisorSurface = (agent: AgentLike): void => {
+    try {
+      const sessionId = String(agent?.session?.id ?? agent?.id ?? '');
+      if (sessionId.length === 0) return;
+      const target = findSupervisorTarget(ctx, config, services, agent, sessionId);
+      if (target === null) return;
+      const restored = orchestratorFor(target.service).ensureSupervisorSurface(
+        agent,
+        target.brickId,
+        sessionId,
+      );
+      if (restored) log(`restored supervisor session setup for ${sessionId} (brick ${target.brickId})`);
+    } catch (error) {
+      // A recovery failure must never reject the host's agent creation; the session simply stays
+      // without the injection until the next bind/created edge, which retries.
+      log(`supervisor session restore failed: ${String(error)}`);
+    }
+  };
+
+  // Resumed sessions re-derive activation from their recorded request tools and (g-023) re-apply
+  // the supervisor session setup that the host's own resume setup does not know about.
   try {
     const off = ctx.on('agent/created', (({ agent }: { agent: AgentLike }) => {
       restoreActivation(agent, definitions, activation, grant, log);
+      restoreSupervisorSurface(agent);
     }) as never);
     if (typeof off === 'function') disposers.push(off);
   } catch (error) {
@@ -651,6 +683,106 @@ function isSupervisorSession(services: ServiceRegistry, sessionId: string): bool
     }
   }
   return false;
+}
+
+/** The repo/brick a bound supervisor session belongs to, for host-initiated Agent restores (g-023). */
+interface SupervisorTarget {
+  readonly rootDir: string;
+  readonly brickId: string;
+  readonly service: BricksService;
+}
+
+/**
+ * Locate the brick repo that has `sessionId` recorded as a supervisor.
+ *
+ * The plugin context may not have resolved the brick root yet after a process restart, so this
+ * searches read-only candidates and never creates anything:
+ *
+ * 1. roots already known to the plugin (the normal case while the process is warm);
+ * 2. the deployment-wide configured root, when absolute;
+ * 3. every DSH workspace directory from `workspaceRegistry.list()` (the master workspace is where
+ *    the repo lives);
+ * 4. the sandbox policy's workspace root;
+ * 5. every ancestor of the Agent's session cwd — a supervisor's cwd is the nested brick directory,
+ *    which sits *inside* the master repo root, so walking up finds `<master workspace>/<root>`.
+ *
+ * Only a candidate whose `bindings.json` actually names this session wins; unreadable or unrelated
+ * candidates are skipped. `readBindings` returns an empty projection for missing files, so no
+ * existence check is needed and nothing is written.
+ */
+function findSupervisorTarget(
+  ctx: Context,
+  config: BricksPluginConfig | undefined,
+  services: ServiceRegistry,
+  agent: AgentLike,
+  sessionId: string,
+): SupervisorTarget | null {
+  const brickIn = (rootDir: string): string | null => {
+    try {
+      const bindings = readBindings(rootDir);
+      for (const [brickId, record] of Object.entries(bindings.bricks)) {
+        if (record.supervisor_session_id === sessionId) return brickId;
+      }
+    } catch {
+      // A missing/corrupt candidate is simply not the supervisor's repo.
+    }
+    return null;
+  };
+
+  for (const rootDir of services.roots()) {
+    const brickId = brickIn(rootDir);
+    if (brickId !== null) return { rootDir, brickId, service: services.get(rootDir) };
+  }
+
+  const configured = typeof config?.root === 'string' && config.root.length > 0 ? config.root : DEFAULT_ROOT_DIRNAME;
+  const absoluteRoot = isAbsolute(configured) ? canonicalize(configured) : null;
+  if (absoluteRoot !== null) {
+    const brickId = brickIn(absoluteRoot);
+    if (brickId !== null) return { rootDir: absoluteRoot, brickId, service: services.get(absoluteRoot) };
+    // With an absolute configured root, every operation resolves to that one directory; there is no
+    // other candidate to try.
+    return null;
+  }
+  const relativeRoot = configured;
+
+  const candidates = new Set<string>();
+  const addRootFor = (workspace: string): void => {
+    if (!isAbsolute(workspace)) return;
+    candidates.add(canonicalize(resolve(workspace, relativeRoot)));
+  };
+
+  const workspaceRegistry = ctx.get('workspaceRegistry') as
+    | { list?: () => readonly { readonly path?: unknown }[] }
+    | undefined;
+  if (workspaceRegistry !== undefined && typeof workspaceRegistry.list === 'function') {
+    try {
+      for (const workspace of workspaceRegistry.list()) {
+        if (typeof workspace.path === 'string') addRootFor(workspace.path);
+      }
+    } catch {
+      // The registry is optional; the cwd candidates below still apply.
+    }
+  }
+  const policy = ctx.get('sandboxPolicy') as { readonly workspaceRoot?: unknown } | undefined;
+  if (typeof policy?.workspaceRoot === 'string') addRootFor(policy.workspaceRoot);
+
+  const cwd = sessionCwdOf(agent);
+  if (cwd !== null) {
+    let dir = canonicalize(cwd);
+    for (;;) {
+      addRootFor(dir);
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  for (const rootDir of candidates) {
+    if (services.has(rootDir)) continue; // already checked above
+    const brickId = brickIn(rootDir);
+    if (brickId !== null) return { rootDir, brickId, service: services.get(rootDir) };
+  }
+  return null;
 }
 
 /** The repo one tool execution belongs to, or `null` when the session has no workspace. */

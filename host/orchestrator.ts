@@ -141,6 +141,33 @@ export interface OrchestratorDeps {
 }
 
 /**
+ * Per-agent-context record of the supervisor injections already applied (g-023).
+ *
+ * `Agent.ctx` is a real scope: registering the same tool or prompt context twice throws
+ * (`ToolCompositionError` / "prompt context ... is already registered"). The plugin now reaches the
+ * same Agent from two paths — its own `setup` (create/resume) and the `agent/created` recovery
+ * listener (host resume / clear / compaction) — plus an explicit bind repair for an already-live
+ * Agent. Keying this record on the **agent context object** makes every path idempotent while a
+ * re-created Agent (new context, same session id) correctly receives the injections again.
+ *
+ * Module-level on purpose: one live Agent can be observed by more than one Orchestrator instance
+ * across a plugin reload, and a second registration into the same scope must still be a no-op.
+ */
+interface SupervisorSurfaceState {
+  report: boolean;
+  contract: boolean;
+  observer: boolean;
+}
+
+const supervisorSurfaceStates = new WeakMap<object, SupervisorSurfaceState>();
+
+/** Whether a registration error means "this exact name already exists in this scope". */
+function isAlreadyRegisteredError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /already registered|duplicate tool|duplicate prompt context/i.test(message);
+}
+
+/**
  * Thin, testable wrapper over the host's workspace/agent services.
  *
  * The instance is created during `apply()` and owns the session→brick index used by the passive
@@ -413,7 +440,13 @@ export class Orchestrator {
     const existing = previous === null ? null : this.agents.get(sessionId);
     if (existing !== null && existing !== undefined) {
       // Already live: nothing to create; the observer index is still (re)established.
+      //
+      // g-023: an already-live Agent may have been restored by the host (UI open after a restart,
+      // clear/compaction) through the host's own setup, which never runs the plugin's. Re-apply the
+      // session-scoped injections here as an explicit repair; `ensureSupervisorSurface` is
+      // idempotent, so the normal case (created by this plugin) is a no-op.
       this.sessionIndex.set(String(sessionId), brick.id);
+      this.ensureSupervisorSurface(existing, brick.id, String(sessionId), context);
     } else {
       // The model route is resolved **before** any session is created or loaded (g-015).
       //
@@ -457,6 +490,54 @@ export class Orchestrator {
     this.service.emit('supervisor/bound', { brickId: brick.id, sessionId: String(sessionId), created }, brick.id);
 
     return { brickId: brick.id, sessionId: String(sessionId), workspaceId, attached, created, agentPreset: preset.id };
+  }
+
+  /**
+   * Ensure an **already-live** supervisor Agent carries the session-scoped setup (g-023).
+   *
+   * The report tool, the read-only contract context and the question observer are registered on the
+   * Agent's own context. `makeSetup` installs them while the Agent is being created/resumed, but the
+   * host can also materialize an Agent **without** the plugin's setup: opening a session in the UI
+   * after a restart runs `api-session-controller`'s `composeAgent` (model selection + preset mount)
+   * only. The `agent/created` listener in `host/index.ts` calls this for every restored Agent, and
+   * `bindSupervisor` calls it when `agents.get()` already returns a live Agent.
+   *
+   * @param agent - live Agent whose `ctx` should be repaired.
+   * @param brickId - supervisor brick; read from the durable bindings when omitted.
+   * @param sessionId - session identity; read from the Agent when omitted.
+   * @param context - pre-loaded contract context (bind/dispatch already have it).
+   * @returns `true` when at least one injection was newly applied.
+   */
+  ensureSupervisorSurface(
+    agent: AgentLike,
+    brickId?: string,
+    sessionId?: string,
+    context?: SupervisorContractContext,
+  ): boolean {
+    const identity = sessionId ?? String(agent.session?.id ?? agent.id ?? '');
+    if (identity.length === 0) return false;
+    const agentCtx = agent.ctx;
+    if (agentCtx === undefined || agentCtx === null) return false;
+
+    let resolvedBrick = brickId ?? null;
+    if (resolvedBrick === null) {
+      try {
+        resolvedBrick = this.service.brickForSupervisorSession(identity);
+      } catch {
+        resolvedBrick = null;
+      }
+    }
+    if (resolvedBrick === null) return false;
+
+    try {
+      const contractContext = context ?? this.service.getSupervisorContext(resolvedBrick);
+      return this.installSupervisorSurface(agentCtx, resolvedBrick, identity, contractContext);
+    } catch (error) {
+      this.deps.log?.(
+        `supervisor surface restore failed for session ${identity}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
   }
 
   private async attachToWorkspace(workspaceId: string, sessionId: SessionId): Promise<Workspace | null> {
@@ -730,22 +811,74 @@ export class Orchestrator {
       await presets.mount(agentCtx, presetId);
 
       // 2. Then the session-exclusive report tool, and the read-only contract context.
+      this.installSupervisorSurface(agentCtx, brickId, String(sessionId), context);
+    };
+  }
+
+  /**
+   * Apply the three session-scoped supervisor injections, each at most once per Agent context.
+   *
+   * Shared by `makeSetup` (create/resume), `bindSupervisor` (already-live repair) and the
+   * `agent/created` listener (resume/clear/compaction self-heal). Idempotency lives here so every
+   * entry point has the same guarantee: no duplicate `tools.register`, no duplicate
+   * `dsh-bricks-supervisor-contract` context, no duplicate question observer.
+   */
+  private installSupervisorSurface(
+    agentCtx: Context,
+    brickId: string,
+    sessionId: string,
+    context: SupervisorContractContext,
+  ): boolean {
+    let state = supervisorSurfaceStates.get(agentCtx);
+    if (state === undefined) {
+      state = { report: false, contract: false, observer: false };
+      supervisorSurfaceStates.set(agentCtx, state);
+    }
+    let installed = false;
+
+    if (!state.report) {
       const tools = agentCtx.get('tools') as ToolsService | undefined;
       if (tools && typeof tools.register === 'function') {
-        tools.register(this.deps.makeReportTool(brickId, String(sessionId)));
+        try {
+          tools.register(this.deps.makeReportTool(brickId, sessionId));
+          state.report = true;
+          installed = true;
+        } catch (error) {
+          if (!isAlreadyRegisteredError(error)) throw error;
+          // Another registration of the exact exclusive tool already sits in this scope.
+          state.report = true;
+        }
       }
+    }
+
+    if (!state.contract) {
       const systemPrompt = agentCtx.get('systemPrompt') as Context['systemPrompt'] | undefined;
       if (systemPrompt && typeof systemPrompt.context === 'function') {
-        systemPrompt.context({
-          name: 'dsh-bricks-supervisor-contract',
-          order: 40,
-          // Literal text: a brick id or spec path containing `{{` must never be interpolated.
-          interpolate: false,
-          text: () => renderSupervisorContext(context),
-        });
+        try {
+          systemPrompt.context({
+            name: 'dsh-bricks-supervisor-contract',
+            order: 40,
+            // Literal text: a brick id or spec path containing `{{` must never be interpolated.
+            interpolate: false,
+            text: () => renderSupervisorContext(context),
+          });
+          state.contract = true;
+          installed = true;
+        } catch (error) {
+          if (!isAlreadyRegisteredError(error)) throw error;
+          state.contract = true;
+        }
       }
-      this.observeQuestions(agentCtx, brickId, String(sessionId));
-    };
+    }
+
+    if (!state.observer) {
+      if (this.observeQuestions(agentCtx, brickId, sessionId)) {
+        state.observer = true;
+        installed = true;
+      }
+    }
+
+    return installed;
   }
 
   /**
@@ -755,8 +888,8 @@ export class Orchestrator {
    * the badge disappears. The observer never resolves the question itself; hijacking the answer
    * would silently steal the human's decision.
    */
-  private observeQuestions(agentCtx: Context, brickId: string, sessionId: string): void {
-    if (typeof agentCtx.on !== 'function') return;
+  private observeQuestions(agentCtx: Context, brickId: string, sessionId: string): boolean {
+    if (typeof agentCtx.on !== 'function') return false;
     try {
       agentCtx.on('user-questions/request', (async (...args: unknown[]) => {
         const next = args.at(-1);
@@ -770,8 +903,10 @@ export class Orchestrator {
           this.service.clearPendingQuestion(id);
         }
       }) as never);
+      return true;
     } catch {
       // The waterfall may be absent on older hosts; observation is best-effort by design.
+      return false;
     }
   }
 
@@ -824,6 +959,9 @@ export class Orchestrator {
       // a fresh create does, so resolve that **first**: if the profile cannot name a model, refuse
       // here instead of writing a directive nobody will ever read (g-015).
       if (live !== null) {
+        // g-023: a live supervisor restored by the host (UI open after restart) has no plugin setup;
+        // heal the session-scoped injections before waking it, so its first tool call can report.
+        this.ensureSupervisorSurface(live, brick.id, sessionId, context);
         live.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
         woken = true;
       } else {

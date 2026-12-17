@@ -362,6 +362,17 @@ export class MockAgents implements AgentRegistry {
    */
   readonly resumedRecords: MockAgentRecord[] = [];
   readonly lives = new Map<string, MockAgent>();
+  /** Durable session metadata per id: a resumed Agent loads its header as the host does. */
+  private readonly sessionMeta = new Map<string, { cwd?: string; agentPreset?: string }>();
+  /**
+   * Test switch: materialize an Agent without announcing `agent/created` (g-023).
+   *
+   * Models an Agent that became live while the plugin's listener was not yet in place (plugin hot
+   * load / an Agent materialized before the plugin applied). Such an Agent lacks the plugin's
+   * session-scoped setup until an explicit bind repair — the path `bindSupervisor`'s existing-live
+   * branch must cover.
+   */
+  suppressCreatedEvents = false;
 
   /**
    * The instance this registry belongs to (set by `createHarness`).
@@ -392,7 +403,12 @@ export class MockAgents implements AgentRegistry {
     setup: AgentSetup | undefined,
     via: 'create' | 'resume' = 'create',
   ): Promise<AgentHandle> {
-    const agent = new MockAgent(sessionId, meta, agentOptions);
+    const effectiveMeta =
+      via === 'resume'
+        ? { ...this.sessionMeta.get(sessionId), ...meta }
+        : { ...meta };
+    this.sessionMeta.set(sessionId, effectiveMeta);
+    const agent = new MockAgent(sessionId, effectiveMeta, agentOptions);
     // Events for this agent are delivered to its own instance only (see `bucketsForEvent`).
     if (this.namespace !== undefined) {
       bindOwner(agent, this.namespace);
@@ -410,9 +426,18 @@ export class MockAgents implements AgentRegistry {
     this.lives.set(sessionId, agent);
     // The agent-scoped tool view must be able to resolve this identity (grants are per Agent).
     (this.toolsFor(scope) as { bindScope?: (scope: string, agent: AgentLike) => void } | undefined)?.bindScope?.(scope, agent);
+    // g-023: the real Agent carries its own scoped context (`agent.ctx`), and the host restores an
+    // Agent through its own setup while still emitting `agent/created`. Model both: the context is
+    // built for every materialized Agent, not only when the plugin supplies a setup.
+    const shared = this.sharedFor(scope);
+    const agentCtx = makeContext(
+      { tools: this.toolsFor(scope), scope, ...shared },
+      this.namespace === undefined ? {} : { namespace: this.namespace },
+    );
+    (agent as { ctx?: Context }).ctx = agentCtx;
     (via === 'create' ? this.created : this.resumedRecords).push({
       sessionId,
-      meta,
+      meta: effectiveMeta,
       followups: agent.followups,
       scope,
       model: resolveMockModel(agentOptions),
@@ -420,8 +445,6 @@ export class MockAgents implements AgentRegistry {
     if (setup !== undefined) {
       // Registration happens on the agent-scoped context: that is the whole point of the assertion
       // "unrelated sessions cannot see brick_report_brick".
-      const shared = this.sharedFor(scope);
-      const agentCtx = makeContext({ tools: this.toolsFor(scope), scope, ...shared });
       // `setup` is async and therefore suspends; another harness may run its own `inScope` body in
       // the gap and pop *its* scope instead of ours. Re-asserting the stack after the suspension
       // keeps a concurrent `tools.register()` from landing in the wrong bucket (g-015 att-006).
@@ -429,15 +452,49 @@ export class MockAgents implements AgentRegistry {
       await inScope(scope, () => setup(agentCtx, agent));
       restoreScope(stackBefore);
     }
+    // The host announces the Agent only after setup completes (`dsh-agent-loop` initializeAgent);
+    // listeners see `agent/created` with the live Agent and its scoped context.
+    if (!this.suppressCreatedEvents) emitAgentCreated(agent, via === 'resume' ? 'resume' : 'startup');
     return {
       agent,
       dispose: async () => {
-        this.lives.delete(sessionId);
-        // The real host tears the Agent's child context down with it; mirror that so a later
-        // `resume` of the same session id starts from a clean scope (see MockTools.disposeScope).
-        (this.toolsFor(scope) as { disposeScope?: (scope: string) => void } | undefined)?.disposeScope?.(scope);
+        this.kill(sessionId);
       },
     };
+  }
+
+  /**
+   * Drop one live Agent the way an Agent disposal does (g-023): its identity leaves the registry
+   * and every Agent-scoped registration unwinds (tools, prompt contexts, scoped listeners).
+   *
+   * Tests use this to model a DSH restart / tab close without inventing a second create: the durable
+   * session binding stays on disk, only the live Agent and its scope disappear.
+   */
+  kill(sessionId: string): void {
+    this.lives.delete(sessionId);
+    const scope = `agent:${sessionId}`;
+    (this.toolsFor(scope) as { disposeScope?: (scope: string) => void } | undefined)?.disposeScope?.(scope);
+    const shared = this.sharedFor(scope);
+    (shared.systemPrompt as { disposeScope?: (scope: string) => void } | undefined)?.disposeScope?.(scope);
+    disposeScopeListeners(this.namespace, scope);
+  }
+
+  /**
+   * Drop the recorded `agentPreset` header for one session (g-023).
+   *
+   * Models a session persisted before g-018 recorded a preset: the host still resolves its default
+   * preset on resume, but there is no header field to read.
+   */
+  forgetAgentPreset(sessionId: string): void {
+    const meta = this.sessionMeta.get(sessionId);
+    if (meta === undefined) return;
+    const { agentPreset: _dropped, ...rest } = meta;
+    this.sessionMeta.set(sessionId, rest);
+  }
+
+  /** Seed the durable header a fresh process would load on resume (g-023 restart fixtures). */
+  rememberSessionMeta(sessionId: string, meta: { cwd?: string; agentPreset?: string }): void {
+    this.sessionMeta.set(sessionId, { ...meta });
   }
 
   /**
@@ -471,6 +528,8 @@ export class MockAgents implements AgentRegistry {
 export class MockAgent implements AgentLike {
   readonly id: SessionId;
   readonly session: { id: SessionId; header: { cwd?: string } };
+  /** Agent-scoped context assigned when the Agent is materialized (g-023). */
+  ctx?: Context | undefined;
   readonly followups: UserMessage[] = [];
   /** The `agentOptions` the Agent was created/resumed with (kept, never flattened). */
   private readonly options: AgentOptions | undefined;
@@ -690,6 +749,26 @@ export class MockSystemPrompt implements SystemPromptService {
   /** Sections registered in one scope (default: the plugin/global scope). */
   sectionsIn(scope: string = GLOBAL_SCOPE): readonly PromptSection[] {
     return this.sections.filter((_, index) => this.sectionsScope[index] === scope);
+  }
+
+  /**
+   * Drop every registration made in one scope — the mock's version of the scope teardown the real
+   * host performs when an Agent is disposed (g-023). Without it, a resumed Agent with the same
+   * session id would still see the old scope's prompt context.
+   */
+  disposeScope(scope: string): void {
+    for (let index = this.contexts.length - 1; index >= 0; index -= 1) {
+      if (this.contextsScope[index] === scope) {
+        this.contexts.splice(index, 1);
+        this.contextsScope.splice(index, 1);
+      }
+    }
+    for (let index = this.sections.length - 1; index >= 0; index -= 1) {
+      if (this.sectionsScope[index] === scope) {
+        this.sections.splice(index, 1);
+        this.sectionsScope.splice(index, 1);
+      }
+    }
   }
 
   /**
@@ -936,6 +1015,36 @@ export function releaseContextNamespace(namespace: ContextNamespace): void {
   listenersByNamespace.delete(namespace.scope);
 }
 
+/** Run a synchronous service call with `scope` as the registering scope. */
+function withScopeSync<T>(scope: string, fn: () => T): T {
+  scopeStack = [...scopeStack, scope];
+  try {
+    return fn();
+  } finally {
+    scopeStack = scopeStack.slice(0, -1);
+  }
+}
+
+/**
+ * Bind a shared service to one Agent scope (g-023).
+ *
+ * In cordis, `agent.ctx.get('tools')` / `systemPrompt` are views that register into the Agent's own
+ * scope — the caller does not need to be inside a setup callback. The mock's services read the
+ * process-wide `scopeStack` instead, so an Agent context hands out a facade that pushes its own
+ * scope for each call. That is what lets the `agent/created` recovery listener register the report
+ * tool / contract context from outside any setup, exactly as the real host allows.
+ */
+function scopeBoundService<T extends object>(service: T, scope: string): T {
+  return new Proxy(service, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) =>
+        withScopeSync(scope, () => (value as (...callArgs: unknown[]) => unknown).apply(target, args));
+    },
+  });
+}
+
 /**
  * Build a context. Repeated calls for the same scope return a context that reads the **latest**
  * registered parts, which is how `ctx.get(name)` behaves in cordis when a service activates later.
@@ -947,6 +1056,11 @@ export function makeContext(
   const key = registryKey(parts, options.namespace);
   contextRegistry.set(key, parts);
   const read = (): ContextParts => contextRegistry.get(key) ?? parts;
+  const scoped = <T extends object>(service: T | undefined): T | undefined => {
+    if (service === undefined || service === null) return service;
+    const scope = read().scope;
+    return scope === undefined ? service : scopeBoundService(service, scope);
+  };
   /**
    * The declared services may be absent (a headless profile has no `webServer`, a minimal profile no
    * `skills`). `Context` models them as optional properties; the getters below return `undefined` for
@@ -956,7 +1070,7 @@ export function makeContext(
     // A service that is absent must read as `undefined`, not as an own property holding undefined:
     // `exactOptionalPropertyTypes` models "capability missing" as an absent property.
     get tools() {
-      return read().tools;
+      return scoped(read().tools);
     },
     get agents() {
       return read().agents;
@@ -971,7 +1085,7 @@ export function makeContext(
       return read().workspaceRegistry;
     },
     get systemPrompt() {
-      return read().systemPrompt;
+      return scoped(read().systemPrompt);
     },
     get skills() {
       return read().skills as Context['skills'];
@@ -983,7 +1097,7 @@ export function makeContext(
       const current = read();
       switch (name) {
         case 'tools':
-          return current.tools;
+          return scoped(current.tools);
         case 'agents':
           return current.agents;
         case 'agentDefaultModel':
@@ -993,7 +1107,7 @@ export function makeContext(
         case 'workspaceRegistry':
           return current.workspaceRegistry;
         case 'systemPrompt':
-          return current.systemPrompt;
+          return scoped(current.systemPrompt);
         case 'skills':
           return current.skills;
         case 'webServer':
@@ -1117,9 +1231,18 @@ export function emitToolResult(
 }
 
 /** Deliver one `agent/created` to the listeners belonging to the agent's instance. */
-export function emitAgentCreated(agent: AgentLike): void {
+export function emitAgentCreated(agent: AgentLike, source: 'startup' | 'resume' | 'clear' | 'compact' = 'startup'): void {
   for (const bucket of bucketsForEvent('agent/created', agent)) {
-    for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, source: 'startup' });
+    for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, source });
+  }
+}
+
+/** Drop every scoped listener registered for one Agent scope in one namespace (Agent disposal). */
+export function disposeScopeListeners(namespace: ContextNamespace | undefined, scope: string): void {
+  const suffix = `::${scope}::`;
+  const namespaceKey = namespace?.scope ?? SHARED_LISTENER_NAMESPACE;
+  for (const key of [...scopeListeners.keys()]) {
+    if (key.startsWith(`${namespaceKey}::`) && key.includes(suffix)) scopeListeners.delete(key);
   }
 }
 
