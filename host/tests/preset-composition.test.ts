@@ -120,8 +120,8 @@ function assertRefused(result: unknown, code: string): BindPayload {
  * pre-g-018 baseline too), so tests that simulate a restart must dispose the scope as well.
  */
 function killLiveAgent(h: Harness, sessionId: string): void {
-  h.agents.lives.delete(sessionId);
-  (h.tools as { disposeScope?: (scope: string) => void }).disposeScope?.(`agent:${sessionId}`);
+  // Disposes the whole Agent scope (tools, prompt contexts, scoped listeners), as the real host does.
+  h.agents.kill(sessionId);
 }
 
 /** Every tool name one agent scope can resolve. */

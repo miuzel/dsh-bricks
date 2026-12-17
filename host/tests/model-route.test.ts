@@ -69,8 +69,8 @@ function assertSucceeded<T>(result: unknown): T {
  * create a second session), so the teardown is expressed directly on the two pieces the handle owns.
  */
 async function killLiveAgent(h: Harness, sessionId: string): Promise<void> {
-  h.agents.lives.delete(sessionId);
-  (h.tools as { disposeScope?: (scope: string) => void }).disposeScope?.(`agent:${sessionId}`);
+  // Disposes the whole Agent scope (tools, prompt contexts, scoped listeners), as the real host does.
+  h.agents.kill(sessionId);
 }
 
 /**

@@ -89,6 +89,13 @@ export type ToolGuardResult = string | { readonly reason: string } | undefined;
 export interface AgentLike {
   readonly id?: SessionId;
   readonly session?: Session;
+  /**
+   * Agent-scoped context (g-023). Its contributions are agent-local and unwind when the Agent is
+   * disposed. The plugin registers the supervisor-exclusive report tool and contract context here,
+   * and re-applies them through `agent/created` when the host restores an Agent without running
+   * the plugin's own setup. Optional because historical hand-rolled stand-ins carry identity only.
+   */
+  readonly ctx?: Context | undefined;
   followup(message: UserMessage): void;
 }
 
