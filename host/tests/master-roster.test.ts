@@ -354,6 +354,60 @@ describe('g-024 ③ — a live old Master loses its tools when the binding moves
     }
   });
 
+  it('relative-root deploy (perWorkspaceRoot): the lazily created root revokes the old live Master on claim', async () => {
+    // Production shape: the bundle configures `root: .dsh-brick-project` and the profile has no
+    // override, so at apply() time `services.roots()` is empty; the repo's root (and its
+    // BricksService, with its claim_master subscription) is created lazily on a session's first
+    // tool call. The claim-event revocation must cover that lazily created service too.
+    const h = createHarness({ perWorkspaceRoot: true });
+    try {
+      // The harness default cwd is the process cwd; pin A and B to the temp workspace so the
+      // relative root is `<workspace>/.dsh-brick-project` (deterministic, cleaned up on dispose).
+      await h.agents.create({ sessionId: A as never, meta: { cwd: h.root } });
+      await h.agents.create({ sessionId: B as never, meta: { cwd: h.root } });
+      const liveA = h.agentOf(A);
+      assert.equal(liveA.session?.id, A);
+
+      // The relative root is created lazily by A's first resolved operation. Activation without a
+      // prior repo root is the bootstrap path (no binding anywhere → Master surface granted), so
+      // drive it the way the host does (skill activation), then init and claim through the tools.
+      assert.equal(h.handle.services.roots().length, 0, 'precondition: no root exists at apply() time');
+      await driveActivation(h, A, 'skill-tool');
+      const rootDir = h.handle.roots.forSession(liveA, 'test').rootDir;
+      const hadService = h.handle.services.has(rootDir);
+      await h.call('brick_init', { blueprint: blueprintFixture() }, A);
+      await h.call('brick_claim_master', {}, A);
+      assert.equal(hadService, false, 'the root did not exist at apply() time (or before the first tool call)');
+      assert.ok(h.handle.services.has(rootDir), 'the relative-root service was created lazily');
+      assert.equal(h.handle.pluginRootResolved, false, 'precondition: the root was not resolvable at apply() time');
+      assert.equal(h.handle.services.get(rootDir).readBindings().master_session_id, A);
+      assert.equal(h.registry.namesFor(liveA).length, MASTER_TOOL_NAMES.length, 'precondition: A holds the 23 tools');
+      assert.deepEqual([...h.handle.surface.namesOf(liveA)].sort(), [...MASTER_TOOL_NAMES].sort(), 'precondition: A holds the surface ledger');
+
+      // B takes over: an explicit out-of-band clear of bindings.json, then B's claim.
+      const bindingsFile = join(rootDir, '.dsh-brick', 'runtime', 'bindings.json');
+      const current = JSON.parse(readFileSync(bindingsFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(bindingsFile, `${JSON.stringify({ ...current, master_session_id: null }, null, 2)}\n`, 'utf8');
+      await h.call('brick_init', { blueprint: blueprintFixture() }, B).catch(() => undefined);
+      const claimB = (await h.call('brick_claim_master', {}, B)) as { ok?: boolean; master_session_id?: string };
+      assert.equal(claimB.ok, true, `B must be able to claim after the binding was cleared: ${JSON.stringify(claimB)}`);
+      assert.equal(h.handle.services.get(rootDir).readBindings().master_session_id, B);
+
+      assert.deepEqual([...h.registry.namesFor(liveA)], [], 'A\'s live registry grant must be revoked on claim_master');
+      assert.deepEqual(brickToolsOf(h, A), [], 'A\'s live tools must be revoked on claim_master');
+      assert.deepEqual([...h.handle.surface.namesOf(liveA)], [], 'A\'s plugin surface ledger must be revoked on claim_master');
+
+      // The new Master B holds the surface; A is never woken by a later activation.
+      assert.deepEqual(granted(h, h.agentOf(B)).sort(), [...MASTER_TOOL_SURFACE].sort());
+      const noticesBefore = noticesOf(h, A);
+      await driveActivation(h, A, 'skill-tool');
+      assert.deepEqual(granted(h, liveA), [], 'A stays empty after re-activation');
+      assert.equal(noticesOf(h, A), noticesBefore, 'and receives no notice');
+    } finally {
+      h.dispose();
+    }
+  });
+
   it('a direct bindMaster rewrite (no claim tool) also revokes the old Master', async () => {
     const h = await repoWithMaster(A);
     try {

@@ -14,6 +14,8 @@
 #   M5  brick_claim_master's exclusivity check is dropped           (a second session overwrites)
 #   M6  the in-body isEntitled gate is removed                      (a stale catalogue can execute)
 #   M7  grant() no longer filters the report tool out of the registry (supervisor grant aborts)
+#   M8  the registry wrapper no longer subscribes lazily created roots (relative-root deploy keeps
+#       the old live Master's tools)
 #
 # **The product tree is never modified.** Only copies under a throwaway scratch root are mutated
 # and run; the real `host/`, `core/` and `prompts/` are compared by content afterwards.
@@ -130,6 +132,15 @@ P="$(pairs)"; cat >"$P" <<'PAIRS'
 PAIRS
 case_run 'M7 grant report-tool filter removed' host/index.ts "$P"
 
+# --- M8: lazily created services are not subscribed to claim_master ----------------------------
+# The relative-root deployment (root: .dsh-brick-project) creates the repo's service on a session's
+# first tool call, after apply() already subscribed the then-existing roots. Dropping the registry
+# wrapper's subscription leaves that root unwatched: A keeps its 23 tools after B's claim.
+P="$(pairs)"; cat >"$P" <<'PAIRS'
+    for (const watch of registryWatchers) watch(created);=>    void registryWatchers;
+PAIRS
+case_run 'M8 lazy service subscription dropped' host/index.ts "$P"
+
 echo "--- verifying the product tree is untouched"
 touched=0
 for dir in host core prompts; do
@@ -147,4 +158,4 @@ if [ "$touched" = "0" ]; then
 else
   echo "restore=FAILED"
 fi
-[ "$survived" -eq 0 ] && [ "$failed_setup" -eq 0 ] && [ "$killed" -ge 7 ] && [ "$touched" = "0" ]
+[ "$survived" -eq 0 ] && [ "$failed_setup" -eq 0 ] && [ "$killed" -ge 8 ] && [ "$touched" = "0" ]

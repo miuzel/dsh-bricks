@@ -186,7 +186,17 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   };
 
   const roots = new RootResolver(config ?? {});
-  const services = new ServiceRegistry((rootDir) => new BricksService({ rootDir }));
+  // g-024: give every service the registry creates — including roots created lazily on a session's
+  // first tool call in a relative-root deployment (`root: .dsh-brick-project`), which `apply()`
+  // never saw — the same claim_master → revokeStale listener. The listener is declared below and
+  // read through this closure at event time; a root created after its subscription point is
+  // covered because the wrapper is consulted at *creation* time, not at `apply()` time.
+  const registryWatchers = new Set<(service: BricksService) => void>();
+  const services = new ServiceRegistry((rootDir) => {
+    const created = new BricksService({ rootDir });
+    for (const watch of registryWatchers) watch(created);
+    return created;
+  });
 
   /**
    * The plugin-scope service, if — and only if — the deployment itself has a resolvable root.
@@ -382,16 +392,28 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     });
   };
 
-  for (const root of services.roots()) {
+  /**
+   * Watch one service for a Master claim. `claim_master` is the moment a live old Master must lose
+   * its tools; every service the registry creates — the plugin-scope one and each lazily created
+   * relative root — is subscribed here.
+   */
+  const watchClaims = (target: BricksService): void => {
     try {
-      const unsubscribe = services.get(root).subscribe((event) => {
+      const unsubscribe = target.subscribe((event) => {
         if (event.type === 'state/changed' && event.payload['op'] === 'claim_master') revokeStale();
       });
       disposers.push(unsubscribe);
     } catch {
       // An uninitialized root has nothing to maintain yet.
     }
-  }
+  };
+  // The watcher set is cleared on dispose: the registry wrapper must not subscribe services created
+  // after the plugin is gone.
+  disposers.push(() => registryWatchers.clear());
+  registryWatchers.add(watchClaims);
+  // Services that already exist (the plugin-scope service, explicit roots) are watched too; any
+  // root created later on a session's first tool call goes through the factory above.
+  for (const root of services.roots()) watchClaims(services.get(root));
 
   // -- write guard (hard constraint #1) ------------------------------------
   const guard = createMasterWriteGuard({
