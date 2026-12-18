@@ -84,7 +84,9 @@ describe('loop 6 — supervisor binding', () => {
   it('binds a supervisor whose cwd is the brick workspace and attaches it to the nested workspace', async () => {
     const { host, supervisorSession } = await boot();
     try {
-      const brickDir = join(host.root, 'bricks/ledger-cli');
+      // g-026: the supervisor's cwd is the brick directory at its layered blueprint path.
+      const brick = host.handle.service.readBlueprint().bricks.find((b) => b.id === 'ledger-cli')!;
+      const brickDir = join(host.root, brick.path!);
       const agent = host.agents.lives.get(supervisorSession);
       assert.ok(agent !== undefined, 'the supervisor agent was not created');
       assert.equal(agent.session.header.cwd, brickDir);
@@ -416,7 +418,7 @@ interface BindingRecordView {
 }
 
 function bindingsOf(host: E2EHost): Record<string, BindingRecordView> {
-  const parsed = JSON.parse(readText(host.root, '.dsh-brick/runtime/bindings.json')) as {
+  const parsed = JSON.parse(readText(host.root, '.dsh-bricks/.dsh-brick/runtime/bindings.json')) as {
     bricks: Record<string, BindingRecordView>;
   };
   return parsed.bricks;

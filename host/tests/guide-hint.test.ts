@@ -45,7 +45,7 @@ function repoBoundTo(h: Harness, master: string): BricksService {
   const dir = join(h.root, `repo-${String(++seq)}`);
   mkdirSync(dir, { recursive: true });
   const service = h.handle.services.get(dir);
-  const file = join(service.rootDir, '.dsh-brick', 'runtime', 'bindings.json');
+  const file = join(service.rootDir, '.dsh-bricks', '.dsh-brick', 'runtime', 'bindings.json');
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify({ master_session_id: master, bricks: {} }, null, 2)}\n`, 'utf8');
   return service;
@@ -100,7 +100,7 @@ describe('renderGuideHint: the builder-only rule (g-022)', () => {
       assert.equal(renderGuideHint(service, assets, assemblyFor(h, MASTER)), assets.guideHint);
       // What `brick_claim_master` writes. The section is registered once, before any claim, so an
       // answer computed at registration would leave the first master as the builder forever.
-      const file = join(service.rootDir, '.dsh-brick', 'runtime', 'bindings.json');
+      const file = join(service.rootDir, '.dsh-bricks', '.dsh-brick', 'runtime', 'bindings.json');
       writeFileSync(file, `${JSON.stringify({ master_session_id: 'session-second', bricks: {} })}\n`, 'utf8');
       assert.equal(renderGuideHint(service, assets, assemblyFor(h, MASTER)), '', 'the previous master stops being the builder');
       assert.equal(renderGuideHint(service, assets, assemblyFor(h, 'session-second')), assets.guideHint);

@@ -38,12 +38,12 @@ const MASTER_ASSEMBLY = { session: { id: MASTER } } as const;
  * Write the binding file `brick_claim_master` writes, without the claim.
  *
  * Written directly (and not through `writeBindings`, which takes the control lock) because these repos
- * are deliberately **uninitialised**: dsh-bricks creates no `.dsh-brick/` directory before
+ * are deliberately **uninitialised**: dsh-bricks creates no `.dsh-bricks/.dsh-brick/` directory before
  * `brick_init`, so there is nothing for the lock to sit in. `readBindings` reads exactly this path.
  */
 function bindMaster(service: BricksService, master: string): void {
   // `services.get()` canonicalizes, so write under the canonical root the service actually reads.
-  const file = join(service.rootDir, '.dsh-brick', 'runtime', 'bindings.json');
+  const file = join(service.rootDir, '.dsh-bricks', '.dsh-brick', 'runtime', 'bindings.json');
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify({ master_session_id: master, bricks: {} }, null, 2)}\n`, 'utf8');
 }
@@ -79,8 +79,8 @@ function initializedFiles(): ReadonlyMap<string, string> {
     void h.call('brick_init', { blueprint: blueprintFixture() });
     const dir = h.handle.service.rootDir;
     initedFiles = new Map([
-      ['blueprint.yaml', readFileSync(join(dir, 'blueprint.yaml'), 'utf8')],
-      [join('.dsh-brick', 'config.yaml'), readFileSync(join(dir, '.dsh-brick', 'config.yaml'), 'utf8')],
+      ['.dsh-bricks/blueprint.yaml', readFileSync(join(dir, '.dsh-bricks/blueprint.yaml'), 'utf8')],
+      ['.dsh-bricks/.dsh-brick/config.yaml', readFileSync(join(dir, '.dsh-bricks', '.dsh-brick', 'config.yaml'), 'utf8')],
     ]);
     return initedFiles;
   } finally {

@@ -97,7 +97,7 @@ function makeWorkspace(): { project: string; registry: string } {
 }
 
 function eventsOf(rootDir: string) {
-  return readEvents({ file: join(rootDir, '.dsh-brick/events.jsonl') });
+  return readEvents({ file: join(rootDir, '.dsh-bricks/.dsh-brick/events.jsonl') });
 }
 
 function expectCode(fn: () => unknown, code: string, why: string): BricksError {
@@ -308,7 +308,7 @@ describe('core/pack: packBrick', { skip }, () => {
       'unfrozen contract',
     );
     assert.match(error.message, /freeze it before packaging/);
-    assert.equal(exists(root, '.dsh-brick/packages/money-core-1.0.0.brick.tgz'), false);
+    assert.equal(exists(root, '.dsh-bricks/.dsh-brick/packages/money-core-1.0.0.brick.tgz'), false);
   });
 
   it('refuses a brick whose status forbids publishing, and an already published external node', () => {
@@ -483,7 +483,7 @@ describe('core/pack: local-registry publish', { skip }, () => {
     const producer = buildProducer(project, registry);
     assert.equal(resolveRegistryRoot(producer.root), resolve(registry));
     // No override = the project config; the config was written by the fixture, not by default.
-    assert.equal(readText(producer.root, '.dsh-brick/config.yaml').includes(registry), true);
+    assert.equal(readText(producer.root, '.dsh-bricks/.dsh-brick/config.yaml').includes(registry), true);
   });
 });
 

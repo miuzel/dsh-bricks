@@ -189,7 +189,7 @@ describe('g-018 ① — the supervisor session is composed from its preset', () 
 describe('g-018 ④ — supervisor.default_agent_preset is a real, live configuration', () => {
   /** Rewrite the project config the way `PUT /config` would (a User-Only route in production). */
   function setProjectPreset(h: Harness, preset: string): void {
-    const file = join(h.root, '.dsh-brick/config.yaml');
+    const file = join(h.root, '.dsh-bricks/.dsh-brick/config.yaml');
     const text = readFileSync(file, 'utf8');
     const next = /default_agent_preset:.*$/m.test(text)
       ? text.replace(/default_agent_preset:.*$/m, `default_agent_preset: ${preset}`)
@@ -198,7 +198,7 @@ describe('g-018 ④ — supervisor.default_agent_preset is a real, live configur
     assert.match(readFileSync(file, 'utf8'), new RegExp(`default_agent_preset:\\s*${preset}`));
   }
 
-  it('overrides the registry default when set in .dsh-brick/config.yaml', async () => {
+  it('overrides the registry default when set in .dsh-bricks/.dsh-brick/config.yaml', async () => {
     const presets = new ComposingPresetRegistry({ standard: STANDARD_TOOLS, minimal: ['read'] });
     const h = await provisionedHarness({ agentPresets: presets });
     try {
@@ -231,7 +231,7 @@ describe('g-018 ④ — supervisor.default_agent_preset is a real, live configur
       // `null` (the schema default) is "not configured": the chain falls through to the next source.
       // Here that is the plugin override — so the registry default is *not* consulted, which is the
       // distinction being asserted (a `null` that still resolved `undefined` would prove no fallthrough).
-      const file = join(h.root, '.dsh-brick/config.yaml');
+      const file = join(h.root, '.dsh-bricks/.dsh-brick/config.yaml');
       writeFileSync(file, readFileSync(file, 'utf8').replace(/default_agent_preset:.*$/m, 'default_agent_preset: null'), 'utf8');
       assert.match(readFileSync(file, 'utf8'), /default_agent_preset:\s*null/);
       bound = (await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER)) as BindPayload;
@@ -273,7 +273,7 @@ describe('g-018 ② — an unusable preset refuses before any session exists', (
     assert.deepEqual(h.agents.resumed, [], 'no supervisor session may be resumed');
     const bindings = h.handle.service.readBindings().bricks['foundation'];
     assert.equal(bindings?.supervisor_session_id ?? null, null, 'no supervisor binding may be written');
-    const log = readFileSync(join(h.root, '.dsh-brick/events.jsonl'), 'utf8');
+    const log = readFileSync(join(h.root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8');
     const events = log.split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line) as { type?: string });
     assert.equal(
       events.filter((event) => event.type === 'supervisor.bound').length,
@@ -327,7 +327,7 @@ describe('g-018 ② — an unusable preset refuses before any session exists', (
   it('a project-configured unknown preset is refused the same way, naming the project knob', async () => {
     const h = await provisionedHarness({ agentPresets: new ComposingPresetRegistry() });
     try {
-      const file = join(h.root, '.dsh-brick/config.yaml');
+      const file = join(h.root, '.dsh-bricks/.dsh-brick/config.yaml');
       writeFileSync(file, readFileSync(file, 'utf8').replace(/default_agent_preset:.*$/m, 'default_agent_preset: nope'), 'utf8');
       const refused = assertRefused(await h.call('brick_bind_supervisor', { brick_id: 'foundation' }, MASTER), 'AGENT_PRESET_UNAVAILABLE');
       assert.equal(refused.details?.['source'], 'supervisor.default_agent_preset');
@@ -398,7 +398,7 @@ describe('g-018 ② — an unusable preset refuses before any session exists', (
       assert.equal((refused as BindPayload).code, 'AGENT_PRESET_UNAVAILABLE');
       // Refused *before* the artifact: an unusable preset must not leave a directive on disk for the
       // supervisor to pick up later (the same "no side effects on refusal" rule as the contract gate).
-      const directivesDir = join(h.root, '.dsh-brick/directives');
+      const directivesDir = join(h.root, '.dsh-bricks/.dsh-brick/directives');
       assert.deepEqual(existsSync(directivesDir) ? readdirSync(directivesDir) : [], [], 'no directive artifact may be written');
 
       // Restored: the resume path composes it exactly like a fresh bind.

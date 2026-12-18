@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { BricksError } from './errors.ts';
+import { defaultBrickPath } from './layout.ts';
 import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
 import type { Blueprint, Brick, BrickStatus, Contract } from './model.ts';
 import {
@@ -488,7 +489,7 @@ export function diagnoseBrickRepo(
   brick: Brick,
   lock: BricksLockFile | null = readBricksLock(rootDir),
 ): BrickGitDiagnostic {
-  const repoPath = brick.path ?? pathIn(rootDir, `${BRICKS_PATHS.bricks}/${brick.id}`);
+  const repoPath = brick.path ?? defaultBrickPath(brick.id);
   const absolute = resolve(rootDir, repoPath);
   const declaredCommit = declaredCommitOf(brick, lock).commit;
   const base: BrickGitDiagnostic = {

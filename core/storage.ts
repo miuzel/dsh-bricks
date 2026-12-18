@@ -60,31 +60,54 @@ import { writeStandaloneScripts } from './scripts.ts';
 
 export const BRICKS_DIR = '.dsh-brick';
 
+/**
+ * Metadata root (g-026): every control-plane file lives under `<project>/.dsh-bricks/`.
+ *
+ * `rootDir` is the **project root** — the content root that holds `contracts/`, `integration/`,
+ * `tests/`, `scripts/` and (through `brick.path`) the brick directories themselves. The metadata
+ * root is this single hidden directory, mirroring `.dsh-graph/`: `blueprint.yaml`, `bricks.lock.json`,
+ * `.gitignore` and the `.dsh-brick/` control plane (events, runtime, proposals, …) all live here, so
+ * enabling the plugin never scatters `blueprint.yaml` into an arbitrary project root.
+ */
+export const METADATA_DIR = '.dsh-bricks';
+
 export const BRICKS_PATHS = {
-  blueprint: 'blueprint.yaml',
-  lock: 'bricks.lock.json',
-  gitignore: '.gitignore',
-  readme: 'README.md',
+  // Metadata root relative to the project root. Every path below is repo-relative (relative to
+  // `rootDir`, the project root); metadata files carry the `.dsh-bricks/` prefix, content paths do not.
+  metadata: METADATA_DIR,
+  blueprint: `${METADATA_DIR}/blueprint.yaml`,
+  lock: `${METADATA_DIR}/bricks.lock.json`,
+  gitignore: `${METADATA_DIR}/.gitignore`,
+  readme: `${METADATA_DIR}/README.md`,
+  // Content root (project root) paths — deliverables that stay visible at the project root.
   contracts: 'contracts',
   mocks: 'mocks',
   integration: 'integration',
   tests: 'tests',
   scripts: 'scripts',
+  // Legacy container of the pre-g-026 layout (`<root>/bricks/<id>`). Kept as the name of the
+  // protected container so the write guard can still refuse writes into it, and as the name the
+  // migration recognises; new projects never create bricks under it.
   bricks: 'bricks',
-  control: BRICKS_DIR,
-  events: join(BRICKS_DIR, 'events.jsonl'),
-  config: join(BRICKS_DIR, 'config.yaml'),
-  layout: join(BRICKS_DIR, 'layout.json'),
-  nextSeq: join(BRICKS_DIR, 'next-seq.json'),
-  versions: join(BRICKS_DIR, 'versions'),
-  directives: join(BRICKS_DIR, 'directives'),
-  proposals: join(BRICKS_DIR, 'proposals'),
-  reports: join(BRICKS_DIR, 'reports'),
-  runtime: join(BRICKS_DIR, 'runtime'),
-  bindings: join(BRICKS_DIR, 'runtime', 'bindings.json'),
+  // Control plane (`<project>/.dsh-bricks/.dsh-brick/`): internal state, projects into metadata.
+  control: `${METADATA_DIR}/${BRICKS_DIR}`,
+  events: `${METADATA_DIR}/${BRICKS_DIR}/events.jsonl`,
+  config: `${METADATA_DIR}/${BRICKS_DIR}/config.yaml`,
+  layout: `${METADATA_DIR}/${BRICKS_DIR}/layout.json`,
+  nextSeq: `${METADATA_DIR}/${BRICKS_DIR}/next-seq.json`,
+  versions: `${METADATA_DIR}/${BRICKS_DIR}/versions`,
+  directives: `${METADATA_DIR}/${BRICKS_DIR}/directives`,
+  proposals: `${METADATA_DIR}/${BRICKS_DIR}/proposals`,
+  reports: `${METADATA_DIR}/${BRICKS_DIR}/reports`,
+  runtime: `${METADATA_DIR}/${BRICKS_DIR}/runtime`,
+  bindings: `${METADATA_DIR}/${BRICKS_DIR}/runtime/bindings.json`,
 } as const;
 
-/** Entries the root `.gitignore` must ignore (DESIGN.md §2.1). */
+/**
+ * Entries the metadata `.gitignore` (`.dsh-bricks/.gitignore`) must ignore: local sub-workspaces
+ * (any brick directory the blueprint declares) and runtime state. `[Bb]ricks/` covers the legacy
+ * container; runtime/reports paths are metadata-relative.
+ */
 export const DEFAULT_GITIGNORE_LINES: readonly string[] = [
   '# Managed by dsh-bricks — local sub-workspaces and runtime state are not part of the master repo.',
   'bricks/',
@@ -96,12 +119,108 @@ export function pathIn(rootDir: string, relativePath: string): string {
   return join(rootDir, relativePath);
 }
 
+// ---------------------------------------------------------------------------
+// g-026 layout: content root (project root) vs metadata root (`.dsh-bricks/`)
+// ---------------------------------------------------------------------------
+
+/** The metadata root of a project: `<projectRoot>/.dsh-bricks`. */
+export function metadataDir(projectRoot: string): string {
+  return join(resolve(projectRoot), METADATA_DIR);
+}
+
+/** The pre-g-026 metadata root: `<projectRoot>/.dsh-brick-project` (recognised by migration only). */
+export function legacyMetadataDir(projectRoot: string): string {
+  return join(resolve(projectRoot), LEGACY_METADATA_DIR);
+}
+
+/** Where the pre-g-026 metadata root used to live inside its project. */
+export const LEGACY_METADATA_DIR = '.dsh-brick-project';
+
+/**
+ * Resolve a read path, falling back to the pre-g-026 location when the new one is absent.
+ *
+ * Reads of an un-migrated project (state inspection, diagnosis, guarded operations before the
+ * explicit migration) must not be blinded by the rename: the legacy project kept everything under
+ * `<root>/.dsh-brick-project/` with `blueprint.yaml` at its top and `.dsh-brick/` beside it. The
+ * mapping is one-to-one: `blueprint.yaml` → `<legacy>/blueprint.yaml`, `bricks.lock.json` →
+ * `<legacy>/bricks.lock.json`, `.dsh-brick/<x>` → `<legacy>/.dsh-brick/<x>`. Content paths
+ * (`contracts/`, …) also fell under the legacy root. Writes never use this fallback: they are
+ * refused outright by {@link assertNotLegacyLayout} until the project has been migrated.
+ */
+export function legacyFallback(rootDir: string, repoRelPath: string): string {
+  const primary = pathIn(rootDir, repoRelPath);
+  if (existsSync(primary)) return primary;
+  if (!hasLegacyLayout(rootDir)) return primary;
+  const legacy = legacyMetadataDir(rootDir);
+  const rel = repoRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const mappings: readonly (readonly [string, string])[] = [
+    [`${METADATA_DIR}/`, ''],
+    [BRICKS_DIR + '/', `${BRICKS_DIR}/`],
+  ];
+  for (const [prefix, replacement] of mappings) {
+    if (rel === prefix.slice(0, -1)) return join(legacy, replacement);
+    if (rel.startsWith(prefix)) return join(legacy, replacement + rel.slice(prefix.length));
+  }
+  return join(legacy, rel);
+}
+
+/**
+ * Does this project still use the pre-g-026 layout (metadata+content mixed in `.dsh-brick-project`)?
+ *
+ * Detection is read-only. The legacy root is recognised when it exists *and* carries either the
+ * legacy blueprint or the metadata config, so an unrelated empty directory of the same name in a
+ * fresh project is not misread as a legacy project.
+ */
+export function hasLegacyLayout(projectRoot: string): boolean {
+  const legacy = legacyMetadataDir(projectRoot);
+  if (!existsSync(legacy)) return false;
+  return existsSync(join(legacy, 'blueprint.yaml')) || existsSync(join(legacy, BRICKS_DIR, 'config.yaml'));
+}
+
+/** Human-readable, actionable refusal for a read or write against an un-migrated legacy project. */
+export function legacyLayoutMessage(): string {
+  return (
+    `This project still uses the pre-g-026 layout (${LEGACY_METADATA_DIR}/). ` +
+    `Run migrateLegacyLayout() / the brick_migrate_layout tool before using the project: ` +
+    `brick directories move to the project root by blueprint layer, metadata moves to ` +
+    `${METADATA_DIR}/, and blueprint brick paths are rewritten.`
+  );
+}
+
+/**
+ * Refuse a write against a project that is still on the legacy layout.
+ *
+ * Reading the legacy layout is allowed (so a migration can inspect it and old assertions stay
+ * diagnosable); mutating it is not, because the new code would write `.dsh-bricks/` beside
+ * `.dsh-brick-project/` and split the project's truth in two.
+ */
+export function assertNotLegacyLayout(projectRoot: string, op: string): void {
+  if (hasLegacyLayout(projectRoot)) {
+    throw new BricksError('LEGACY_LAYOUT', legacyLayoutMessage(), {
+      op,
+      rootDir: resolve(projectRoot),
+      legacyRoot: legacyMetadataDir(projectRoot),
+      metadataRoot: metadataDir(projectRoot),
+    });
+  }
+}
+
+/**
+ * The legacy content root: where a pre-g-026 project kept `contracts/`, `scripts/`, … and its
+ * `bricks/<id>/` directories. Used by the migration to find source trees and by readers that must
+ * stay able to inspect an un-migrated project.
+ */
+export function legacyContentRoot(projectRoot: string): string {
+  return legacyMetadataDir(projectRoot);
+}
+
 /**
  * Lock directory serializing every blueprint read-modify-write (CAS, events, bindings, next-seq).
- * It lives next to the events log so that `events.ts` can derive the same path from either side.
+ * It lives in the control plane (`<project>/.dsh-bricks/.dsh-brick/.control.lock`), next to the
+ * events log so that `events.ts` can derive the same path from either side.
  */
 export function controlLockDir(rootDir: string): string {
-  return join(rootDir, BRICKS_DIR, '.control.lock');
+  return join(rootDir, BRICKS_PATHS.control, '.control.lock');
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +434,7 @@ export function serializeConfig(config: BricksConfig): string {
 }
 
 export function readConfig(rootDir: string): BricksConfig {
-  const file = pathIn(rootDir, BRICKS_PATHS.config);
+  const file = legacyFallback(rootDir, BRICKS_PATHS.config);
   if (!existsSync(file)) {
     throw new BricksError('INVALID_INPUT', `Missing project config "${BRICKS_PATHS.config}".`, { file });
   }
@@ -331,7 +450,7 @@ export function readConfig(rootDir: string): BricksConfig {
  * Throws `VALIDATION_FAILED` with the exact diagnostic list on any schema/topology violation.
  */
 export function readBlueprintYaml(rootDir: string): Blueprint {
-  const file = pathIn(rootDir, BRICKS_PATHS.blueprint);
+  const file = legacyFallback(rootDir, BRICKS_PATHS.blueprint);
   if (!existsSync(file)) {
     throw new BricksError('INVALID_INPUT', `Missing "${BRICKS_PATHS.blueprint}" in ${rootDir}.`, { file });
   }
@@ -480,9 +599,30 @@ const CONTROL_DIRS: readonly string[] = [
   BRICKS_PATHS.reports,
 ];
 
-function ensureGitignore(rootDir: string, created: string[]): void {
+/**
+ * Entries the metadata `.gitignore` must ignore for a given blueprint (g-026): the legacy flat
+ * container, the runtime/reports control-plane state, and **every brick directory the blueprint
+ * declares** (the sub-workspaces: each is its own git repository and must never land in the
+ * parent repo's diff). Built from the blueprint so a layered brick path (`L1-base/L1-…`) is
+ * ignored as reliably as the legacy `bricks/<id>`.
+ */
+export function desiredGitignoreEntries(blueprint: Blueprint): readonly string[] {
+  const entries: string[] = ['bricks/', '.dsh-brick/runtime/', '.dsh-brick/reports/'];
+  const seen = new Set(entries);
+  for (const brick of blueprint.bricks) {
+    const path = (brick.path ?? `${BRICKS_PATHS.bricks}/${brick.id}`).replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/g, '');
+    if (path.length === 0) continue;
+    const line = `${path}/`;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    entries.push(line);
+  }
+  return entries;
+}
+
+function ensureGitignore(rootDir: string, created: string[], blueprint: Blueprint): void {
   const file = pathIn(rootDir, BRICKS_PATHS.gitignore);
-  const required = DEFAULT_GITIGNORE_LINES.filter((l) => !l.startsWith('#'));
+  const required = desiredGitignoreEntries(blueprint);
   let existing = '';
   if (existsSync(file)) existing = readFileSync(file, 'utf8');
   const present = new Set(
@@ -493,18 +633,24 @@ function ensureGitignore(rootDir: string, created: string[]): void {
   );
   const missing = required.filter((l) => !present.has(l));
   if (missing.length === 0) return;
-  const prefix = existing.length === 0 ? DEFAULT_GITIGNORE_LINES.join('\n') : missing.join('\n');
-  const content = existing.length === 0 ? `${prefix}\n` : `${existing.replace(/\n*$/, '\n')}${missing.join('\n')}\n`;
+  // An empty/missing file gets the header + every line it needs (defaults and the blueprint-derived
+  // brick directories); an existing file only receives the lines it lacks.
+  const content =
+    existing.length === 0
+      ? `${DEFAULT_GITIGNORE_LINES.join('\n')}\n${missing.join('\n')}\n`
+      : `${existing.replace(/\n*$/, '\n')}${missing.join('\n')}\n`;
   atomicWriteFileSync(file, content);
   created.push(BRICKS_PATHS.gitignore);
 }
 
 /**
- * Initialize the two-layer directory layout (DESIGN.md §2.1).
+ * Initialize the two-layer directory layout (DESIGN.md §2.1, g-026).
  *
- * Creates: `blueprint.yaml`, `contracts/`, `integration/`, `tests/`, `scripts/`, `.gitignore`
- * (ignoring `bricks/`, `.dsh-brick/runtime/`, `.dsh-brick/reports/`), plus `.dsh-brick/config.yaml`,
- * `layout.json`, `events.jsonl`, `runtime/bindings.json`, `proposals/` and the control-plane dirs.
+ * Content root = the project root (`rootDir`): `contracts/`, `integration/`, `tests/`, `scripts/`.
+ * Metadata root = `<rootDir>/.dsh-bricks/` (aligned with `.dsh-graph/`): `blueprint.yaml`,
+ * `bricks.lock.json`, `.gitignore`, plus the `.dsh-brick/` control plane (`config.yaml`, `layout.json`,
+ * `events.jsonl`, `next-seq.json`, `runtime/bindings.json`, `proposals/`, `directives/`, `reports/`,
+ * `versions/`).
  *
  * `mocks/` is created **only** when at least one sibling declares `mock` (or `ensureMocksDir`).
  */
@@ -524,7 +670,7 @@ export function initStructure(options: InitStructureOptions): InitStructureResul
   const createdFiles: string[] = [];
 
   mkdirSync(rootDir, { recursive: true });
-  for (const dir of [...REQUIRED_TOP_DIRS, ...CONTROL_DIRS]) {
+  for (const dir of [BRICKS_PATHS.metadata, ...REQUIRED_TOP_DIRS, ...CONTROL_DIRS]) {
     const full = pathIn(rootDir, dir);
     if (!existsSync(full)) {
       mkdirSync(full, { recursive: true });
@@ -544,7 +690,18 @@ export function initStructure(options: InitStructureOptions): InitStructureResul
     }
   }
 
-  ensureGitignore(rootDir, createdFiles);
+  // g-026: never initialize the new layout on top of an un-migrated legacy project — that would
+  // leave two metadata roots and two copies of every blueprint. The explicit migration is the only
+  // way forward (and it never writes on refusal).
+  if (!existsSync(blueprintFile) && hasLegacyLayout(rootDir)) {
+    throw new BricksError('LEGACY_LAYOUT', legacyLayoutMessage(), {
+      rootDir,
+      legacyRoot: legacyMetadataDir(rootDir),
+      metadataRoot: metadataDir(rootDir),
+    });
+  }
+
+  ensureGitignore(rootDir, createdFiles, blueprint);
 
   // Standalone verify/integrate scripts (DESIGN.md §8.1): generated once, then left alone — they are
   // committed project assets a human may edit, not regenerated output.
@@ -1123,6 +1280,9 @@ export interface WriteBlueprintResult {
  */
 export function writeBlueprint(options: WriteBlueprintOptions): WriteBlueprintResult {
   const rootDir = resolve(options.rootDir);
+  // g-026: a write against an un-migrated legacy project is refused (zero side effects) before the
+  // lock or any directory is created — otherwise `.dsh-bricks/` would appear beside the legacy root.
+  assertNotLegacyLayout(rootDir, 'writeBlueprint');
   return withLock({ dir: controlLockDir(rootDir) }, () => writeBlueprintLocked(rootDir, options));
 }
 
@@ -1962,7 +2122,9 @@ export interface BindingsFile {
 }
 
 export function readBindings(rootDir: string): BindingsFile {
-  const file = pathIn(rootDir, BRICKS_PATHS.bindings);
+  // Reads tolerate the pre-g-026 location (so the plugin can still find a bound session while a
+  // project awaits migration); writes below are refused until the project is migrated.
+  const file = legacyFallback(rootDir, BRICKS_PATHS.bindings);
   if (!existsSync(file)) return { master_session_id: null, bricks: {} };
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<BindingsFile>;
@@ -1980,16 +2142,19 @@ export function readBindings(rootDir: string): BindingsFile {
  * Callers already holding the lock must use {@link writeBindingsLocked}.
  */
 export function writeBindings(rootDir: string, bindings: BindingsFile): void {
+  assertNotLegacyLayout(rootDir, 'writeBindings');
   withLock({ dir: controlLockDir(rootDir) }, () => writeBindingsLocked(rootDir, bindings));
 }
 
 /** Lock-free `bindings.json` write; only for callers that already hold the control-plane lock. */
 export function writeBindingsLocked(rootDir: string, bindings: BindingsFile): void {
+  assertNotLegacyLayout(rootDir, 'writeBindingsLocked');
   atomicWriteFileSync(pathIn(rootDir, BRICKS_PATHS.bindings), `${JSON.stringify(bindings, null, 2)}\n`);
 }
 
 /** Atomically bump the `prop-NNNN` allocator; callers must already hold the control-plane lock. */
 export function bumpNextSeqLocked(rootDir: string, next: NextSeqState): void {
+  assertNotLegacyLayout(rootDir, 'bumpNextSeqLocked');
   atomicWriteFileSync(pathIn(rootDir, BRICKS_PATHS.nextSeq), `${JSON.stringify(next, null, 2)}\n`);
 }
 

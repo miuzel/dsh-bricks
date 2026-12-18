@@ -43,6 +43,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { URL } from 'node:url';
 
 import { BricksError } from './errors.ts';
+import { defaultBrickPath } from './layout.ts';
 import { appendNextEvents, type Actor } from './events.ts';
 import { diagnoseBrickRepo, readBricksLock, resolveSpecPath, computeSpecHash, normalizeHash } from './sync.ts';
 import {
@@ -1766,7 +1767,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
       const finalAbs = resolveInside(rootDir, mountTo, `brick "${brick.id}".delivery.mount_to`);
       const sourceDir =
         brick.kind === 'local'
-          ? resolveInside(rootDir, brick.path ?? `${BRICKS_PATHS.bricks}/${brick.id}`, `brick "${brick.id}".path`)
+          ? resolveInside(rootDir, brick.path ?? defaultBrickPath(brick.id), `brick "${brick.id}".path`)
           : finalAbs; // external-published bricks are already materialized at mount_to
 
       let result: ExtractResult;

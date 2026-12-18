@@ -24,7 +24,7 @@ const SKIP_NO_GIT = !gitAvailable() ? 'git unavailable' : false;
 
 /** The events log as an array of typed records (for "no event was appended" assertions). */
 function eventsOf(root: string): { type: string }[] {
-  const file = join(root, '.dsh-brick/events.jsonl');
+  const file = join(root, '.dsh-bricks/.dsh-brick/events.jsonl');
   if (!existsSync(file)) return [];
   return readEvents({ file }) as unknown as { type: string }[];
 }
@@ -37,7 +37,7 @@ function eventsOf(root: string): { type: string }[] {
  * event or staging residue appears — not that the file is absent.
  */
 function assertNoSideEffects(root: string, label: string, lockBefore?: string): void {
-  const lockNow = existsSync(join(root, 'bricks.lock.json')) ? readFileSync(join(root, 'bricks.lock.json'), 'utf8') : null;
+  const lockNow = existsSync(join(root, '.dsh-bricks/bricks.lock.json')) ? readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8') : null;
   if (lockBefore === undefined) {
     assert.equal(lockNow, null, `${label}: bricks.lock.json must not be written`);
   } else {
@@ -51,14 +51,14 @@ function assertNoSideEffects(root: string, label: string, lockBefore?: string): 
   const types = eventsOf(root).map((e) => e.type);
   assert.equal(types.includes('integration.executed'), false, `${label}: no integration.executed event may be written`);
   assert.equal(
-    existsSync(join(root, '.dsh-brick/runtime/integration-staging')),
+    existsSync(join(root, '.dsh-bricks/.dsh-brick/runtime/integration-staging')),
     false,
     `${label}: staging dir must be cleaned up`,
   );
   // N1: the contract/mock gate runs *before* anything is mounted, so a refused integration must
   // not leave a diagnostics report behind either. `verifyContracts({writeReport:'on-success'})` is
   // what enforces this; before the fix the gate wrote `verify-contracts-*.json` on every refusal.
-  const reportsDir = join(root, '.dsh-brick/reports');
+  const reportsDir = join(root, '.dsh-bricks/.dsh-brick/reports');
   const reports = existsSync(reportsDir) ? readdirSync(reportsDir) : [];
   assert.deepEqual(
     reports.filter((name) => name.startsWith('verify-contracts-')),
@@ -74,7 +74,7 @@ function assertNoSideEffects(root: string, label: string, lockBefore?: string): 
 
 /** Snapshot the lock before a rejected run, for {@link assertNoSideEffects}. */
 function lockSnapshot(root: string): string {
-  return readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+  return readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8');
 }
 
 /**
@@ -96,7 +96,7 @@ function validProject(options: { scenario?: 'no-siblings' | 'mockless' | 'with-m
     'ledger-cli': git(join(root, 'bricks/ledger-cli'), ['rev-parse', 'HEAD']).trim(),
   };
   writeFileSync(
-    join(root, 'bricks.lock.json'),
+    join(root, '.dsh-bricks/bricks.lock.json'),
     `${JSON.stringify({ schema_version: 1, bricks: Object.fromEntries(Object.entries(commits).map(([id, commit]) => [id, { commit }])) }, null, 2)}\n`,
   );
   return { root, blueprint: readBlueprintYaml(root), commits, lockBaseline: lockSnapshot(root) };
@@ -325,9 +325,9 @@ describe('core/integrate: gate — mock leakage in production artifacts', { skip
     git(join(root, 'bricks/ledger-engine'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'leak']);
     // Re-lock so the HEAD gate does not fire first: we want the leak gate to be the one under test.
     const head = git(join(root, 'bricks/ledger-engine'), ['rev-parse', 'HEAD']).trim();
-    const lock = readJson(root, 'bricks.lock.json') as { bricks: Record<string, { commit: string }> };
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as { bricks: Record<string, { commit: string }> };
     lock.bricks['ledger-engine']!.commit = head;
-    writeFileSync(join(root, 'bricks.lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
+    writeFileSync(join(root, '.dsh-bricks/bricks.lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
     const lockBeforeRun = lockSnapshot(root);
 
     const result = await integrate({ rootDir: root });
@@ -370,15 +370,15 @@ describe('core/integrate: gate — read-only evaluator', { skip: SKIP_NO_GIT }, 
   it('reports every problem at once and writes nothing', () => {
     const { root } = validProject();
     writeFileSync(join(root, 'bricks/money-core/dirty.txt'), 'x\n');
-    const before = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
+    const before = readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8');
     const failures = evaluateIntegrationGates({
       rootDir: root,
       blueprint: readBlueprintYaml(root),
       release: true,
     });
     assert.ok(failures.some((f) => f.code === 'SUBREPO_DIRTY'));
-    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), before);
-    assert.equal(exists(root, 'bricks.lock.json'), true, 'the pre-existing lock is untouched (not rewritten)');
+    assert.equal(readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8'), before);
+    assert.equal(exists(root, '.dsh-bricks/bricks.lock.json'), true, 'the pre-existing lock is untouched (not rewritten)');
   });
 });
 
@@ -388,7 +388,7 @@ describe('core/integrate: sibling optionality', { skip: SKIP_NO_GIT }, () => {
     const result = await integrate({ rootDir: root });
     assert.equal(result.ok, true, JSON.stringify(result.failures));
     assert.equal(result.verify?.mocks.length, 0);
-    const lock = readJson(root, 'bricks.lock.json') as { siblings: Record<string, unknown> };
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as { siblings: Record<string, unknown> };
     assert.deepEqual(lock.siblings, {});
   });
 
@@ -396,7 +396,7 @@ describe('core/integrate: sibling optionality', { skip: SKIP_NO_GIT }, () => {
     const { root } = validProject({ scenario: 'mockless' });
     const result = await integrate({ rootDir: root });
     assert.equal(result.ok, true, JSON.stringify(result.failures));
-    const lock = readJson(root, 'bricks.lock.json') as {
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as {
       siblings: Record<string, { mock_strategy: string | null; mock_sha256: string | null }>;
     };
     assert.equal(lock.siblings['fx-gateway']!.mock_strategy, null);

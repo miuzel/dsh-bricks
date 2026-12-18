@@ -38,7 +38,7 @@ export interface LockOwner {
 }
 
 export interface LockOptions {
-  /** Lock directory (created atomically). Usually `<rootDir>/.dsh-brick/.control.lock`. */
+  /** Lock directory (created atomically). Usually `<rootDir>/.dsh-bricks/.dsh-brick/.control.lock`. */
   readonly dir: string;
   /** Give up (throw `LOCK_TIMEOUT`) after this long. */
   readonly timeoutMs?: number | undefined;

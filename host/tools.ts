@@ -77,6 +77,7 @@ export const MASTER_TOOL_NAMES = [
   'brick_pack',
   'brick_publish',
   'brick_import_brick',
+  'brick_migrate_layout',
 ] as const;
 
 export type MasterToolName = (typeof MASTER_TOOL_NAMES)[number];
@@ -368,13 +369,10 @@ export function parseBrick(raw: unknown): Brick {
     ...(typeof r['description'] === 'string' ? { description: r['description'] } : {}),
     layer: strOf(r, 'layer', 'brick'),
     kind: (typeof r['kind'] === 'string' ? r['kind'] : 'local') as Brick['kind'],
-    // Local bricks require a `path`; default it to the conventional sub-workspace location so the
-    // model cannot omit it and the engine's own validation stays the single source of truth.
-    ...(typeof r['path'] === 'string'
-      ? { path: r['path'] }
-      : typeof r['id'] === 'string'
-        ? { path: `bricks/${r['id']}` }
-        : {}),
+    // g-026: a brick whose `path` is omitted gets the layered path derived from the blueprint
+    // (`L1-base/L1-1-db/database-service`, see `withDerivedLayoutPath`), never the legacy flat
+    // `bricks/<id>`. An explicit path is always honoured verbatim.
+    ...(typeof r['path'] === 'string' ? { path: r['path'] } : {}),
     ...(typeof r['repo'] === 'string' ? { repo: r['repo'] } : {}),
     ...(source !== undefined
       ? {
@@ -487,8 +485,10 @@ function toolSpecs(): readonly ToolSpec[] {
     {
       name: 'brick_init',
       description:
-        'Initialize the brick master repo: blueprint.yaml, contracts/, integration/, tests/, scripts/, ' +
-        '.gitignore and .dsh-brick/. `mocks/` is created only when a sibling declares a mock (siblings are optional).',
+        'Initialize the brick project: contracts/, integration/, tests/, scripts/ at the project root and the metadata ' +
+        'root .dsh-bricks/ (blueprint.yaml, bricks.lock.json, .gitignore, .dsh-brick/). `mocks/` is created only when ' +
+        'a sibling declares a mock (siblings are optional). Refused on an un-migrated .dsh-brick-project/ project ' +
+        '(use brick_migrate_layout).',
       parameters: {
         type: 'object',
         properties: {
@@ -511,7 +511,7 @@ function toolSpecs(): readonly ToolSpec[] {
     {
       name: 'brick_claim_master',
       description:
-        'Bind the current session as this repo\'s Brick Master (.dsh-brick/runtime/bindings.json). ' +
+        'Bind the current session as this repo\'s Brick Master (.dsh-bricks/.dsh-brick/runtime/bindings.json). ' +
         'The out-of-bounds write guard and the situational prompt activate for this session only. ' +
         'Only the first claim is takeable; a repo that already has a (still bound) Master refuses ' +
         'a claim from any other session — a superseded Master must not be silently replaced.',
@@ -765,8 +765,8 @@ function toolSpecs(): readonly ToolSpec[] {
     {
       name: 'brick_provision_workspace',
       description:
-        'Create bricks/<id>/ as a real independent git repository, write brick.yaml, and register it with DSH ' +
-        'workspaceRegistry as a nested workspace.',
+        'Create the brick\'s directory (its blueprint path, derived by layer when omitted) as a real independent ' +
+        'git repository at the project root, write brick.yaml, and register it with DSH workspaceRegistry as a nested workspace.',
       parameters: {
         type: 'object',
         properties: { brick_id: str },
@@ -779,10 +779,10 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_relocate_workspace',
       description:
         'Move a brick\'s directory and record the new brick.path in blueprint.yaml. The directory is moved as one ' +
-        'unit (its git repository, untracked files and anything else inside it travel unchanged); the project-root ' +
-        '.dsh-brick/ control plane is never touched. Omit target_path to (re)derive the default layered layout path ' +
-        '(L1-base/L1-1-db/database-service). Refused with no side effects when the target exists, either path is ' +
-        'outside the repo or inside .dsh-brick/, or the target is inside the source.',
+        'unit (its git repository, untracked files and anything else inside it travel unchanged); the metadata root ' +
+        '.dsh-bricks/ (and its .dsh-brick/ control plane) is never touched. Omit target_path to (re)derive the default ' +
+        'layered layout path (L1-base/L1-1-db/database-service). Refused with no side effects when the target exists, ' +
+        'either path is outside the repo or inside the metadata root, or the target is inside the source.',
       parameters: {
         type: 'object',
         properties: { brick_id: str, target_path: str },
@@ -811,7 +811,7 @@ function toolSpecs(): readonly ToolSpec[] {
     {
       name: 'brick_dispatch_directive',
       description:
-        'Write .dsh-brick/directives/dir-XXXX.md (contract snapshot, sibling mock wiring, acceptance checklist) and wake ' +
+        'Write .dsh-bricks/.dsh-brick/directives/dir-XXXX.md (contract snapshot, sibling mock wiring, acceptance checklist) and wake ' +
         'the supervisor once via agent followup. Refused while any related contract is not frozen.',
       parameters: {
         type: 'object',
@@ -845,7 +845,7 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_verify_contracts',
       description:
         'Run contract and sibling-mock verification commands (mode "mock" is self-contained and the default; "live" probes ' +
-        'real endpoints). Reports land in .dsh-brick/reports/.',
+        'real endpoints). Reports land in .dsh-bricks/.dsh-brick/reports/.',
       parameters: {
         type: 'object',
         properties: {
@@ -882,7 +882,7 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_pack',
       description:
         'Package one brick into a deterministic .brick.tgz (brick.yaml + contracts/ + payload/ + BRICK_GUIDE.md + ' +
-        'SHA256SUMS) under .dsh-brick/packages/. Local artifact only: nothing is published and the blueprint is unchanged.',
+        'SHA256SUMS) under .dsh-bricks/.dsh-brick/packages/. Local artifact only: nothing is published and the blueprint is unchanged.',
       parameters: {
         type: 'object',
         properties: { brick_id: str, build: bool },
@@ -939,6 +939,29 @@ function toolSpecs(): readonly ToolSpec[] {
           ...(args.string('integrity') !== undefined ? { integrity: args.string('integrity')! } : {}),
           ...(status === 'proposed' || status === 'active' || status === 'published' ? { initialStatus: status } : {}),
         });
+      },
+    },
+    {
+      name: 'brick_migrate_layout',
+      description:
+        'Migrate a pre-g-026 project from .dsh-brick-project/ (flat bricks/<id>) to the split layout: brick ' +
+        'directories at the project root by blueprint layer, metadata in .dsh-bricks/, blueprint brick.path ' +
+        'rewritten. Idempotent; backs up the legacy root first; refuses without side effects on conflict.',
+      parameters: { type: 'object', properties: {}, required: [] },
+      run: (_args, exec, _deps, call) => {
+        const result = call.service.migrateLegacyLayout(actorFor(exec));
+        return {
+          migrated: result.migrated,
+          legacyRemoved: result.legacyRemoved,
+          backupDir: result.backupDir,
+          warnings: result.warnings,
+          plan: {
+            metadataEntries: result.plan.metadataEntries,
+            contentEntries: result.plan.contentEntries,
+            brickMoves: result.plan.brickMoves,
+            rewrittenPaths: result.plan.rewrittenPaths,
+          },
+        };
       },
     },
   ];

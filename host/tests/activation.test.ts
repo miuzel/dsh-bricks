@@ -82,7 +82,7 @@ describe('§A — a session that never loaded dsh-bricks-master sees no brick_* 
       assert.deepEqual(
         [...h.registry.namesFor(unloaded)].sort(),
         [...MASTER_TOOL_NAMES].sort(),
-        'an activated session gets exactly the 23 documented tools',
+        'an activated session gets exactly the 24 documented tools',
       );
       assert.deepEqual([...h.tools.namesIn('agent:curious-session')].sort(), [...MASTER_TOOL_NAMES].sort());
     } finally {
@@ -159,8 +159,8 @@ describe('§A — a session that never loaded dsh-bricks-master sees no brick_* 
 // ===========================================================================
 
 describe('§A — Master-only vs supervisor-usable tiers', () => {
-  it('splits the 23-tool catalogue into 19 Master-only + 4 read-only with no overlap and no gap', () => {
-    assert.equal(MASTER_ONLY_TOOL_NAMES.length, 19);
+  it('splits the 24-tool catalogue into 20 Master-only + 4 read-only with no overlap and no gap', () => {
+    assert.equal(MASTER_ONLY_TOOL_NAMES.length, 20);
     assert.equal(SUPERVISOR_READ_ONLY_TOOL_NAMES.length, 4);
     assert.equal(MASTER_ONLY_TOOL_NAMES.length + SUPERVISOR_READ_ONLY_TOOL_NAMES.length, MASTER_TOOL_NAMES.length);
 
@@ -229,21 +229,22 @@ describe('defect D — the root follows the operation workspace, never the proce
       const agentB = agentIn(wsB, 'session-b');
 
       // Same process, same plugin instance: the resolved roots differ because the sessions do.
-      assert.equal(h.handle.roots.forSession(agentA, 'test').rootDir, join(canonicalize(wsA), '.dsh-brick-project'));
-      assert.equal(h.handle.roots.forSession(agentB, 'test').rootDir, join(canonicalize(wsB), '.dsh-brick-project'));
+      // g-026: the project root is the workspace itself; metadata is `<workspace>/.dsh-bricks/`.
+      assert.equal(h.handle.roots.forSession(agentA, 'test').rootDir, canonicalize(wsA));
+      assert.equal(h.handle.roots.forSession(agentB, 'test').rootDir, canonicalize(wsB));
       assert.notEqual(h.handle.roots.forSession(agentA, 'test').rootDir, h.handle.roots.forSession(agentB, 'test').rootDir);
 
       // Each repo is its own service, so revisions and event logs cannot mix.
       const serviceA = h.handle.services.get(h.handle.roots.forSession(agentA, 'test').rootDir);
       const serviceB = h.handle.services.get(h.handle.roots.forSession(agentB, 'test').rootDir);
       assert.notEqual(serviceA, serviceB);
-      assert.equal(serviceA.rootDir, join(canonicalize(wsA), '.dsh-brick-project'));
-      assert.equal(serviceB.rootDir, join(canonicalize(wsB), '.dsh-brick-project'));
+      assert.equal(serviceA.rootDir, canonicalize(wsA));
+      assert.equal(serviceB.rootDir, canonicalize(wsB));
 
       // Initializing A must not create anything under B.
       await serviceA.init({ blueprint: blueprintFixture(), actor: { kind: 'master' } });
-      assert.equal(existsSync(join(wsA, '.dsh-brick-project', 'blueprint.yaml')), true);
-      assert.equal(existsSync(join(wsB, '.dsh-brick-project')), false, 'workspace B must be untouched');
+      assert.equal(existsSync(join(wsA, '.dsh-bricks', 'blueprint.yaml')), true);
+      assert.equal(existsSync(join(wsB, '.dsh-bricks')), false, 'workspace B must be untouched');
       assert.equal(serviceA.initialized, true);
       assert.equal(serviceB.initialized, false);
     } finally {
@@ -286,11 +287,11 @@ describe('defect D — the root follows the operation workspace, never the proce
         !resolved.rootDir.startsWith(join(canonicalize(process.cwd()), '.dsh-brick-project')),
         `root ${resolved.rootDir} must not be derived from process.cwd() (${process.cwd()})`,
       );
-      assert.equal(resolved.rootDir, join(canonicalize(elsewhere), '.dsh-brick-project'));
+      assert.equal(resolved.rootDir, canonicalize(elsewhere));
 
       // And with no workspace at all the answer is an error, never a cwd-derived path.
       assert.throws(() => h.handle.roots.forSession(undefined, 'test'), /HOST_WORKSPACE_UNRESOLVED|cannot resolve/i);
-      assert.equal(rootUnderWorkspace(process.cwd(), {}, 'session-cwd')?.rootDir.startsWith(canonicalize(process.cwd())), true,
+      assert.equal(rootUnderWorkspace(process.cwd(), {}, 'session-cwd')?.rootDir, canonicalize(process.cwd()),
         'sanity: an *explicit* workspace equal to cwd is still honoured — the ban is on the implicit fallback');
       assert.equal(rootUnderWorkspace(undefined, {}, 'session-cwd'), null, 'an absent workspace resolves to null, not cwd');
       assert.equal(rootUnderWorkspace('relative/workspace', {}, 'session-cwd'), null, 'a relative workspace is refused, not resolved');
@@ -323,15 +324,16 @@ describe('defect D — the root follows the operation workspace, never the proce
 // ===========================================================================
 
 describe('§C — nothing is created before an explicit brick_init', () => {
-  it('applying the plugin into a workspace creates no .dsh-brick-project, and GET /state degrades honestly', async () => {
+  it('applying the plugin into a workspace creates no .dsh-bricks, and GET /state degrades honestly', async () => {
     const h = createHarness({ perWorkspaceRoot: true });
     try {
       const workspace = tempDir('lazy-ws-');
-      const root = join(workspace, '.dsh-brick-project');
+      // g-026: the project root is the workspace; only the metadata root `<ws>/.dsh-bricks/` is created.
+      const metadata = join(workspace, '.dsh-bricks');
 
       // Merely resolving a session's root must not touch the disk.
       h.handle.roots.forSession(h.agentInWorkspace('lazy', workspace), 'test');
-      assert.equal(existsSync(root), false, 'resolving a root must not create it');
+      assert.equal(existsSync(metadata), false, 'resolving a root must not create the metadata root');
 
       // Reading state for an uninitialized workspace answers "not initialized" instead of mkdir.
       const response = await h.webServer.request(
@@ -342,7 +344,7 @@ describe('§C — nothing is created before an explicit brick_init', () => {
       const state = response.json<{ initialized: boolean; blueprint: unknown }>();
       assert.equal(state.initialized, false);
       assert.equal(state.blueprint, null);
-      assert.equal(existsSync(root), false, 'GET /state must not create the repo directory');
+      assert.equal(existsSync(metadata), false, 'GET /state must not create the metadata root');
 
       // Only an explicit init creates it.
       const created = (await h.callAs('lazy', 'brick_init', { blueprint: blueprintFixture() })) as {
@@ -351,7 +353,8 @@ describe('§C — nothing is created before an explicit brick_init', () => {
       };
       assert.notEqual(created.ok, false, 'brick_init must not be refused');
       assert.ok(Array.isArray(created.createdDirs), `brick_init returned ${JSON.stringify(created).slice(0, 200)}`);
-      assert.equal(existsSync(join(root, 'blueprint.yaml')), true);
+      assert.equal(existsSync(join(metadata, 'blueprint.yaml')), true);
+      assert.equal(existsSync(join(workspace, '.dsh-brick-project')), false, 'no legacy hidden root is created');
     } finally {
       h.dispose();
     }
@@ -405,13 +408,14 @@ describe('write guard — decided per repo, not per plugin instance', () => {
     const h = createHarness({ perWorkspaceRoot: true });
     try {
       const workspace = tempDir('guard-ws-');
-      const root = join(workspace, '.dsh-brick-project');
+      // g-026: the project root is the workspace itself.
+      const root = canonicalize(workspace);
       mkdirSync(workspace, { recursive: true });
 
       h.agentInWorkspace('guard-master', workspace);
       await h.callAs('guard-master', 'brick_init', { blueprint: blueprintFixture() });
       await h.callAs('guard-master', 'brick_claim_master');
-      assert.ok(existsSync(join(root, 'blueprint.yaml')));
+      assert.ok(existsSync(join(root, '.dsh-bricks', 'blueprint.yaml')));
 
       const service = h.handle.services.get(root);
       assert.equal(service.readBindings().master_session_id, 'guard-master');
@@ -426,13 +430,15 @@ describe('write guard — decided per repo, not per plugin instance', () => {
 // ===========================================================================
 
 describe('§C — applying the plugin leaves no repo in the server process cwd', () => {
-  it('creates no .dsh-brick-project under process.cwd() when no workspace is known', async () => {
+  it('creates no .dsh-bricks or .dsh-brick-project under process.cwd() when no workspace is known', async () => {
     // The reported defect: the plugin resolved `resolve(process.cwd(), '.dsh-brick-project')` at load
     // time, so merely *enabling* it littered the server's own directory. Assert on the filesystem, not
     // on source text: a behavioural check is what actually stops this coming back.
     const before = process.cwd();
-    const stray = join(before, '.dsh-brick-project');
+    const stray = join(before, '.dsh-bricks');
+    const strayLegacy = join(before, '.dsh-brick-project');
     const existedBefore = existsSync(stray);
+    const existedBeforeLegacy = existsSync(strayLegacy);
 
     const h = createHarness({ perWorkspaceRoot: true });
     try {
@@ -452,7 +458,12 @@ describe('§C — applying the plugin leaves no repo in the server process cwd',
       existedBefore,
       existedBefore
         ? 'a pre-existing repo in cwd must be left alone'
-        : 'the plugin must never create .dsh-brick-project inside the server process cwd',
+        : 'the plugin must never create .dsh-bricks inside the server process cwd',
+    );
+    assert.equal(
+      existsSync(strayLegacy),
+      existedBeforeLegacy,
+      'the plugin must never create .dsh-brick-project inside the server process cwd',
     );
   });
 });

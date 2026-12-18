@@ -21,6 +21,7 @@ import { appendNextEvents, currentRevisionForSideEvent, lastEventSeq, readEvents
 import { withLock } from './lock.ts';
 import { POST_SCAFFOLD_BRICK_STATUSES } from './machine.ts';
 import type { Blueprint, BrickStatus } from './model.ts';
+import { defaultBrickPath } from './layout.ts';
 import {
   BRICKS_PATHS,
   assertUserActor,
@@ -202,7 +203,7 @@ export interface WriteGuardPolicy {
   readonly allowedGlobs?: readonly string[];
 }
 
-/** Load the write-guard policy from `.dsh-brick/config.yaml` (fails closed when missing). */
+/** Load the write-guard policy from `.dsh-bricks/.dsh-brick/config.yaml` (fails closed when missing). */
 export function readWriteGuardPolicy(rootDir: string): WriteGuardPolicy {
   const file = pathIn(rootDir, BRICKS_PATHS.config);
   if (!existsSync(file)) {
@@ -265,7 +266,11 @@ function declaredBrickOwning(
   const candidate = relativePath.replace(/\\/g, '/').replace(/\/+$/g, '');
   let best: { id: string; dir: string } | null = null;
   for (const brick of blueprint.bricks) {
-    const dir = (brick.path ?? `${BRICKS_PATHS.bricks}/${brick.id}`).replace(/\\/g, '/').replace(/\/+$/g, '');
+    // g-026: the brick's declared path lives at the project root (`L1-base/...`), and the legacy
+    // `bricks/<id>` container is gone from new projects. A blueprint whose bricks were moved to the
+    // layered layout no longer has its source tree under `bricks/` — the paths that do are the
+    // conservative case, not the normal one.
+    const dir = (brick.path ?? defaultBrickPath(brick.id)).replace(/\\/g, '/').replace(/\/+$/g, '');
     if (dir.length === 0) continue;
     if (candidate !== dir && !candidate.startsWith(`${dir}/`)) continue;
     if (best === null || dir.length > best.dir.length) best = { id: brick.id, dir };
@@ -354,6 +359,8 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
   // (3) A brick's own directory protection.
   const owner = declaredBrickOwning(blueprint, relativePath);
   const segments = relativePath.split('/').filter((s) => s.length > 0);
+  // g-026: a path under the legacy `bricks/` container that no declared brick owns is still
+  // treated as a brick path ("undeclared brick" conservative case).
   const underLegacyContainer = segments[0] === BRICKS_PATHS.bricks;
   if (owner !== null || underLegacyContainer) {
     const brickId = owner?.id ?? (segments.length >= 2 ? segments[1]! : null);
@@ -364,7 +371,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
       const binding = input.bindings?.bricks[brickId];
       const unlockedUntil = normalizeUnlockUntil(binding?.write_guard_unlocked_until, now);
       // The directory this brick actually occupies — used only for the human-readable message.
-      const brickDir = owner?.dir ?? `${BRICKS_PATHS.bricks}/${brickId}`;
+      const brickDir = owner?.dir ?? defaultBrickPath(brickId);
 
       // Unknown brick (not in blueprint) => conservative: treat as guarded, since it is
       // exactly the "scaffolded or later" shape and we cannot prove otherwise.
@@ -386,7 +393,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
         }
         const message =
           status === null
-            ? `Refused: "bricks/${brickId}/**" belongs to an undeclared brick and is treated as guarded.`
+            ? `Refused: "${brickDir}/**" belongs to an undeclared brick and is treated as guarded.`
             : `Refused: brick "${brickId}" is "${status}"; the Master must not write its source tree ("${brickDir}/**").`;
         return {
           ...base,
@@ -411,7 +418,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
         guidance: null,
       };
     }
-    // `bricks/` itself (e.g. creating the parent dir) is allowed.
+    // `bricks/` itself (e.g. creating the legacy container) is allowed.
     return {
       ...base,
       allowed: true,

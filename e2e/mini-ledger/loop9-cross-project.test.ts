@@ -66,7 +66,7 @@ function producerBlueprint() {
         title: 'Money Core',
         layer: 'foundation',
         kind: 'local' as const,
-        path: 'bricks/money-core',
+        path: 'L0-l0-foundation-money/L0-1-l0-foundation-money-money-core',
         version: '1.0.0',
         status: 'ready' as const,
         delivery: { mode: 'git-archive' as const, mount_to: 'integration/vendor/money-core' },
@@ -140,7 +140,7 @@ function consumerBlueprint() {
         title: 'Reports Engine',
         layer: 'core',
         kind: 'local' as const,
-        path: 'bricks/ledger-engine',
+        path: 'L1-l1-core/L1-1-l1-core-reports-engine',
         version: '0.1.0',
         status: 'ready' as const,
         delivery: {
@@ -204,10 +204,10 @@ interface Booted {
 
 /** Point a project's `registry.local_dir` at the isolated registry — as a user would in config.yaml. */
 function useRegistry(host: E2EHost, registry: string): void {
-  const configPath = join(host.root, '.dsh-brick/config.yaml');
+  const configPath = join(host.root, '.dsh-bricks/.dsh-brick/config.yaml');
   const text = readFileSync(configPath, 'utf8');
   writeFileSync(configPath, text.replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
-  assert.equal(readText(host.root, '.dsh-brick/config.yaml').includes(registry), true);
+  assert.equal(readText(host.root, '.dsh-bricks/.dsh-brick/config.yaml').includes(registry), true);
 }
 
 async function bootProducer(): Promise<Booted> {
@@ -225,7 +225,7 @@ async function bootProducer(): Promise<Booted> {
   await host.call(MASTER, 'brick_claim_master');
   useRegistry(host, registry);
 
-  initRepo(join(host.root, 'bricks/money-core'), MONEY_CORE_FILES);
+  initRepo(join(host.root, 'L0-l0-foundation-money/L0-1-l0-foundation-money-money-core'), MONEY_CORE_FILES);
   const frozen = asRecord(
     await host.call(MASTER, 'brick_freeze_contract', {
       contract_id: 'money-core/money',
@@ -247,7 +247,7 @@ async function bootConsumer(registry: string): Promise<E2EHost> {
   await host.call(MASTER, 'brick_claim_master');
   useRegistry(host, registry);
 
-  initRepo(join(host.root, 'bricks/ledger-engine'), CONSUMER_BRICK_FILES);
+  initRepo(join(host.root, 'L1-l1-core/L1-1-l1-core-reports-engine'), CONSUMER_BRICK_FILES);
   await host.call(MASTER, 'brick_freeze_contract', {
     contract_id: 'ledger-engine/report',
     base_revision: host.handle.service.readBlueprint().revision,
@@ -378,15 +378,15 @@ describe('loop 9 — cross-project reuse (pack → approve → publish → impor
       // The consumer's lock records the IMPORTED artifact hash, not a local commit.
       const lock = readJson<{ bricks: Record<string, { artifact_sha256: string; commit: string | null }> }>(
         consumerHost.root,
-        'bricks.lock.json',
+        '.dsh-bricks/bricks.lock.json',
       );
       assert.match(lock.bricks['money-core']!.artifact_sha256, /^sha256:[0-9a-f]{64}$/);
-      assert.equal(lock.bricks['ledger-engine']!.commit, git(join(consumerHost.root, 'bricks/ledger-engine'), ['rev-parse', 'HEAD']).trim());
+      assert.equal(lock.bricks['ledger-engine']!.commit, git(join(consumerHost.root, 'L1-l1-core/L1-1-l1-core-reports-engine'), ['rev-parse', 'HEAD']).trim());
 
       // ---- 8. the log tells the whole story -------------------------------------------------
-      const producerEvents = readEvents({ file: join(producerHost.root, '.dsh-brick/events.jsonl') });
+      const producerEvents = readEvents({ file: join(producerHost.root, '.dsh-bricks/.dsh-brick/events.jsonl') });
       assert.equal(producerEvents.filter((e) => e.type === 'brick.published').length, 1);
-      const consumerEvents = readEvents({ file: join(consumerHost.root, '.dsh-brick/events.jsonl') });
+      const consumerEvents = readEvents({ file: join(consumerHost.root, '.dsh-bricks/.dsh-brick/events.jsonl') });
       const importedEvents = consumerEvents.filter((e) => e.type === 'brick.imported');
       assert.equal(importedEvents.length, 1);
       assert.equal(importedEvents[0]!.payload['ref'], 'money-core@1.0.0');
@@ -425,7 +425,7 @@ describe('loop 9 — cross-project reuse (pack → approve → publish → impor
         assert.equal(consumer.handle.service.readBlueprint().bricks.some((b) => b.id === 'money-core'), false);
         assert.equal(exists(consumer.root, 'contracts/money-core__money.md'), false);
         assert.equal(exists(consumer.root, 'integration/vendor/money-core'), false);
-        assert.equal(readEvents({ file: join(consumer.root, '.dsh-brick/events.jsonl') }).filter((e) => e.type === 'brick.imported').length, 0);
+        assert.equal(readEvents({ file: join(consumer.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).filter((e) => e.type === 'brick.imported').length, 0);
 
         // Positive control: restoring the bytes makes the identical import succeed.
         writeFileSync(packageFile, bytes);

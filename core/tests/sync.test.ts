@@ -68,7 +68,7 @@ function setup(scenario: SiblingScenario = 'with-mock'): Workspace {
 }
 
 function eventsOf(root: string) {
-  return readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+  return readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') });
 }
 
 /** Overwrite a contract's fields in a blueprint copy (spec_hash removal included). */
@@ -235,7 +235,7 @@ describe('core/sync: freezeContract', () => {
       writeFileSync(join(root2, rel), content);
     }
     initStructure({ rootDir: root2, blueprint: brokenDraft, actor: system });
-    const snapshot = readFileSync(join(root2, 'blueprint.yaml'), 'utf8');
+    const snapshot = readFileSync(join(root2, '.dsh-bricks/blueprint.yaml'), 'utf8');
     expectBricksError(
       () =>
         freezeContract({
@@ -246,7 +246,7 @@ describe('core/sync: freezeContract', () => {
         }),
       'VALIDATION_FAILED',
     );
-    assert.equal(readFileSync(join(root2, 'blueprint.yaml'), 'utf8'), snapshot);
+    assert.equal(readFileSync(join(root2, '.dsh-bricks/blueprint.yaml'), 'utf8'), snapshot);
   });
 
   it('rejects an illegal transition (frozen -> frozen) and a stale CAS', () => {
@@ -374,8 +374,8 @@ describe('core/sync: drift propagation', () => {
   it('a stale base_revision leaves zero side effects (no orphan brick.drifted events)', () => {
     const { root } = setup('with-mock');
     const cur = readBlueprintYaml(root);
-    const eventsBefore = readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8');
-    const blueprintBefore = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
+    const eventsBefore = readFileSync(join(root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8');
+    const blueprintBefore = readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8');
     expectBricksError(
       () =>
         propagateContractDrift({
@@ -387,8 +387,8 @@ describe('core/sync: drift propagation', () => {
         }),
       'REVISION_CONFLICT',
     );
-    assert.equal(readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8'), eventsBefore);
-    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), blueprintBefore);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8'), eventsBefore);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8'), blueprintBefore);
   });
 });
 
@@ -469,10 +469,10 @@ describe('core/sync: syncExternalChanges (contracts)', () => {
     const { root } = setup('with-mock');
     const cur = readBlueprintYaml(root);
     writeFileSync(join(root, cur.contracts[0]!.spec_path), 'changed!\n');
-    const before = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
+    const before = readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8');
     const report = syncExternalChanges({ rootDir: root, actor: master, apply: false, checkGit: false });
     assert.equal(report.externalChangesDetected, true);
-    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), before);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8'), before);
     assert.ok(report.driftedBrickIds.length > 0, 'preview still lists what WOULD drift');
   });
 
@@ -508,7 +508,7 @@ describe('core/sync: syncExternalChanges (contracts)', () => {
 
   it('throws EXTERNAL_SYNC_ERROR for a blueprint that no longer validates', () => {
     const { root } = setup('no-siblings');
-    writeFileSync(join(root, 'blueprint.yaml'), 'schema_version: 1\nrevision: 2\n');
+    writeFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'schema_version: 1\nrevision: 2\n');
     expectBricksError(() => syncExternalChanges({ rootDir: root, actor: master }), 'EXTERNAL_SYNC_ERROR');
   });
 });
@@ -556,7 +556,7 @@ describe('core/sync: external git diagnostics', { skip: !gitAvailable() && 'git 
 
     // The declared commit is recorded in bricks.lock.json (DESIGN.md §2.2.2).
     writeFileSync(
-      join(root, 'bricks.lock.json'),
+      join(root, '.dsh-bricks/bricks.lock.json'),
       JSON.stringify({
         schema_version: 1,
         blueprint_revision: 1,
@@ -574,7 +574,7 @@ describe('core/sync: external git diagnostics', { skip: !gitAvailable() && 'git 
 
     // A matching declared commit (prefix form) clears the mismatch.
     writeFileSync(
-      join(root, 'bricks.lock.json'),
+      join(root, '.dsh-bricks/bricks.lock.json'),
       JSON.stringify({ schema_version: 1, bricks: { audit: { commit: head.slice(0, 12) } } }),
     );
     const clean = syncExternalChanges({ rootDir: root, actor: master });
@@ -649,8 +649,8 @@ describe('core/sync: B3 bumpContractBreaking is ONE atomic CAS write', () => {
   it('single CAS: a stale base_revision leaves contract AND consumers untouched (no half state)', () => {
     const { root } = setup('with-mock');
     const before = readBlueprintYaml(root);
-    const blueprintBefore = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
-    const eventsBefore = readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8');
+    const blueprintBefore = readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8');
+    const eventsBefore = readFileSync(join(root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8');
 
     expectBricksError(
       () =>
@@ -663,8 +663,8 @@ describe('core/sync: B3 bumpContractBreaking is ONE atomic CAS write', () => {
       'REVISION_CONFLICT',
     );
 
-    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), blueprintBefore);
-    assert.equal(readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8'), eventsBefore);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8'), blueprintBefore);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8'), eventsBefore);
     // The measured defect was "contract breaking, consumers not drifted". Neither happened.
     const cur = readBlueprintYaml(root);
     assert.equal(cur.contracts.find((c) => c.id === 'auth/token')!.status, 'frozen');

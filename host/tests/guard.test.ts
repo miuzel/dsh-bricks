@@ -41,7 +41,7 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
   it('allows top-level deliverables (blueprint.yaml, contracts/, mocks/)', async () => {
     const h = await initializedHarness();
     try {
-      for (const path of ['blueprint.yaml', 'contracts/auth.yaml', 'mocks/payments/index.js', 'integration/index.ts']) {
+      for (const path of ['.dsh-bricks/blueprint.yaml', 'contracts/auth.yaml', 'mocks/payments/index.js', 'integration/index.ts']) {
         const denial = guardDecision(h, 'write', { path });
         assert.equal(denial, undefined, `expected "${path}" to be allowed`);
       }
@@ -137,7 +137,7 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
       guardDecision(h, 'write', { path: 'bricks/foundation/src/index.ts' });
       const events = await import('node:fs').then((fs) =>
         fs
-          .readFileSync(join(h.root, '.dsh-brick/events.jsonl'), 'utf8')
+          .readFileSync(join(h.root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8')
           .split('\n')
           .filter((line) => line.length > 0)
           .map((line) => JSON.parse(line) as { type: string }),
@@ -168,7 +168,7 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
   it('stays inert for an uninitialized repo (nothing to protect, and brick_init must run)', async () => {
     const h = createHarness();
     try {
-      assert.equal(existsSync(join(h.root, 'blueprint.yaml')), false);
+      assert.equal(existsSync(join(h.root, '.dsh-bricks/blueprint.yaml')), false);
       assert.equal(guardDecision(h, 'bash', { command: 'mkdir -p bricks/foundation' }), undefined);
     } finally {
       h.dispose();
@@ -177,7 +177,7 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
 });
 
 describe('hard constraint #6 — User-Only Gate', () => {
-  it('offers exactly the documented Master tools (23 after Phase 4 + g-013) once activated, and no User-Only capability', () => {
+  it('offers exactly the documented Master tools (24 after Phase 4 + g-013 + g-026) once activated, and no User-Only capability', () => {
     const h = createHarness();
     try {
       // Target §A: the plugin (global) *layer* offers nothing to a session — a session resolves only
@@ -189,7 +189,7 @@ describe('hard constraint #6 — User-Only Gate', () => {
       const registered = h.tools.namesIn('agent:master');
       // Pinned to the catalogue itself: a tool added without updating MASTER_TOOL_NAMES fails here.
       assert.equal(registered.length, MASTER_TOOL_NAMES.length);
-      assert.equal(registered.length, 23);
+      assert.equal(registered.length, 24);
       assert.deepEqual([...registered].sort(), [...MASTER_TOOL_NAMES].sort());
 
       // The gate is enforced by absence: no registered tool name may encode a user-only capability.

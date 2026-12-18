@@ -45,7 +45,7 @@ function seedLock(root: string): void {
   for (const id of ['money-core', 'ledger-engine', 'ledger-cli']) {
     commits[id] = { commit: git(join(root, 'bricks', id), ['rev-parse', 'HEAD']).trim() };
   }
-  writeTree(root, { 'bricks.lock.json': `${JSON.stringify({ schema_version: 1, bricks: commits }, null, 2)}\n` });
+  writeTree(root, { '.dsh-bricks/bricks.lock.json': `${JSON.stringify({ schema_version: 1, bricks: commits }, null, 2)}\n` });
 }
 
 describe('core/scripts: generation', () => {
@@ -148,7 +148,7 @@ describe('core/scripts: standalone execution (no dsh-bricks runtime)', { skip: S
     assert.ok(existsSync(join(root, 'integration/vendor/ledger-engine/index.mjs')));
     assert.equal(existsSync(join(root, 'integration/vendor/money-core/.git')), false);
 
-    const lock = readJson(root, 'bricks.lock.json') as {
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as {
       bricks: Record<string, { artifact_sha256: string; delivery_mode: string }>;
       siblings: Record<string, { mock_sha256: string | null }>;
     };
@@ -168,7 +168,7 @@ describe('core/scripts: standalone execution (no dsh-bricks runtime)', { skip: S
     seedLock(standalone.root);
     const ran = runScript(standalone.root, 'integrate.mjs');
     assert.equal(ran.code, 0, ran.output);
-    const scriptLock = readJson(standalone.root, 'bricks.lock.json') as {
+    const scriptLock = readJson(standalone.root, '.dsh-bricks/bricks.lock.json') as {
       bricks: Record<string, { artifact_sha256: string }>;
     };
 
@@ -192,14 +192,14 @@ describe('core/scripts: standalone execution (no dsh-bricks runtime)', { skip: S
     initAndFreeze(root, blueprint);
     writeStandaloneScripts(root);
     seedLock(root);
-    const lockBefore = readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+    const lockBefore = readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8');
     writeTree(join(root, 'bricks/money-core'), { 'dirty.txt': 'x\n' });
 
     const result = runScript(root, 'integrate.mjs');
     assert.equal(result.code, 1);
     assert.match(result.output, /REFUSED/);
     assert.match(result.output, /dirty working tree/);
-    assert.equal(readFileSync(join(root, 'bricks.lock.json'), 'utf8'), lockBefore);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8'), lockBefore);
     assert.equal(existsSync(join(root, 'integration/vendor')), false);
   });
 
@@ -268,7 +268,7 @@ describe('core/scripts: standalone integrator runs the Mock-leak audit', { skip:
     // Re-seed so the HEAD gate cannot fire first: the leak gate must be the one under test.
     seedLock(root);
     writeStandaloneScripts(root);
-    const lockBefore = readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+    const lockBefore = readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8');
 
     const result = runScript(root, 'integrate.mjs');
     assert.equal(result.code, 1, result.output);
@@ -277,8 +277,8 @@ describe('core/scripts: standalone integrator runs the Mock-leak audit', { skip:
     assert.match(result.output, /config\.mjs/);
     // Zero side effects: no mount, lock byte-identical, staging cleaned up.
     assert.equal(existsSync(join(root, 'integration/vendor')), false);
-    assert.equal(readFileSync(join(root, 'bricks.lock.json'), 'utf8'), lockBefore);
-    assert.equal(existsSync(join(root, '.dsh-brick/runtime/scripts-staging')), false);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8'), lockBefore);
+    assert.equal(existsSync(join(root, '.dsh-bricks/.dsh-brick/runtime/scripts-staging')), false);
   });
 
   it('--live withholds mock_sha256 and marks mock_verified false (N2 parity)', () => {
@@ -289,7 +289,7 @@ describe('core/scripts: standalone integrator runs the Mock-leak audit', { skip:
 
     const result = runScript(root, 'integrate.mjs', ['--live']);
     assert.equal(result.code, 0, result.output);
-    const lock = readJson(root, 'bricks.lock.json') as {
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as {
       siblings: Record<string, { mock_sha256: string | null; mock_verified: boolean; mock_strategy: string | null }>;
       integration_verify: { sibling_mode: string };
     };
@@ -305,10 +305,10 @@ describe('core/scripts: standalone integrator runs the Mock-leak audit', { skip:
     initAndFreeze(root, blueprint);
     writeStandaloneScripts(root);
     seedLock(root);
-    const lockBefore = readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+    const lockBefore = readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8');
     const result = runScript(root, 'integrate.mjs', ['--live', '--mock']);
     assert.equal(result.code, 1);
     assert.match(result.output, /mutually exclusive/);
-    assert.equal(readFileSync(join(root, 'bricks.lock.json'), 'utf8'), lockBefore);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8'), lockBefore);
   });
 });

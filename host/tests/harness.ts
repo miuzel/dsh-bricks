@@ -117,7 +117,8 @@ export interface HarnessOptions {
    * Load the plugin the way a real profile does: **no** absolute `root` in the config.
    *
    * The default harness pins an absolute root so single-repo tests are deterministic. Resolution
-   * tests need the deployed shape instead, where each operation resolves `<session cwd>/.dsh-brick-project`.
+   * tests need the deployed shape instead, where each operation resolves the project root from the
+   * session cwd (`<session cwd>` carrying `.dsh-bricks/`, or nearest declared brick cwd).
    */
   readonly perWorkspaceRoot?: boolean;
   readonly supervisorPreset?: string;
@@ -566,7 +567,7 @@ export async function bootPublishable(
     writeSpec(harness.root, contract.spec_path, `# ${contract.id}\n\nContract spec for ${contract.id}.\n`);
   }
   await harness.call('brick_init', { blueprint });
-  const configPath = join(harness.root, '.dsh-brick/config.yaml');
+  const configPath = join(harness.root, '.dsh-bricks/.dsh-brick/config.yaml');
   writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
 
   const boardPath = harness.handle.service.readBlueprint().bricks.find((b) => b.id === 'board')!.path!;

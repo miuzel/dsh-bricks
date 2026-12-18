@@ -52,6 +52,8 @@ describe('core/events: vocabulary and record shape', () => {
       'workspace.provisioned', 'supervisor.bound', 'directive.dispatched', 'directive.reported',
       // g-013 extends the closed set: a Master moved a brick directory.
       'brick.relocated',
+      // g-026 extends the closed set: a pre-g-026 project was migrated to the split layout.
+      'layout.migrated',
       'guard.write_denied', 'guard.override_toggled',
       'integration.executed', 'version.released', 'brick.packed', 'brick.published', 'brick.imported',
     ];

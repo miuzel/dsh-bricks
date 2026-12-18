@@ -61,6 +61,7 @@ import {
   type ProposalDrift,
 } from '../core/index.ts';
 import { evaluateContractDispatch, type ContractDispatchReport } from '../core/machine.ts';
+import { isLegacyBrickPath } from '../core/layout.ts';
 import { diffBlueprints, type BlueprintDiff } from '../core/diff.ts';
 import {
   assertImportReadOnly,
@@ -89,7 +90,14 @@ import {
   type VerifyMode,
   type VerifyReport,
 } from '../core/index.ts';
-import { brickDirectoryOf } from '../core/layout.ts';
+import {
+  brickDirectoryOf,
+  deriveBrickPaths,
+  migrateLegacyLayout,
+  planLegacyMigration,
+  type LegacyMigrationPlan,
+  type LegacyMigrationResult,
+} from '../core/layout.ts';
 import { HostError } from './errors.ts';
 
 // ---------------------------------------------------------------------------
@@ -223,6 +231,27 @@ export interface ChangeOptions {
   readonly forceProposal?: boolean | undefined;
 }
 
+
+/**
+ * g-026: rewrite every brick still declaring the pre-g-026 flat `bricks/<id>` path to the layered
+ * path derived from the blueprint (`L1-base/L1-1-db/database-service`). Used by `brick_init` so a
+ * fresh project never starts on the legacy container; explicit non-legacy paths are honoured.
+ */
+export function migrateFlatPaths(blueprint: Blueprint, actor: Actor): Blueprint {
+  const legacy = blueprint.bricks.filter((brick) => isLegacyBrickPath(brick.path));
+  if (legacy.length === 0) return blueprint;
+  const derived = deriveBrickPaths(blueprint.bricks, blueprint.layers);
+  void actor;
+  return {
+    ...blueprint,
+    bricks: blueprint.bricks.map((brick) => {
+      if (!isLegacyBrickPath(brick.path)) return brick;
+      const target = derived.get(brick.id);
+      return target === undefined ? brick : { ...brick, path: target };
+    }),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Actor helpers
 // ---------------------------------------------------------------------------
@@ -305,6 +334,11 @@ export class BricksService {
     return existsSync(pathIn(this.rootDir, BRICKS_PATHS.blueprint));
   }
 
+  /** The metadata root of this project: `<rootDir>/.dsh-bricks` (g-026). */
+  get metadataRootDir(): string {
+    return pathIn(this.rootDir, BRICKS_PATHS.metadata);
+  }
+
   /** Fail closed with a precise code instead of a raw ENOENT from a deeper layer. */
   assertInitialized(): void {
     if (!this.initialized) {
@@ -364,6 +398,30 @@ export class BricksService {
 
   // -- reads ----------------------------------------------------------------
 
+  /**
+   * A still-un-migrated pre-g-026 project (g-026): its metadata is in `.dsh-brick-project/` and
+   * every write against the new layout is refused. Read-only diagnosis of what a migration would
+   * move, or `null` when the project is already in the new layout (or uninitialized).
+   */
+  legacyLayoutPlan(): LegacyMigrationPlan | null {
+    if (this.initialized) return null;
+    return planLegacyMigration(this.rootDir); // non-empty only when a legacy root exists
+  }
+
+  /**
+   * Migrate this project from the pre-g-026 layout (`.dsh-brick-project/`, flat `bricks/<id>`) to
+   * the split layout: brick directories at the project root by blueprint layer, metadata in
+   * `.dsh-bricks/`, blueprint `brick.path` rewritten. Idempotent; the call is recorded as a
+   * `layout.migrated` event; a full backup of the legacy root is kept before any move.
+   */
+  migrateLegacyLayout(actor: Actor): LegacyMigrationResult {
+    const result = migrateLegacyLayout({ rootDir: this.rootDir, actor });
+    if (result.migrated) {
+      this.emit('state/changed', { op: 'migrate_layout', migrated: true, legacyRemoved: result.legacyRemoved });
+    }
+    return result;
+  }
+
   readBlueprint(): Blueprint {
     this.assertInitialized();
     return readBlueprintYaml(this.rootDir);
@@ -400,6 +458,11 @@ export class BricksService {
      * disk, so exposing it here changes no write behaviour and bumps no revision.
      */
     readonly contractDrift: Readonly<Record<string, boolean>>;
+    /**
+     * g-026: present only for a still-un-migrated pre-g-026 project — what the migration will move.
+     * `null` for a project in the new layout (`.dsh-bricks/`), so the UI can prompt the human.
+     */
+    readonly legacyLayout: LegacyMigrationPlan | null;
   } {
     if (!this.initialized) {
       return {
@@ -413,6 +476,7 @@ export class BricksService {
         pendingQuestions: [],
         activity: [],
         contractDrift: {},
+        legacyLayout: this.legacyLayoutPlan(),
       };
     }
     const blueprint = this.readBlueprint();
@@ -429,6 +493,7 @@ export class BricksService {
       contractDrift: Object.fromEntries(
         blueprint.contracts.map((contract) => [contract.id, specDrifted(this.rootDir, contract)]),
       ),
+      legacyLayout: null,
     };
   }
 
@@ -503,7 +568,7 @@ export class BricksService {
   }): { readonly revision: number; readonly createdFiles: readonly string[]; readonly createdDirs: readonly string[] } {
     const result = initStructure({
       rootDir: this.rootDir,
-      blueprint: options.blueprint,
+      blueprint: migrateFlatPaths(options.blueprint, options.actor),
       actor: options.actor,
       ensureMocksDir: options.ensureMocksDir === true,
       failIfExists: options.failIfExists === true,
@@ -1132,7 +1197,7 @@ export class BricksService {
   }
 
   private allocateDirectiveId(): string {
-    const counterFile = pathIn(this.rootDir, '.dsh-brick/next-seq.json');
+    const counterFile = pathIn(this.rootDir, BRICKS_PATHS.nextSeq);
     let state = { dir: 1, prop: 1, int: 1 };
     if (existsSync(counterFile)) {
       try {

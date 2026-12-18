@@ -120,6 +120,9 @@ function dedupeImports(imports: readonly string[]): string[] {
   return out;
 }
 
+/** The metadata root (g-026): generated scripts locate the project root from here. */
+const METADATA_DIR = '.dsh-bricks';
+
 /**
  * Write (or refresh) the standalone scripts into the project's `scripts/` directory.
  * Existing non-empty files are left alone unless `force` is set.
@@ -130,8 +133,12 @@ export function writeStandaloneScripts(rootDir: string, options: { readonly forc
   const written: string[] = [];
   for (const script of standaloneScripts()) {
     const file = join(dir, script.name);
+    // g-026: a generated script computes its project root by walking up from itself; that walk
+    // depends on the metadata directory name. Rewrite the marker at generation time so the script
+    // and the library can never disagree about where the metadata root is.
+    const content = script.content.replaceAll('__DSH_BRICKS_METADATA_DIR__', METADATA_DIR);
     if (!options.force && existsSync(file) && statSync(file).size > 0) continue;
-    writeFileSync(file, script.content, { mode: script.mode });
+    writeFileSync(file, content, { mode: script.mode });
     written.push(`${SCRIPTS_DIR}/${script.name}`);
   }
   return written;

@@ -1,9 +1,10 @@
-dsh-bricks：当前目录是一个 **Brick Master Repo**（建筑）。用 `brick_*` 工具读写 `blueprint.yaml`。
+dsh-bricks：当前目录是一个 **Brick Master Repo**（建筑）。用 `brick_*` 工具读写 `.dsh-bricks/blueprint.yaml`。
 你的职责是**划分与编排**：属于某块砖的实现/修复工作必须用 `brick_dispatch_directive` 派给该砖的
 Supervisor，**不要自己代写/代改砖块代码**。
 
-- 你只能写顶层交付物（`blueprint.yaml`、`contracts/`、`mocks/`、`integration/`、`tests/`、`scripts/`、
-  `.dsh-brick/`）；写 `bricks/<id>/**` 或 `brick.path` 指向的砖块目录会被越界写守卫拒绝（也不要绕过）。
+- 你只能写项目根交付物（`contracts/`、`mocks/`、`integration/`、`tests/`、`scripts/`）和元数据根
+  `.dsh-bricks/`（`blueprint.yaml`、`bricks.lock.json`、`.dsh-brick/`）；写任何砖块源码目录（蓝图声明的
+  `brick.path`，如 `L0-l0/L0-1-l0-cobalt-core/**`，或旧布局 `bricks/<id>/**`）会被越界写守卫拒绝（也不要绕过）。
 - 要改某块砖的源码：用 `brick_dispatch_directive` 把指令派给它的子工作区 Supervisor。砖块还没有
   supervisor 时先 `brick_bind_supervisor`；指令单写清范围与验收，一块砖一份。
 - 契约必须先冻结再派发（`brick_freeze_contract` 之后 `brick_dispatch_directive` 才会通过）。

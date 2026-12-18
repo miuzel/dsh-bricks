@@ -70,7 +70,9 @@ async function boot(options: { readonly freeze?: boolean } = {}): Promise<Booted
       'src/index.mjs': 'export const marker = "ledger-cli";\n',
     },
   };
-  for (const [id, files] of Object.entries(brickSources)) initRepo(join(host.root, 'bricks', id), files);
+  // g-026: brick directories live at their blueprint path (layered, at the project root).
+  const brickPaths = new Map(host.handle.service.readBlueprint().bricks.map((b) => [b.id, b.path!] as const));
+  for (const [id, files] of Object.entries(brickSources)) initRepo(join(host.root, brickPaths.get(id) ?? id), files);
 
   // Only `draft -> frozen` is a legal transition (`frozen -> frozen` is INVALID_TRANSITION), so this
   // helper freezes whatever is still draft — which is also what makes it reusable after a re-freeze.
@@ -107,8 +109,8 @@ describe('loop 4 — Contract-Before-Dispatch', () => {
     const { host, prepareSupervisor } = await boot({ freeze: false });
     try {
       await prepareSupervisor('ledger-cli');
-      const directivesBefore = readdirSync(join(host.root, '.dsh-brick/directives')).length;
-      const eventLogBefore = readText(host.root, '.dsh-brick/events.jsonl');
+      const directivesBefore = readdirSync(join(host.root, '.dsh-bricks/.dsh-brick/directives')).length;
+      const eventLogBefore = readText(host.root, '.dsh-bricks/.dsh-brick/events.jsonl');
 
       const refused = asRecord(
         await host.call(MASTER, 'brick_dispatch_directive', {
@@ -128,8 +130,8 @@ describe('loop 4 — Contract-Before-Dispatch', () => {
       assert.deepEqual(blockedIds, ['fx-gateway/quote', 'ledger-engine/posting']);
 
       // Zero side effects: no directive file, no dispatched event, no wake-up.
-      assert.equal(readdirSync(join(host.root, '.dsh-brick/directives')).length, directivesBefore);
-      assert.equal(readText(host.root, '.dsh-brick/events.jsonl'), eventLogBefore);
+      assert.equal(readdirSync(join(host.root, '.dsh-bricks/.dsh-brick/directives')).length, directivesBefore);
+      assert.equal(readText(host.root, '.dsh-bricks/.dsh-brick/events.jsonl'), eventLogBefore);
       const boundSession = host.handle.service.readBinding('ledger-cli')?.supervisor_session_id;
       assert.ok(boundSession);
       const agent = host.agents.lives.get(boundSession!);

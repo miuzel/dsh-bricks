@@ -1,5 +1,5 @@
 /**
- * `.dsh-brick/events.jsonl` — append-only audit log, revision summaries and deterministic
+ * `.dsh-bricks/.dsh-brick/events.jsonl` — append-only audit log, revision summaries and deterministic
  * projection rebuild (DESIGN.md §2.2.6 / §3.1).
  *
  * Design notes
@@ -12,7 +12,7 @@
  *   `write()` of a small buffer to a file opened in append mode is atomic on POSIX for sizes
  *   well below `PIPE_BUF`; we additionally fsync so a crash cannot tear a record.
  * - **Monotonic across processes**: `seq` is allocated by {@link appendNextEvents} *inside* a
- *   filesystem lock (`<root>/.dsh-brick/.events.lock`), so concurrent writers — separate
+ *   filesystem lock (`<root>/.dsh-bricks/.dsh-brick/.events.lock`), so concurrent writers — separate
  *   processes, not just async tasks — can never mint duplicate `seq` values.
  */
 
@@ -59,6 +59,8 @@ export const EVENT_TYPES = [
   'directive.reported',
   // Layout (g-013): a brick directory was moved by the Master
   'brick.relocated',
+  // Layout (g-026): a pre-g-026 project was migrated to the split layout (`.dsh-bricks/` + layered bricks)
+  'layout.migrated',
   // Guards & gates
   'guard.write_denied',
   'guard.override_toggled',
@@ -254,7 +256,7 @@ export function lastEventSeq(events: readonly BricksEvent[]): number {
  * module has no dependency on events, so this cannot cycle); a missing blueprint means revision 1.
  */
 export function currentRevisionForSideEvent(eventsFile: string): number {
-  // Resolve first: a relative `eventsFile` (e.g. ".dsh-brick/events.jsonl") would otherwise have
+  // Resolve first: a relative `eventsFile` (e.g. ".dsh-bricks/.dsh-brick/events.jsonl") would otherwise have
   // its two path segments stripped lexically and read a blueprint from the wrong directory.
   const absoluteEvents = resolve(eventsFile);
   const blueprintFile = join(dirname(dirname(absoluteEvents)), 'blueprint.yaml');
@@ -288,7 +290,7 @@ export function serializeEvent(event: BricksEvent): string {
 // Sequence allocation (cross-process)
 // ---------------------------------------------------------------------------
 
-/** Lock directory guarding `events.jsonl` next to `<root>/.dsh-brick/`. */
+/** Lock directory guarding `events.jsonl` next to `<root>/.dsh-bricks/.dsh-brick/`. */
 export function eventLogLockDir(eventsFile: string): string {
   return join(dirname(eventsFile), '.events.lock');
 }
@@ -315,7 +317,7 @@ export interface AppendNextEventOptions {
  * exactly the concurrency defect this function exists to remove: with several writers, every one
  * of them can observe the same `lastSeq`, append duplicate `seq`, and permanently corrupt the log
  * (`EVENT_LOG_CORRUPT` on the next read). Here the read, the allocation and the append all happen
- * while holding `<root>/.dsh-brick/.events.lock`, so `seq` is dense and strictly increasing across
+ * while holding `<root>/.dsh-bricks/.dsh-brick/.events.lock`, so `seq` is dense and strictly increasing across
  * processes. The lock is released in a `finally`, so a throwing caller never leaks it.
  *
  * `payload.revision` is **required**: every event records the blueprint revision it was written
@@ -514,6 +516,10 @@ function describeEvent(event: BricksEvent): string {
       return `brick "${firstString(p, ['brick_id', 'id']) ?? '?'}" unblocked`;
     case 'brick.relocated':
       return `brick "${firstString(p, ['brick_id', 'id']) ?? '?'}" moved ${String(p['from'] ?? '?')} -> ${String(p['to'] ?? '?')}`;
+    case 'layout.migrated': {
+      const moved = Array.isArray(p['moved']) ? p['moved'].length : 0;
+      return `layout migrated ${String(p['from'] ?? '?')} -> ${String(p['to'] ?? '?')} (${moved} brick directory move(s))`;
+    }
     case 'guard.write_denied':
       return `write denied: ${firstString(p, ['path']) ?? '?'}`;
     case 'guard.override_toggled':

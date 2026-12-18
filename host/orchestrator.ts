@@ -3,9 +3,10 @@
  *
  * Three mechanics, deliberately kept apart from the service's domain logic:
  *
- * 1. **Provision** (`brick_provision_workspace`): create `bricks/<id>/` as a *real* independent git
- *    repository, write `brick.yaml`, then register it with `ctx.workspaceRegistry.create(path, title)`
- *    and persist the returned workspace id in `.dsh-brick/runtime/bindings.json`.
+ * 1. **Provision** (`brick_provision_workspace`): create the brick's directory (its blueprint path
+ *    at the project root, layer-derived when omitted; g-026) as a *real* independent git repository,
+ *    write `brick.yaml`, then register it with `ctx.workspaceRegistry.create(path, title)` and persist
+ *    the returned workspace id in `.dsh-bricks/.dsh-brick/runtime/bindings.json`.
  *    DSH compares workspaces by `fs.realpath`, so a parent directory and a subdirectory are two
  *    legitimate, independent workspaces — no special casing is needed here.
  *
@@ -48,13 +49,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Blueprint, Brick } from '../core/model.ts';
 import type { Actor } from '../core/events.ts';
 import { assertContractsFrozenForDispatch } from '../core/machine.ts';
-import { pathIn } from '../core/storage.ts';
+import { BRICKS_PATHS, pathIn } from '../core/storage.ts';
 import { computeSpecHash } from '../core/sync.ts';
-import { BRICKS_CONTAINER, brickDirectoryOf, deriveBrickPaths, moveBrickDirectory } from '../core/layout.ts';
+import { brickDirectoryOf, defaultBrickPath, deriveBrickPaths, isLegacyBrickPath, moveBrickDirectory } from '../core/layout.ts';
 import { HostError } from './errors.ts';
 import { makeMessageId } from './message-id.ts';
 import type {
@@ -214,13 +215,15 @@ export class Orchestrator {
   // -- 1. provision ---------------------------------------------------------
 
   /**
-   * Create `bricks/<id>/` as an independent git repository and register it as a nested workspace.
+   * Create the brick's directory (at the project root, by blueprint layer when no path is declared)
+   * as an independent git repository and register it as a nested workspace.
    *
    * Ordering is deliberate: the directory, `git init` and `brick.yaml` all happen **before**
    * `workspaceRegistry.create`, because DSH requires an existing directory it can `realpath`.
    * Failures before registration leave the parent repo untouched apart from the new subdirectory,
-   * which is already `.gitignore`d (`bricks/`) by `brick_init` — the parent's own cleanliness
-   * invariant is never at risk.
+   * which is already `.gitignore`d by `brick_init`/migration (the legacy `bricks/` container and
+   * any brick directory the blueprint declares) — the parent's own cleanliness invariant is never
+   * at risk.
    */
   async provision(brickId: string, actor: Actor): Promise<ProvisionResult> {
     const blueprint = this.service.readBlueprint();
@@ -234,8 +237,12 @@ export class Orchestrator {
     // (`L1-base/L1-1-db/database-service`), **written back into the blueprint first** so the recorded
     // path and the on-disk directory cannot disagree even if the next step fails.
     const declared = brick.path;
+    // g-026: a brick without a path — or one still declaring the pre-g-026 flat `bricks/<id>` — is
+    // laid out by the blueprint's layer structure (`<layer-path>/<leaf>`) at the project root.
+    // A brick that already declares any other path keeps it: provisioning must never silently
+    // relocate a tree that already has history.
     let relative: string;
-    if (declared !== undefined) {
+    if (declared !== undefined && !isLegacyBrickPath(declared)) {
       relative = declared;
     } else {
       const paths = deriveBrickPaths(blueprint.bricks, blueprint.layers);
@@ -270,6 +277,11 @@ export class Orchestrator {
 
     const manifest = pathIn(absolute, 'brick.yaml');
     if (!existsSync(manifest)) writeFileSync(manifest, renderBrickManifest(brick, blueprint), 'utf8');
+
+    // g-026: a brick directory at the project root must be ignored by the parent repo — derived
+    // from the blueprint, so a layered path provisioned after init is ignored just like the legacy
+    // `bricks/` container. Idempotent; never throws into the provisioning path.
+    ensureBrickIgnored(this.service.rootDir, relative);
 
     const workspace = await this.workspaceRegistry.create(absolute, brick.title || brick.id);
     const binding = this.service.writeBinding(brick.id, { workspace_id: String(workspace.id) });
@@ -323,7 +335,7 @@ export class Orchestrator {
     const brick = blueprint.bricks.find((b) => b.id === brickId);
     if (!brick) throw new HostError('NOT_INITIALIZED', `Unknown brick "${brickId}".`, { brickId });
 
-    const fromRel = (brick.path ?? `${BRICKS_CONTAINER}/${brick.id}`).replace(/\\/g, '/');
+    const fromRel = (brick.path ?? defaultBrickPath(brick.id)).replace(/\\/g, '/');
     const toRel =
       targetPath === undefined
         ? // No explicit target: (re)derive the layout path for this brick now.
@@ -1277,4 +1289,22 @@ function describeQuestion(request: unknown): string | null {
 /** `git` helper; exported so tests can assert the provisioned repo really is independent. */
 export function runGit(cwd: string, args: readonly string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+/**
+ * Ensure the metadata `.gitignore` lists `relative/` (g-026). Reads the blueprint-derived desired
+ * entries, appends only what is missing, and leaves any existing lines untouched. Best-effort:
+ * a missing metadata root (cannot happen after an initialized check) is a no-op.
+ */
+function ensureBrickIgnored(rootDir: string, relative: string): void {
+  try {
+    const ignoreFile = pathIn(rootDir, BRICKS_PATHS.gitignore);
+    if (!existsSync(ignoreFile)) return;
+    const line = `${relative.replace(/\\/g, '/').replace(/\/+$/g, '')}/`;
+    const base = readFileSync(ignoreFile, 'utf8');
+    if (base.split('\n').includes(line)) return;
+    writeFileSync(ignoreFile, `${base.endsWith('\n') ? base : `${base}\n`}${line}\n`, 'utf8');
+  } catch {
+    /* the ignore list is advisory upkeep; provisioning itself must not fail on it */
+  }
 }

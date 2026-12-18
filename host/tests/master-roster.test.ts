@@ -83,7 +83,7 @@ async function repoWithMaster(master: string = A): Promise<Harness> {
 
 /** Rewrite one field of bindings.json directly — the out-of-band way a binding moves. */
 function rewriteMasterBinding(h: Harness, masterSessionId: string | null): void {
-  const file = join(h.handle.service.rootDir, '.dsh-brick', 'runtime', 'bindings.json');
+  const file = join(h.handle.service.rootDir, '.dsh-bricks', '.dsh-brick', 'runtime', 'bindings.json');
   const current = JSON.parse(readFileSync(file, 'utf8')) as { master_session_id: string | null; bricks: Record<string, unknown> };
   writeFileSync(file, `${JSON.stringify({ ...current, master_session_id: masterSessionId }, null, 2)}\n`, 'utf8');
 }
@@ -385,7 +385,7 @@ describe('g-024 ③ — a live old Master loses its tools when the binding moves
       assert.deepEqual([...h.handle.surface.namesOf(liveA)].sort(), [...MASTER_TOOL_NAMES].sort(), 'precondition: A holds the surface ledger');
 
       // B takes over: an explicit out-of-band clear of bindings.json, then B's claim.
-      const bindingsFile = join(rootDir, '.dsh-brick', 'runtime', 'bindings.json');
+      const bindingsFile = join(rootDir, '.dsh-bricks', '.dsh-brick', 'runtime', 'bindings.json');
       const current = JSON.parse(readFileSync(bindingsFile, 'utf8')) as Record<string, unknown>;
       writeFileSync(bindingsFile, `${JSON.stringify({ ...current, master_session_id: null }, null, 2)}\n`, 'utf8');
       await h.call('brick_init', { blueprint: blueprintFixture() }, B).catch(() => undefined);

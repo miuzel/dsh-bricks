@@ -88,7 +88,7 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     assert.equal(result.integrationVerifyExitCode, 0);
 
     // The lock captures bricks + sibling/mock snapshot.
-    const lock = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
     assert.equal(lock.schema_version, 1);
     for (const id of ['money-core', 'ledger-engine', 'ledger-cli']) {
       assert.match(lock.bricks[id]!.artifact_sha256, /^sha256:[0-9a-f]{64}$/);
@@ -105,7 +105,7 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     assert.equal(lock.integration_verify.exit_code, 0);
 
     // Exactly one integration.executed event, carrying the blueprint revision.
-    const events = readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+    const events = readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') });
     const executed = events.filter((e) => e.type === 'integration.executed');
     assert.equal(executed.length, 1);
     assert.equal(typeof executed[0]!.payload['revision'], 'number');
@@ -120,11 +120,11 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     const { root } = prepare();
     const first = await integrate({ rootDir: root });
     assert.equal(first.ok, true, JSON.stringify(first.failures));
-    const lock1 = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock1 = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
 
     const second = await integrate({ rootDir: root });
     assert.equal(second.ok, true, JSON.stringify(second.failures));
-    const lock2 = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock2 = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
 
     for (const id of ['money-core', 'ledger-engine', 'ledger-cli']) {
       assert.equal(lock2.bricks[id]!.artifact_sha256, lock1.bricks[id]!.artifact_sha256, `artifact_sha256 of ${id} drifted`);
@@ -185,7 +185,7 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     const { root } = prepare();
     const result = await integrate({ rootDir: root, release: true });
     assert.equal(result.ok, true, JSON.stringify(result.failures));
-    const lock = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
     assert.equal(lock.release, true);
     // No mock leakage in the shipped production artifacts.
     assert.deepEqual(result.mockLeakFindings, []);
@@ -197,7 +197,7 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     assert.equal(result.ok, true, JSON.stringify(result.failures));
     // The integration verifier skips the FX call when FX_GATEWAY_URL is absent.
     assert.equal(result.integrationVerifyExitCode, 0);
-    const lock = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
     assert.deepEqual(lock.siblings, {});
   });
 
@@ -205,7 +205,7 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     const { root } = prepare({ scenario: 'mockless' });
     const result = await integrate({ rootDir: root });
     assert.equal(result.ok, true, JSON.stringify(result.failures));
-    const lock = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
     assert.equal(lock.siblings['fx-gateway']!.mock_strategy, null);
   });
 
@@ -223,11 +223,11 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     git(join(root, 'bricks/ledger-engine'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'break']);
     // Re-lock the engine so the HEAD gate passes and integration.verify_cmd is what fails.
     const head = git(join(root, 'bricks/ledger-engine'), ['rev-parse', 'HEAD']).trim();
-    const lock = readJson(root, 'bricks.lock.json') as unknown as { bricks: Record<string, { commit: string }> };
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as unknown as { bricks: Record<string, { commit: string }> };
     lock.bricks['ledger-engine']!.commit = head;
     const { writeFileSync } = await import('node:fs');
-    writeFileSync(join(root, 'bricks.lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
-    const before = readFileSync(join(root, 'bricks.lock.json'), 'utf8');
+    writeFileSync(join(root, '.dsh-bricks/bricks.lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
+    const before = readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8');
 
     const result = await integrate({ rootDir: root });
     assert.equal(result.ok, false);
@@ -237,7 +237,7 @@ describe('core/integrate: mini-ledger end-to-end (temp dir)', { skip: SKIP_NO_GI
     );
     assert.notEqual(result.integrationVerifyExitCode, 0);
     // The lock file was not rewritten after the failed verify.
-    assert.equal(readFileSync(join(root, 'bricks.lock.json'), 'utf8'), before);
+    assert.equal(readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8'), before);
   });
 
   it('produces a mount tree that contains no mocks/ reference in any shipped file', async () => {
@@ -302,7 +302,7 @@ describe('core/integrate: sibling_mode live is a real positive control', { skip:
     assert.equal(mock?.status, 'skipped');
     assert.equal(mock?.started, false);
 
-    const lock = readJson(root, 'bricks.lock.json') as LockJson;
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as LockJson;
     const sibling = lock.siblings['fx-gateway']! as unknown as { mock_sha256: string | null; mock_verified: boolean };
     assert.equal(lock.integration_verify.sibling_mode, 'live');
     assert.equal(sibling.mock_sha256, null, 'an unverified mock must not publish a digest');
@@ -359,11 +359,11 @@ process.exit(7);
     assert.equal(result.integrationVerifyRan, false);
     assert.equal(result.integrationVerifyExitCode, null);
     assert.equal(result.lock, null);
-    assert.equal(exists(root, 'bricks.lock.json'), false, 'a refused integration must not write a lock');
+    assert.equal(exists(root, '.dsh-bricks/bricks.lock.json'), false, 'a refused integration must not write a lock');
 
     // The mocks that did start were still reaped by the `finally`.
     assert.deepEqual(result.integrationMocks, [], 'a mock that never became healthy has nothing to report');
-    const reportsDir = join(root, '.dsh-brick/reports');
+    const reportsDir = join(root, '.dsh-bricks/.dsh-brick/reports');
     const reports = existsSync(reportsDir) ? readdirSync(reportsDir).filter((n) => n.startsWith('integration-')) : [];
     assert.deepEqual(reports, [], 'a refused integration must not write an integration report');
   });

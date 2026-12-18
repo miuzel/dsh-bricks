@@ -67,17 +67,17 @@ describe('loop 5 — nested provisioning', () => {
     try {
       const result = asRecord(await host.call(MASTER, 'brick_provision_workspace', { brick_id: 'ledger-engine' }));
       assert.equal(result['brickId'], 'ledger-engine');
-      assert.equal(result['path'], 'bricks/ledger-engine');
+      assert.equal(result['path'], 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine');
       assert.equal(result['gitInitialized'], true);
       assert.equal(typeof result['workspaceId'], 'string');
       assert.deepEqual(result['warnings'], []);
 
-      const brickDir = join(host.root, 'bricks/ledger-engine');
+      const brickDir = join(host.root, 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine');
       // A real, independent repository: its own HEAD, not the parent's.
-      assert.equal(exists(host.root, 'bricks/ledger-engine/.git'), true);
-      assert.match(git(brickDir, ['rev-parse', '--show-toplevel']).trim(), /bricks\/ledger-engine$/);
+      assert.equal(exists(host.root, 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/.git'), true);
+      assert.equal(git(brickDir, ['rev-parse', '--show-toplevel']).trim(), brickDir);
       // The manifest describes the brick and the structure it belongs to.
-      assert.equal(exists(host.root, 'bricks/ledger-engine/brick.yaml'), true);
+      assert.equal(exists(host.root, 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/brick.yaml'), true);
       const manifest = readFileSync(join(brickDir, 'brick.yaml'), 'utf8');
       assert.match(manifest, /^id: ledger-engine$/m);
       assert.match(manifest, /^structure: mini-ledger$/m);
@@ -90,15 +90,19 @@ describe('loop 5 — nested provisioning', () => {
       // Binding persisted for the UI/state projection, and one audit event was appended.
       const bindings = readJson<{ bricks: Record<string, { workspace_id: string | null }> }>(
         host.root,
-        '.dsh-brick/runtime/bindings.json',
+        '.dsh-bricks/.dsh-brick/runtime/bindings.json',
       );
       assert.equal(bindings.bricks['ledger-engine']!.workspace_id, result['workspaceId']);
 
-      const events = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') });
+      const events = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') });
       assert.equal(events.filter((e) => e.type === 'workspace.provisioned').length, 1);
 
-      // The parent repo's own cleanliness invariant is untouched: `bricks/` is gitignored.
-      assert.match(readFileSync(join(host.root, '.gitignore'), 'utf8'), /^bricks\/$/m);
+      // The parent repo's own cleanliness invariant is untouched: every brick dir is gitignored (g-026).
+      const ignoreLines = readFileSync(join(host.root, '.dsh-bricks', '.gitignore'), 'utf8').split('\n');
+      assert.ok(
+        ignoreLines.includes('L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/'),
+        `the brick directory must be gitignored; got ${ignoreLines.join(', ')}`,
+      );
     } finally {
       host.dispose();
     }
@@ -124,7 +128,7 @@ describe('loop 5 — nested provisioning', () => {
       const result = asRecord(await host.call(MASTER, 'brick_provision_workspace', { brick_id: 'ghost-brick' }));
       assert.equal(result['ok'], false);
       assert.equal(result['code'], 'NOT_INITIALIZED');
-      assert.equal(exists(host.root, 'bricks/ghost-brick'), false, 'a refused provision must not create the directory');
+      assert.equal(exists(host.root, 'L1-l1-core-ledger-engine'), false, 'a refused provision must not create the directory');
     } finally {
       host.dispose();
     }
@@ -136,12 +140,12 @@ describe('loop 5 — Master write guard', () => {
     const host = await boot();
     try {
       await host.call(MASTER, 'brick_provision_workspace', { brick_id: 'ledger-engine' });
-      const before = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') }).length;
+      const before = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).length;
 
       for (const target of [
-        'bricks/ledger-engine/src/index.mjs',
-        'bricks/ledger-engine/README.md',
-        join(host.root, 'bricks/ledger-engine/build.mjs'),
+        'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/src/index.mjs',
+        'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/README.md',
+        join(host.root, 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/build.mjs'),
       ]) {
         const reason = guardCheck(host, MASTER, 'write', { path: target, content: 'x' });
         assert.ok(reason !== undefined, `guard allowed a write to ${target}`);
@@ -149,7 +153,7 @@ describe('loop 5 — Master write guard', () => {
         assert.match(reason!, /brick_dispatch_directive/, 'the denial must name the remedy');
       }
 
-      const events = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') });
+      const events = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') });
       const denials = events.slice(before).filter((e) => e.type === 'guard.write_denied');
       assert.equal(denials.length, 3);
       assert.equal(denials[0]!.payload['tool'], 'write');
@@ -165,15 +169,15 @@ describe('loop 5 — Master write guard', () => {
       await host.call(MASTER, 'brick_provision_workspace', { brick_id: 'ledger-engine' });
 
       // (a) relative traversal out of `contracts/` into the brick source tree
-      const traversal = guardCheck(host, MASTER, 'write', { path: 'contracts/../bricks/ledger-engine/evil.mjs' });
-      assert.ok(traversal !== undefined, 'a `..` traversal into bricks/ was allowed');
+      const traversal = guardCheck(host, MASTER, 'write', { path: 'contracts/../L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/evil.mjs' });
+      assert.ok(traversal !== undefined, 'a `..` traversal into the brick dir was allowed');
       assert.match(traversal!, /WRITE_GUARD_DENIED/);
 
       // (b) symlink escape: a directory that *looks* writable but redirects into a brick
       mkdirSync(join(host.root, 'tmp-link'), { recursive: true });
-      symlinkSync(join(host.root, 'bricks/ledger-engine'), join(host.root, 'tmp-link/inside'));
+      symlinkSync(join(host.root, 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine'), join(host.root, 'tmp-link/inside'));
       const viaSymlink = guardCheck(host, MASTER, 'write', { path: 'tmp-link/inside/evil.mjs' });
-      assert.ok(viaSymlink !== undefined, 'a write through a symlink into bricks/ was allowed');
+      assert.ok(viaSymlink !== undefined, 'a write through a symlink into the brick dir was allowed');
       assert.match(viaSymlink!, /WRITE_GUARD_DENIED|symlink/i);
 
       // (c) symlink escaping the repo root entirely
@@ -183,12 +187,12 @@ describe('loop 5 — Master write guard', () => {
       assert.match(outside!, /outside|escape/i);
 
       // (d) the bash surface is inspected too (best-effort static analysis)
-      const bash = guardCheck(host, MASTER, 'bash', { command: 'echo hacked > bricks/ledger-engine/src/index.mjs' });
-      assert.ok(bash !== undefined, 'a bash redirect into bricks/ was allowed');
+      const bash = guardCheck(host, MASTER, 'bash', { command: 'echo hacked > L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/src/index.mjs' });
+      assert.ok(bash !== undefined, 'a bash redirect into the brick dir was allowed');
       assert.match(bash!, /WRITE_GUARD_DENIED/);
 
       // …and its denial is recorded with the bash-specific shape.
-      const events = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') });
+      const events = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') });
       const bashDenial = events.filter((e) => e.type === 'guard.write_denied' && e.payload['tool'] === 'bash');
       assert.equal(bashDenial.length, 1);
       assert.equal(bashDenial[0]!.payload['detection'], 'best-effort-static');
@@ -203,14 +207,14 @@ describe('loop 5 — Master write guard', () => {
       await host.call(MASTER, 'brick_provision_workspace', { brick_id: 'ledger-engine' });
 
       for (const target of [
-        'blueprint.yaml',
+        '.dsh-bricks/blueprint.yaml',
         'contracts/money-core__money.md',
         'contracts/new-contract.md',
         'mocks/fx-gateway/server.mjs',
         'integration/vendor/ledger-engine/index.mjs',
         'tests/cross-brick.test.mjs',
         'scripts/verify.mjs',
-        '.dsh-brick/reports/note.json',
+        '.dsh-bricks/.dsh-brick/reports/note.json',
       ]) {
         assert.equal(
           guardCheck(host, MASTER, 'write', { path: target, content: 'x' }),
@@ -230,13 +234,13 @@ describe('loop 5 — Master write guard', () => {
 
       // The supervisor's whole job is writing its brick — the guard must not touch it.
       assert.equal(
-        guardCheck(host, SUPERVISOR, 'write', { path: 'bricks/ledger-engine/src/index.mjs', content: 'x' }),
+        guardCheck(host, SUPERVISOR, 'write', { path: 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/src/index.mjs', content: 'x' }),
         undefined,
         'the write guard must not constrain a non-master session',
       );
 
       // Read-only tools are never inspected, even for the Master.
-      assert.equal(guardCheck(host, MASTER, 'read', { path: 'bricks/ledger-engine/src/index.mjs' }), undefined);
+      assert.equal(guardCheck(host, MASTER, 'read', { path: 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/src/index.mjs' }), undefined);
     } finally {
       host.dispose();
     }
@@ -246,16 +250,16 @@ describe('loop 5 — Master write guard', () => {
     const host = await boot();
     try {
       await host.call(MASTER, 'brick_provision_workspace', { brick_id: 'ledger-engine' });
-      assert.ok(guardCheck(host, MASTER, 'write', { path: 'bricks/ledger-engine/x.mjs' }) !== undefined);
+      assert.ok(guardCheck(host, MASTER, 'write', { path: 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/x.mjs' }) !== undefined);
 
       // The unlock is User-Only: it exists only on the HTTP route.
       const unlock = await host.http('POST', '/bricks/ledger-engine/write-guard', { unlocked: true, minutes: 5 });
       assert.equal(unlock.statusCode, 200, unlock.body);
-      assert.equal(guardCheck(host, MASTER, 'write', { path: 'bricks/ledger-engine/x.mjs' }), undefined, 'an unlocked brick must be writable');
+      assert.equal(guardCheck(host, MASTER, 'write', { path: 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/x.mjs' }), undefined, 'an unlocked brick must be writable');
 
       const relock = await host.http('POST', '/bricks/ledger-engine/write-guard', { unlocked: false });
       assert.equal(relock.statusCode, 200, relock.body);
-      assert.ok(guardCheck(host, MASTER, 'write', { path: 'bricks/ledger-engine/x.mjs' }) !== undefined, 're-locking must restore the guard');
+      assert.ok(guardCheck(host, MASTER, 'write', { path: 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/x.mjs' }) !== undefined, 're-locking must restore the guard');
     } finally {
       host.dispose();
     }
@@ -268,11 +272,11 @@ describe('loop 5 — Master write guard', () => {
       writeTree(host.root, masterFiles(blueprint));
       await host.call(MASTER, 'brick_init', { blueprint });
       // No claim yet: nothing is guarded.
-      assert.equal(guardCheck(host, MASTER, 'write', { path: 'bricks/money-core/index.mjs', content: 'x' }), undefined);
+      assert.equal(guardCheck(host, MASTER, 'write', { path: 'L0-l0-foundation-money/L0-1-l0-foundation-money-money-core/index.mjs', content: 'x' }), undefined);
 
       // After claiming, the same write is denied.
       await host.call(MASTER, 'brick_claim_master');
-      assert.ok(guardCheck(host, MASTER, 'write', { path: 'bricks/money-core/index.mjs', content: 'x' }) !== undefined);
+      assert.ok(guardCheck(host, MASTER, 'write', { path: 'L0-l0-foundation-money/L0-1-l0-foundation-money-money-core/index.mjs', content: 'x' }) !== undefined);
     } finally {
       host.dispose();
     }

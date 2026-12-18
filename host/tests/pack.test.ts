@@ -57,7 +57,7 @@ async function bootPublishable(): Promise<{
 
   await harness.call('brick_init', { blueprint });
   // Point the project at the isolated registry, exactly as a user would in config.yaml.
-  const configPath = join(harness.root, '.dsh-brick/config.yaml');
+  const configPath = join(harness.root, '.dsh-bricks/.dsh-brick/config.yaml');
   writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
 
   // Every brick needs a real git repo for `pack` (git-archive cleanliness) — board is L0/local.
@@ -274,7 +274,7 @@ describe('host: brick_import_brick and the read-only guard', () => {
     // The consumer only declares the layers; it will import `board` into L0.
     const bare: Blueprint = { ...blueprint, bricks: [], contracts: [], edges: [], siblings: [] };
     await consumer.call('brick_init', { blueprint: bare });
-    const configPath = join(consumer.root, '.dsh-brick/config.yaml');
+    const configPath = join(consumer.root, '.dsh-bricks/.dsh-brick/config.yaml');
     writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${producer.registry}"`));
 
     const imported = asRecord(await consumer.call('brick_import_brick', { brick_id: 'board', layer: 'L0' }));
@@ -339,7 +339,7 @@ describe('host: brick_import_brick and the read-only guard', () => {
     const consumer = createHarness();
     createdHarnesses.push(consumer);
     await consumer.call('brick_init', { blueprint: { ...layeredBlueprintFixture(), bricks: [], contracts: [], edges: [], siblings: [] } });
-    const configPath = join(consumer.root, '.dsh-brick/config.yaml');
+    const configPath = join(consumer.root, '.dsh-bricks/.dsh-brick/config.yaml');
     writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${producer.registry}"`));
 
     const result = asRecord(await consumer.call('brick_import_brick', { brick_id: 'board', layer: 'L0' }));

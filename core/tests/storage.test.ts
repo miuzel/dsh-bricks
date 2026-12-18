@@ -235,19 +235,29 @@ describe('core/storage: config', () => {
 describe('core/storage: two-layer layout init', () => {
   it('creates the top-level deliverables, control plane and gitignore', () => {
     const { root } = init('no-siblings');
-    for (const rel of ['blueprint.yaml', 'contracts', 'integration', 'tests', 'scripts', '.gitignore']) {
-      assert.ok(existsSync(join(root, rel)), `missing ${rel}`);
-    }
+    // g-026: metadata deliverables live under the metadata root (`.dsh-bricks/`), content at the root.
     for (const rel of [
-      '.dsh-brick/config.yaml',
-      '.dsh-brick/layout.json',
-      '.dsh-brick/events.jsonl',
-      '.dsh-brick/runtime/bindings.json',
-      '.dsh-brick/proposals',
+      '.dsh-bricks/blueprint.yaml',
+      '.dsh-bricks/.gitignore',
+      'contracts',
+      'integration',
+      'tests',
+      'scripts',
     ]) {
       assert.ok(existsSync(join(root, rel)), `missing ${rel}`);
     }
-    const gitignore = readFileSync(join(root, '.gitignore'), 'utf8');
+    for (const rel of [
+      '.dsh-bricks/.dsh-brick/config.yaml',
+      '.dsh-bricks/.dsh-brick/layout.json',
+      '.dsh-bricks/.dsh-brick/events.jsonl',
+      '.dsh-bricks/.dsh-brick/runtime/bindings.json',
+      '.dsh-bricks/.dsh-brick/proposals',
+    ]) {
+      assert.ok(existsSync(join(root, rel)), `missing ${rel}`);
+    }
+    const gitignore = readFileSync(join(root, '.dsh-bricks', '.gitignore'), 'utf8');
+    // The metadata `.gitignore` is metadata-relative: it ignores the legacy `bricks/` container, the
+    // control-plane runtime/reports state and every brick directory the blueprint declares (g-026).
     for (const line of ['bricks/', '.dsh-brick/runtime/', '.dsh-brick/reports/']) {
       assert.ok(gitignore.split('\n').includes(line), `.gitignore must ignore ${line}`);
     }
@@ -277,11 +287,11 @@ describe('core/storage: two-layer layout init', () => {
 
   it('is idempotent and preserves an existing blueprint', () => {
     const { root, revision } = init('with-mock');
-    const before = readFileSync(join(root, 'blueprint.yaml'), 'utf8');
+    const before = readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8');
     const again = initStructure({ rootDir: root, blueprint: makeBlueprint({ revision: 99 }) });
     assert.equal(again.revision, revision);
-    assert.equal(readFileSync(join(root, 'blueprint.yaml'), 'utf8'), before);
-    assert.equal(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).length, 1, 'no duplicate init event');
+    assert.equal(readFileSync(join(root, '.dsh-bricks/blueprint.yaml'), 'utf8'), before);
+    assert.equal(readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') }).length, 1, 'no duplicate init event');
   });
 
   it('failIfExists refuses to clobber an existing blueprint', () => {
@@ -294,7 +304,7 @@ describe('core/storage: two-layer layout init', () => {
 
   it('writes structure.init as event #1 and revision === seq', () => {
     const { root } = init('no-siblings');
-    const events = readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+    const events = readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') });
     assert.equal(events.length, 1);
     assert.equal(events[0]!.type, 'structure.init');
     assert.equal(events[0]!.seq, 1);
@@ -325,7 +335,7 @@ describe('core/storage: CAS optimistic locking', () => {
     assert.equal(readBlueprintYaml(root).revision, 2);
     // The caller's event is the primary one (first in the batch); status bookkeeping for the
     // `scaffolded -> active` move follows it and is tagged with `batch_primary`.
-    const batch = readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).filter(
+    const batch = readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') }).filter(
       (e) => e.payload['revision'] === 2,
     );
     assert.equal(batch[0]!.type, 'blueprint.brick_upserted');
@@ -406,8 +416,8 @@ describe('core/storage: CAS optimistic locking', () => {
     const current = readBlueprintYaml(root);
     // Simulate a crash after the event append but before the file swap:
     writeFileSync(
-      join(root, '.dsh-brick/events.jsonl'),
-      `${readFileSync(join(root, '.dsh-brick/events.jsonl'), 'utf8')}${JSON.stringify({
+      join(root, '.dsh-bricks/.dsh-brick/events.jsonl'),
+      `${readFileSync(join(root, '.dsh-bricks/.dsh-brick/events.jsonl'), 'utf8')}${JSON.stringify({
         seq: 2,
         ts: new Date().toISOString(),
         actor: { kind: 'system' },
@@ -420,7 +430,7 @@ describe('core/storage: CAS optimistic locking', () => {
     assert.equal(result.revision, 2);
     assert.equal(readBlueprintYaml(root).revision, 2);
     // No seq collision: the new event takes the next free slot (3), never reusing 2.
-    const events = readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+    const events = readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') });
     assert.deepEqual(events.map((e) => e.seq), [1, 2, 3]);
     assert.equal(new Set(events.map((e) => e.seq)).size, events.length);
   });
@@ -437,7 +447,7 @@ describe('core/storage: CAS optimistic locking', () => {
 describe('core/storage: edit_mode routing', () => {
   function setMode(root: string, mode: (typeof EDIT_MODES)[number]): void {
     const config = readConfig(root);
-    writeFileSync(join(root, '.dsh-brick/config.yaml'), serializeConfig({ ...config, edit_mode: mode }));
+    writeFileSync(join(root, '.dsh-bricks/.dsh-brick/config.yaml'), serializeConfig({ ...config, edit_mode: mode }));
   }
 
   function destructiveDeleteEdge(bp: Blueprint): Blueprint {
@@ -518,11 +528,11 @@ describe('core/storage: edit_mode routing', () => {
 
     // blueprint.yaml byte-identical; only the proposal + event changed.
     const after = snapshotTree(root);
-    assert.equal(after['blueprint.yaml'], before['blueprint.yaml']);
+    assert.equal(after['.dsh-bricks/blueprint.yaml'], before['.dsh-bricks/blueprint.yaml']);
     assert.equal(readBlueprintYaml(root).revision, 1);
     const newFiles = Object.keys(after).filter((k) => !(k in before)).sort();
     // Only the proposal and the sequence allocator are new; the blueprint itself is untouched.
-    assert.deepEqual(newFiles, ['.dsh-brick/next-seq.json', '.dsh-brick/proposals/prop-0001.json']);
+    assert.deepEqual(newFiles, ['.dsh-bricks/.dsh-brick/next-seq.json', '.dsh-bricks/.dsh-brick/proposals/prop-0001.json']);
   });
 
   it('proposal-on-breaking: deleting a brick with its edges requires a Proposal', () => {
@@ -662,7 +672,7 @@ describe('core/storage: Proposal lifecycle', () => {
     assert.equal(all[0]!.id, id);
     assert.equal(getProposal(root, id).status, 'pending');
 
-    const events = readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+    const events = readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') });
     assert.equal(events.at(-1)!.type, 'proposal.created');
     assert.equal(readNextSeq(root).prop, 2);
   });
@@ -693,7 +703,7 @@ describe('core/storage: Proposal lifecycle', () => {
     const edited = editProposal({ rootDir: root, id, actor: user, title: 'Renamed proposal', note: 'tweak' });
     assert.equal(edited.title, 'Renamed proposal');
     assert.equal(edited.note, 'tweak');
-    assert.equal(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.edited');
+    assert.equal(readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.edited');
   });
 
   it('approves: re-checks CAS, applies atomically, bumps revision, writes proposal.approved', () => {
@@ -708,7 +718,7 @@ describe('core/storage: Proposal lifecycle', () => {
     assert.equal(stored.decided_by?.kind, 'user');
     assert.equal(stored.applied_revision, 2);
     assert.equal(stored.decision_note, 'looks good');
-    assert.equal(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.approved');
+    assert.equal(readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.approved');
   });
 
   /**
@@ -754,7 +764,7 @@ describe('core/storage: Proposal lifecycle', () => {
     const rejected = rejectProposal({ rootDir: root, id, actor: user, note: 'no' });
     assert.equal(rejected.status, 'rejected');
     assert.equal(readBlueprintYaml(root).revision, before.revision);
-    assert.equal(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.rejected');
+    assert.equal(readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') }).at(-1)!.type, 'proposal.rejected');
   });
 
   it('rejects approving/rejecting twice with PROPOSAL_NOT_PENDING', () => {
@@ -770,7 +780,7 @@ describe('core/storage: Proposal lifecycle', () => {
     const { root } = init('no-siblings');
     const id = pendingProposal(root);
     approveProposal({ rootDir: root, id, actor: user });
-    const state = projectEvents(readEvents({ file: join(root, '.dsh-brick/events.jsonl') }));
+    const state = projectEvents(readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') }));
     assert.equal(state.proposals[id]!.status, 'approved');
     assert.equal(state.proposals[id]!.decidedBy, 'user');
   });
@@ -783,7 +793,7 @@ describe('core/storage: B2 write-path state-machine enforcement', () => {
   }
 
   function eventsFile(root: string): string {
-    return join(root, '.dsh-brick/events.jsonl');
+    return join(root, '.dsh-bricks/.dsh-brick/events.jsonl');
   }
 
   /**
@@ -1149,7 +1159,7 @@ describe('core/storage: B4 approveProposal lands drift + mock invalidation', () 
   }
 
   function eventsFile(root: string): string {
-    return join(root, '.dsh-brick/events.jsonl');
+    return join(root, '.dsh-bricks/.dsh-brick/events.jsonl');
   }
 
   it('approving a breaking contract change really moves consumers to drifted (file + projection)', () => {
@@ -1272,7 +1282,7 @@ describe('core/storage: B4 approveProposal lands drift + mock invalidation', () 
  * entity*, which is a content question, not a revision-equality question.
  */
 describe('core/storage: g-019 approving a stale (cross-revision) proposal', () => {
-  const eventsFile = (root: string) => join(root, '.dsh-brick/events.jsonl');
+  const eventsFile = (root: string) => join(root, '.dsh-bricks/.dsh-brick/events.jsonl');
 
   /** A brick the proposal adds under its own layer: nothing else will touch it. */
   function withNewBrick(bp: Blueprint, id: string, title: string): Blueprint {
@@ -1781,7 +1791,7 @@ describe('core/storage: g-019 approving a stale (cross-revision) proposal', () =
     function legacyProposal(root: string, brickId: string): string {
       const bp = readBlueprintYaml(root);
       const id = createProposal({ rootDir: root, baseRevision: bp.revision, next: withNewBrick(bp, brickId, brickId), actor: master, title: brickId }).id;
-      const file = join(root, '.dsh-brick/proposals', `${id}.json`);
+      const file = join(root, '.dsh-bricks/.dsh-brick/proposals', `${id}.json`);
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
       delete parsed['base_snapshot'];
       writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
@@ -1918,7 +1928,7 @@ describe('core/storage: side events never pollute the REVISION_CONFLICT digest',
     // Another denial *at* revision 2 (a side event of the newest revision).
     deny('d.ts');
 
-    const events = readEvents({ file: join(root, '.dsh-brick/events.jsonl') });
+    const events = readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') });
     const denials = events.filter((e) => e.type === 'guard.write_denied');
     assert.equal(denials.length, 4);
     // Each denial records the revision live when it happened (not a seq-derived phantom revision).
@@ -1965,7 +1975,7 @@ describe('core/storage: side events never pollute the REVISION_CONFLICT digest',
       tool: 'write',
       decision: guardDecision('bricks/auth/x.ts'),
     });
-    for (const e of readEvents({ file: join(root, '.dsh-brick/events.jsonl') })) {
+    for (const e of readEvents({ file: join(root, '.dsh-bricks/.dsh-brick/events.jsonl') })) {
       const revision = e.payload['revision'];
       assert.ok(
         typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 1,

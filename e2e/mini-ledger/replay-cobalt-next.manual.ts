@@ -173,7 +173,7 @@ try {
   console.log(`  ${propD} refused by name: ${msg.slice(0, 160)}…`);
 
   // ---- 5. the blueprint on disk is the real one, and it advanced ----------------------------
-  const final = readFileSync(join(project, 'blueprint.yaml'), 'utf8');
+  const final = readFileSync(join(project, '.dsh-bricks/blueprint.yaml'), 'utf8');
   const finalRevision = Number(/^revision:\s*(\d+)$/m.exec(final)![1]);
   assert.ok(finalRevision > 43, 'the replay advanced the revision well past the original 42');
   console.log(`replay finished at revision ${finalRevision} (started at 42) — no proposal stuck at its creation base`);

@@ -56,9 +56,9 @@ interface Footprint {
 
 function footprint(host: E2EHost): Footprint {
   return {
-    blueprint: readText(host.root, 'blueprint.yaml'),
+    blueprint: readText(host.root, '.dsh-bricks/blueprint.yaml'),
     revision: host.handle.service.readBlueprint().revision,
-    events: readText(host.root, '.dsh-brick/events.jsonl'),
+    events: readText(host.root, '.dsh-bricks/.dsh-brick/events.jsonl'),
   };
 }
 

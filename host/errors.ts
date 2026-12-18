@@ -49,6 +49,8 @@ export const HTTP_STATUS_BY_CODE: Readonly<Record<string, number>> = {
   PROPOSAL_CONFLICT: 409,
   UNAUTHORIZED_ACTOR: 403,
   WRITE_GUARD_DENIED: 403,
+  // g-026: the project is still on the pre-g-026 layout (`.dsh-brick-project/`); migrate first.
+  LEGACY_LAYOUT: 409,
 };
 
 /** Errors the host itself raises (not produced by the engine). */

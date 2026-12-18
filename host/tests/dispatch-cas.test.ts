@@ -165,7 +165,7 @@ describe('hard constraint #3 — Contract-Before-Dispatch', () => {
 
       assert.equal(result.ok, undefined, `expected success, got ${JSON.stringify(result)}`);
       const directivePath = result.directivePath!;
-      assert.match(directivePath, /^\.dsh-brick\/directives\/dir-\d{4}\.md$/);
+      assert.match(directivePath, /^\.dsh-bricks\/\.dsh-brick\/directives\/dir-\d{4}\.md$/);
       assert.ok(existsSync(join(h.root, directivePath)), 'directive markdown must be written to disk');
       const text = readFileSync(join(h.root, directivePath), 'utf8');
       assert.match(text, /foundation-api/, 'the directive must snapshot the contract list');
@@ -266,7 +266,7 @@ describe('hard constraint #4 — dual-end CAS', () => {
   it('leaves the blueprint byte-identical after a CAS rejection (zero side effects)', async () => {
     const h = await harnessWithContract();
     try {
-      const file = join(h.root, 'blueprint.yaml');
+      const file = join(h.root, '.dsh-bricks/blueprint.yaml');
       await h.call('brick_set_layers', {
         layers: [{ id: 'L0', level: 0, title: 'Foundation' }],
         base_revision: revisionOf(h),

@@ -12,9 +12,12 @@
 # - `id` 保留内部插件名 `dsh-bricks-host`，用户层 patch 可按 id 覆盖 config。
 # - `config.root` 相对**操作所属 workspace**（会话 cwd / 请求 workspace）解析，其次回退到
 #   部署级 sandboxPolicy.workspaceRoot；绝不回退到宿主进程 cwd（见 host/index.ts 的 resolveRoot）。
-#   默认 `.dsh-brick-project` 是显式子目录，避免在任意项目里直接散落 blueprint.yaml。
+#   g-026：默认 `.dsh-bricks` 是**元数据根**的名字——项目根就是 workspace 本身，
+#   元数据落在 `<workspace>/.dsh-bricks/`（与 `.dsh-graph/` 对齐），砖块与交付物位于项目根。
+#   旧项目（`<workspace>/.dsh-brick-project/`）按存在性自动识别为项目根并可直接运行 `brick_migrate_layout`。
+#   传一个绝对路径或自定义相对名则该项目目录即为根（root 语义保持）。
 - insert:
     - id: dsh-bricks-host
       name: dsh-bricks
       config:
-        root: .dsh-brick-project
+        root: .dsh-bricks

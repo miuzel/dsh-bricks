@@ -74,8 +74,8 @@ describe('nested workspaces and supervisor orchestration', () => {
       assert.equal(toplevel, brickDir, 'the brick workspace must be its own repository root');
 
       // The master repo is untouched by provisioning: `bricks/` is gitignored by brick_init.
-      assert.equal(existsSync(join(h.root, '.gitignore')), true);
-      const gitignore = readFileSync(join(h.root, '.gitignore'), 'utf8');
+      assert.equal(existsSync(join(h.root, '.dsh-bricks', '.gitignore')), true);
+      const gitignore = readFileSync(join(h.root, '.dsh-bricks', '.gitignore'), 'utf8');
       assert.match(gitignore, /^bricks\/$/m, 'bricks/ must be ignored so provisioning cannot dirty the master repo');
     } finally {
       h.dispose();
