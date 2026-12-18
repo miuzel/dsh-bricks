@@ -48,24 +48,37 @@ export type ActivationReason = 'skill-tool' | 'skill-invocation' | 'restored';
  * Keyed by the Agent object (not the session id) on purpose: an Agent identity is what the tool
  * registry gates on, and two live Agents must never share an activation just because a session id
  * was reused after a resume.
+ *
+ * Activation is a **transition**: a listener is told about `(agent, reason)` exactly once per Agent,
+ * on the call where it first became activated (`isNew`). The store of "which Agents loaded the
+ * skill" is not the same thing as "which Agents were granted a tool surface" (g-024): the grant
+ * decision, the roster check and the notice live with the listener in `host/index.ts`, and a
+ * re-trigger/reload tells an already-activated Agent nothing.
  */
 export class ActivationRegistry {
   private readonly activated = new Map<AgentLike, ActivationReason>();
-  private readonly listeners = new Set<(agent: AgentLike, reason: ActivationReason) => void>();
+  private readonly listeners = new Set<
+    (agent: AgentLike, reason: ActivationReason, info: { readonly isNew: boolean }) => void
+  >();
 
-  /** Record activation; returns whether this call was the transition (so callers publish once). */
+  /**
+   * Record activation; returns whether this call was the transition (so callers publish once).
+   *
+   * Listeners hear **every** `activate` attempt, with `isNew` telling them whether it was the
+   * transition. Re-triggers/reloads must not be conflated with a first activation.
+   */
   activate(agent: AgentLike | undefined, reason: ActivationReason): boolean {
     if (agent === undefined || agent === null) return false;
-    if (this.activated.has(agent)) return false;
-    this.activated.set(agent, reason);
+    const isNew = !this.activated.has(agent);
+    if (isNew) this.activated.set(agent, reason);
     for (const listener of [...this.listeners]) {
       try {
-        listener(agent, reason);
+        listener(agent, reason, { isNew });
       } catch {
         // A listener failure must not un-activate the session it was told about.
       }
     }
-    return true;
+    return isNew;
   }
 
   isActivated(agent: AgentLike | undefined): boolean {
@@ -82,7 +95,20 @@ export class ActivationRegistry {
     this.activated.delete(agent);
   }
 
-  onActivate(listener: (agent: AgentLike, reason: ActivationReason) => void): () => void {
+  /** Visit every activated Agent (used to keep the tool roster in step with the bindings). */
+  forEach(listener: (agent: AgentLike, reason: ActivationReason) => void): void {
+    for (const [agent, reason] of [...this.activated]) {
+      try {
+        listener(agent, reason);
+      } catch {
+        // One bad entry must not stop the rest of the roster from being maintained.
+      }
+    }
+  }
+
+  onActivate(
+    listener: (agent: AgentLike, reason: ActivationReason, info: { readonly isNew: boolean }) => void,
+  ): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);

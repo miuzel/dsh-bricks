@@ -34,6 +34,7 @@ import { createMasterWriteGuard } from './guard.ts';
 import { loadPromptAssets, registerPrompts } from './prompt.ts';
 import {
   MASTER_TOOL_SURFACE,
+  REPORT_TOOL_NAME,
   SUPERVISOR_TOOL_SURFACE,
   createToolRegistry,
   makeReportTool,
@@ -265,9 +266,16 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   const toolVisibility = toolRegistry.visibility;
   if (!hooksInstalled) log('module resolve hooks unavailable (Node without module.registerHooks); anchor resolution only');
 
+  /**
+   * `brick_report_brick` is the supervisor's session-exclusive tool: it is registered on that
+   * Agent's own context (`makeReportTool`), never in the shared registry (whose definitions are
+   * the Master catalogue). Asking the registry to grant it throws "not registered" and would abort
+   * the whole grant, so the registry is given only the names it knows while the ledger keeps the
+   * full panel.
+   */
   const grant = (agent: AgentLike, names: readonly string[]): void => {
     surface.grant(agent, names);
-    hostRegistry?.set(agent, names);
+    hostRegistry?.set(agent, names.filter((name) => name !== REPORT_TOOL_NAME));
   };
   const revoke = (agent: AgentLike): void => {
     surface.revoke(agent);
@@ -275,30 +283,115 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   };
 
   /**
-   * Which surface an Agent gets once activated.
+   * Which surface an Agent may hold right now, or `null` for "no brick tool at all".
    *
-   * A brick supervisor sees the read-only four plus its report channel; everybody else who loaded
-   * the skill sees the full Master catalogue. The two are decided from the *repo bindings*, not from
-   * who the user is, so a session cannot promote itself by claiming a role in text.
+   * The decision is made from the **repo bindings**, not from the fact that a session loaded the
+   * skill (g-024). There are three answers, and only two of them are a surface:
+   *
+   * - a bound brick supervisor (any repo) sees the read-only four plus its report channel;
+   * - the repo's **current** `master_session_id` sees the full Master catalogue;
+   * - a repo with **no** Master bound yet (`master_session_id === null`) hands the Master catalogue
+   *   to a session that loads the skill: that is the first-Master bootstrap, which ends the moment
+   *   the claim is written. This is the one path where loading the skill is still enough.
+   * - every other session — an ordinary session, or a **previous** Master that has since been
+   *   superseded by another claim — sees nothing.
+   *
+   * The binding is read live from disk per activation (bindings.json is small), so a claim written
+   * by another path is seen at once. This must not depend on `services.roots()` being warm: after a
+   * process restart the plugin may not have resolved any root yet, and it is exactly that cold
+   * activation (the superseded Master A loading the skill) the defect was about.
    */
-  const surfaceFor = (agent: AgentLike): readonly string[] => {
-    const sessionId = agent.session?.id ?? agent.id ?? null;
-    if (sessionId !== null && isSupervisorSession(services, sessionId)) return SUPERVISOR_TOOL_SURFACE;
-    return MASTER_TOOL_SURFACE;
+  const surfaceFor = (agent: AgentLike): readonly string[] | null => {
+    const sessionId = sessionIdOf(agent);
+    if (sessionId === null) return null;
+    // Supervisors are recognised from bindings on disk too (warm or cold start).
+    if (isSupervisorSession(services, sessionId) || findSupervisorTarget(ctx, config, services, agent, sessionId) !== null) {
+      return SUPERVISOR_TOOL_SURFACE;
+    }
+    const own = tryResolve(roots, agent, 'activation');
+    if (own !== null) {
+      const master = masterOf(own.rootDir);
+      if (master === undefined) return null; // an unreadable binding is "not the Master"
+      if (master === null) return MASTER_TOOL_SURFACE; // first-Master bootstrap (claim not written yet)
+      return master === sessionId ? MASTER_TOOL_SURFACE : null;
+    }
+    // No resolvable own workspace: examine the known candidate roots. A candidate already bound to
+    // someone else means this session is not the Master; with no binding anywhere, the bootstrap
+    // stays open (a tool call will answer HOST_WORKSPACE_UNRESOLVED honestly).
+    const masters = candidateRootsOf(ctx, config, services, agent).map(masterOf);
+    if (masters.includes(sessionId)) return MASTER_TOOL_SURFACE;
+    if (masters.some((m) => m !== null)) return null;
+    return masters.some((m) => m === undefined) ? null : MASTER_TOOL_SURFACE;
   };
 
-  activation.onActivate((agent, reason) => {
-    const names = surfaceFor(agent);
-    grant(agent, names);
+  activation.onActivate((agent, reason, info) => {
+    const panel = surfaceFor(agent);
     const sessionId = String(agent.session?.id ?? agent.id ?? '?');
-    log(`activated session ${sessionId} via ${reason}: ${names.length} tools`);
+    if (panel === null) {
+      // Not the repo's Master and not any brick's supervisor: revoke whatever an earlier binding
+      // may have left on this Agent (a superseded Master must not keep brick_* tools) and stay
+      // silent. No grant, no activation notice — the session is never woken by a stale identity.
+      revoke(agent);
+      if (info.isNew) log(`activation ignored for session ${sessionId} via ${reason}: not the bound master or a supervisor`);
+      return;
+    }
+    if (!info.isNew) {
+      // Already activated and still entitled: re-apply the current surface quietly. The notice was
+      // delivered on the transition; a reload/retry must not wake the session again.
+      grant(agent, panel);
+      log(`activation re-checked for session ${sessionId} via ${reason}: ${panel.length} tools`);
+      return;
+    }
+    grant(agent, panel);
+    log(`activated session ${sessionId} via ${reason}: ${panel.length} tools`);
     // The catalogue changes for the *next* step (see `host/activation.ts` §3 and
     // `scripts/probe-pre-step-order.mjs`). Say so to the model in the same turn, so it does not read
     // the one-step lag as a gating policy and burn a step hunting for a way to re-inject the tools.
     // `sessionId` is bound here rather than re-derived in the helper: the message id must name the
     // session the notice lands in (g-015).
-    noteActivationTiming(agent, { sessionId, nextSeq: nextMessageSeq }, reason, names.length, log);
+    noteActivationTiming(agent, { sessionId, nextSeq: nextMessageSeq }, reason, panel.length, log);
   });
+
+  // -- passive observation (§6.4) + activation -----------------------------
+  const disposers: (() => void)[] = [];
+
+  // Activation signals first, so a `skill` result already grants tools in the same step.
+  disposers.push(registerActivation(ctx, activation, log));
+
+  /**
+   * Re-derive the roster after a Master-binding change (g-024).
+   *
+   * A Master surface is only valid while the session is the repo's bound `master_session_id`. When
+   * a claim moves that binding (a direct `service.bindMaster`, a seeded bindings.json, another path
+   * that rewrites it), the superseded Agent must lose the tools immediately — and must not be woken
+   * or re-granted on any later activation signal. Entitled sessions (the new Master, supervisors)
+   * are topped up to their current panel; everyone else is revoked.
+   */
+  const revokeStale = (): void => {
+    activation.forEach((agent) => {
+      const panel = surfaceFor(agent);
+      const current = surface.namesOf(agent);
+      if (panel === null) {
+        if (current.length > 0) {
+          revoke(agent);
+          log(`revoked tools from superseded session ${String(agent.session?.id ?? agent.id ?? '?')}`);
+        }
+        return;
+      }
+      if (!sameNames(current, panel)) grant(agent, panel);
+    });
+  };
+
+  for (const root of services.roots()) {
+    try {
+      const unsubscribe = services.get(root).subscribe((event) => {
+        if (event.type === 'state/changed' && event.payload['op'] === 'claim_master') revokeStale();
+      });
+      disposers.push(unsubscribe);
+    } catch {
+      // An uninitialized root has nothing to maintain yet.
+    }
+  }
 
   // -- write guard (hard constraint #1) ------------------------------------
   const guard = createMasterWriteGuard({
@@ -314,12 +407,6 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   // The situation text is evaluated per assembly; it reports the plugin's own repo when it has one
   // and says "no workspace context yet" instead of inventing a path (defect D).
   const prompts = registerPrompts(ctx, () => service ?? firstLazyService(services), assets, log);
-
-  // -- passive observation (§6.4) + activation -----------------------------
-  const disposers: (() => void)[] = [];
-
-  // Activation signals first, so a `skill` result already grants tools in the same step.
-  disposers.push(registerActivation(ctx, activation, log));
 
   try {
     const off = ctx.on('session/event', ((session: { id?: string }, event: { type: string; data?: Record<string, unknown> }) => {
@@ -366,7 +453,7 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   // the supervisor session setup that the host's own resume setup does not know about.
   try {
     const off = ctx.on('agent/created', (({ agent }: { agent: AgentLike }) => {
-      restoreActivation(agent, definitions, activation, grant, log);
+      restoreActivation(agent, definitions, activation, log);
       restoreSupervisorSurface(agent);
     }) as never);
     if (typeof off === 'function') disposers.push(off);
@@ -645,12 +732,18 @@ export interface AgentToolRegistryLike {
   set(agent: AgentLike, names: readonly string[]): void;
 }
 
-/** Restore activation for a resumed Agent from the tools its last request declared. */
+/**
+ * Restore activation for a resumed Agent from the tools its last request declared.
+ *
+ * The restore only decides **that the session was activated** (it loaded the skill before the
+ * restart); it never decides the tool surface itself. `activation.activate` drives the same
+ * roster-checked `onActivate` listener as every other path (g-024), so a resumed session that is
+ * no longer the bound Master (or any supervisor) is activated-but-empty, not re-granted.
+ */
 function restoreActivation(
   agent: AgentLike,
   definitions: readonly ToolDefinition[],
   activation: ActivationRegistry,
-  grant: (agent: AgentLike, names: readonly string[]) => void,
   log: (message: string) => void,
 ): void {
   if (activation.isActivated(agent)) return;
@@ -661,7 +754,6 @@ function restoreActivation(
   if (!hadOurTools) return;
   const reason: ActivationReason = 'restored';
   activation.activate(agent, reason);
-  grant(agent, declared.filter((name) => known.has(name)));
   log(`restored activation for session ${String(agent.session?.id ?? agent.id ?? '?')}`);
 }
 
@@ -671,6 +763,20 @@ function tryResolve(roots: RootResolver, agent: AgentLike | undefined, operation
   } catch {
     return null;
   }
+}
+
+/** The session id an Agent carries, or `null` when it has none (an identity-less stand-in). */
+export function sessionIdOf(agent: AgentLike | undefined): string | null {
+  if (agent === undefined || agent === null) return null;
+  const id = agent.session?.id ?? agent.id ?? null;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+/** Two tool-name lists are the same set (order is not significant for a grant). */
+function sameNames(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(a);
+  return b.every((name) => set.has(name));
 }
 
 function isSupervisorSession(services: ServiceRegistry, sessionId: string): boolean {
@@ -683,6 +789,74 @@ function isSupervisorSession(services: ServiceRegistry, sessionId: string): bool
     }
   }
   return false;
+}
+
+/**
+ * Read one repo's `master_session_id` from disk: `string` when bound, `null` when the file is
+ * missing or names no Master, `undefined` when the file is unreadable/corrupt (never "bootstrap").
+ */
+function masterOf(rootDir: string): string | null | undefined {
+  try {
+    return readBindings(rootDir).master_session_id;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Repo roots that could belong to `agent`, discovered read-only (no `services.get`, no writes).
+ *
+ * The same candidates {@link findSupervisorTarget} walks: roots already resolved by this instance,
+ * the absolute configured root, every DSH workspace directory, the sandbox policy root, and every
+ * ancestor of the session cwd (a nested brick workspace resolves upward to its master repo).
+ * Needed on a cold start, when the plugin has not resolved any root yet (g-024).
+ */
+function candidateRootsOf(
+  ctx: Context,
+  config: BricksPluginConfig | undefined,
+  services: ServiceRegistry,
+  agent: AgentLike,
+): readonly string[] {
+  const candidates = new Set<string>();
+  for (const rootDir of services.roots()) candidates.add(rootDir);
+
+  const configured = typeof config?.root === 'string' && config.root.length > 0 ? config.root : DEFAULT_ROOT_DIRNAME;
+  if (isAbsolute(configured)) {
+    candidates.add(canonicalize(configured));
+    // An absolute configured root is the only repo any operation resolves to.
+    return [...candidates];
+  }
+  const addRootFor = (workspace: string): void => {
+    if (!isAbsolute(workspace)) return;
+    candidates.add(canonicalize(resolve(workspace, configured)));
+  };
+
+  const workspaceRegistry = ctx.get('workspaceRegistry') as
+    | { list?: () => readonly { readonly path?: unknown }[] }
+    | undefined;
+  if (workspaceRegistry !== undefined && typeof workspaceRegistry.list === 'function') {
+    try {
+      for (const workspace of workspaceRegistry.list()) {
+        if (typeof workspace.path === 'string') addRootFor(workspace.path);
+      }
+    } catch {
+      // The registry is optional; the cwd candidates below still apply.
+    }
+  }
+  const policy = ctx.get('sandboxPolicy') as { readonly workspaceRoot?: unknown } | undefined;
+  if (typeof policy?.workspaceRoot === 'string') addRootFor(policy.workspaceRoot);
+
+  const cwd = sessionCwdOf(agent);
+  if (cwd !== null) {
+    let dir = canonicalize(cwd);
+    for (;;) {
+      addRootFor(dir);
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return [...candidates];
 }
 
 /** The repo/brick a bound supervisor session belongs to, for host-initiated Agent restores (g-023). */
@@ -729,56 +903,7 @@ function findSupervisorTarget(
     return null;
   };
 
-  for (const rootDir of services.roots()) {
-    const brickId = brickIn(rootDir);
-    if (brickId !== null) return { rootDir, brickId, service: services.get(rootDir) };
-  }
-
-  const configured = typeof config?.root === 'string' && config.root.length > 0 ? config.root : DEFAULT_ROOT_DIRNAME;
-  const absoluteRoot = isAbsolute(configured) ? canonicalize(configured) : null;
-  if (absoluteRoot !== null) {
-    const brickId = brickIn(absoluteRoot);
-    if (brickId !== null) return { rootDir: absoluteRoot, brickId, service: services.get(absoluteRoot) };
-    // With an absolute configured root, every operation resolves to that one directory; there is no
-    // other candidate to try.
-    return null;
-  }
-  const relativeRoot = configured;
-
-  const candidates = new Set<string>();
-  const addRootFor = (workspace: string): void => {
-    if (!isAbsolute(workspace)) return;
-    candidates.add(canonicalize(resolve(workspace, relativeRoot)));
-  };
-
-  const workspaceRegistry = ctx.get('workspaceRegistry') as
-    | { list?: () => readonly { readonly path?: unknown }[] }
-    | undefined;
-  if (workspaceRegistry !== undefined && typeof workspaceRegistry.list === 'function') {
-    try {
-      for (const workspace of workspaceRegistry.list()) {
-        if (typeof workspace.path === 'string') addRootFor(workspace.path);
-      }
-    } catch {
-      // The registry is optional; the cwd candidates below still apply.
-    }
-  }
-  const policy = ctx.get('sandboxPolicy') as { readonly workspaceRoot?: unknown } | undefined;
-  if (typeof policy?.workspaceRoot === 'string') addRootFor(policy.workspaceRoot);
-
-  const cwd = sessionCwdOf(agent);
-  if (cwd !== null) {
-    let dir = canonicalize(cwd);
-    for (;;) {
-      addRootFor(dir);
-      const parent = dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  }
-
-  for (const rootDir of candidates) {
-    if (services.has(rootDir)) continue; // already checked above
+  for (const rootDir of candidateRootsOf(ctx, config, services, agent)) {
     const brickId = brickIn(rootDir);
     if (brickId !== null) return { rootDir, brickId, service: services.get(rootDir) };
   }

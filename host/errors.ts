@@ -63,6 +63,7 @@ export type HostErrorCode =
   | 'MODEL_SELECTION_UNAVAILABLE'
   | 'AGENT_PRESET_UNAVAILABLE'
   | 'TOOL_NOT_ACTIVATED'
+  | 'MASTER_ALREADY_CLAIMED'
   | 'BAD_JSON';
 
 const HOST_STATUS_BY_CODE: Readonly<Record<HostErrorCode, number>> = {
@@ -82,6 +83,9 @@ const HOST_STATUS_BY_CODE: Readonly<Record<HostErrorCode, number>> = {
   AGENT_PRESET_UNAVAILABLE: 409,
   // A tool nobody was granted is a refusal of authority, not a missing server capability.
   TOOL_NOT_ACTIVATED: 403,
+  // g-024: another session already holds the exclusive Master binding; the caller cannot take it
+  // over by claiming. A project-state conflict (409), not malformed input.
+  MASTER_ALREADY_CLAIMED: 409,
   BAD_JSON: 400,
 };
 

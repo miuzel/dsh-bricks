@@ -512,12 +512,29 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_claim_master',
       description:
         'Bind the current session as this repo\'s Brick Master (.dsh-brick/runtime/bindings.json). ' +
-        'The out-of-bounds write guard and the situational prompt activate for this session only.',
+        'The out-of-bounds write guard and the situational prompt activate for this session only. ' +
+        'Only the first claim is takeable; a repo that already has a (still bound) Master refuses ' +
+        'a claim from any other session — a superseded Master must not be silently replaced.',
       parameters: { type: 'object', properties: {} },
       run: (_args, exec, _deps, call) => {
         const sessionId = callerSessionId(exec);
         if (sessionId === null) {
           throw new BricksError('INVALID_INPUT', 'brick_claim_master must be called from a session.', {});
+        }
+        // g-024: claim ownership is exclusive, so a second session cannot silently steal the
+        // binding (and thereby wake/keep the "wrong" session's tools). Only two claims are allowed:
+        // the first one (no Master bound yet), or the current Master re-claiming itself. A takeover
+        // is an explicit out-of-band action (rewrite/clear `bindings.json`), never an implicit
+        // side effect of a tool call; the roster listener then revokes the old Master's surface.
+        const current = call.service.readBindings().master_session_id;
+        if (current !== null && current !== sessionId) {
+          throw new HostError(
+            'MASTER_ALREADY_CLAIMED',
+            `This repo is already bound to another Brick Master session (${current}); ` +
+              `"${sessionId}" cannot take it over. Ask the current Master to stop, or clear the ` +
+              'binding in .dsh-brick/runtime/bindings.json, before claiming again.',
+            { master_session_id: current, caller_session_id: sessionId },
+          );
         }
         call.service.bindMaster(sessionId);
         return { ok: true, master_session_id: sessionId };
@@ -962,6 +979,12 @@ export function createMasterTools(deps: ToolContextDeps): readonly ToolDefinitio
     execute: (args: unknown, exec: ToolRunContext) =>
       guarded(() => {
         const agent = exec?.agent;
+        // Two gates, both before any body code (g-024):
+        // 1. the session must have loaded dsh-bricks-master at some point (the activation ledger);
+        // 2. it must be **entitled right now** — the repo's current Master, or a bound supervisor
+        //    of some brick. Activation alone is no longer sufficient: a session that loaded the
+        //    skill without a binding (or whose Master binding was superseded) must be refused even
+        //    if a stale catalogue still offers the tool.
         if (!deps.activation.isActivated(agent)) {
           throw new HostError(
             'TOOL_NOT_ACTIVATED',
@@ -970,11 +993,56 @@ export function createMasterTools(deps: ToolContextDeps): readonly ToolDefinitio
           );
         }
         const root = deps.roots.forSession(agent, spec.name);
+        if (!isEntitled(deps, agent, root.rootDir, spec.name)) {
+          throw new HostError(
+            'TOOL_NOT_ACTIVATED',
+            `"${spec.name}" is only available to the bound Brick Master or a bound brick supervisor.`,
+            { tool: spec.name },
+          );
+        }
         const service = deps.services.get(root.rootDir);
         const call: BoundCall = { service, orchestrator: deps.orchestratorFor(service), root };
         return spec.run(new Args(args), exec, deps, call);
       }),
   }));
+}
+
+/**
+ * Is this calling session entitled to execute `toolName` right now (g-024)?
+ *
+ * Decided from the durable bindings rather than from an in-memory grant. The rule is per tool:
+ *
+ * - the **current** `master_session_id` of the repo the workspace resolves to — or, while no
+ *   Master is bound yet (`master_session_id === null`), any activated session (the first-Master
+ *   bootstrap that lets `brick_init` run before `brick_claim_master`) — may run any Master tool;
+ * - a bound **brick supervisor** of that repo may run only the read-only four that make up the
+ *   rest of its surface, never a Master-only write even if a stale catalogue offers it;
+ * - a superseded Master, an unrelated session, or an unreadable repo: nothing.
+ *
+ * A session with no resolvable workspace never reaches here (`forSession` answers
+ * `HOST_WORKSPACE_UNRESOLVED` first, which is the honest code for "no repo").
+ */
+function isEntitled(deps: ToolContextDeps, agent: ToolRunContext['agent'], rootDir: string, toolName: string): boolean {
+  const candidate = agent?.session?.id ?? agent?.id ?? null;
+  const sessionId = typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+  if (sessionId === null) return false;
+  // `brick_claim_master` is decided inside its body: unbound → first-Master claim, same session →
+  // idempotent re-claim, another session → MASTER_ALREADY_CLAIMED. Giving that decision a specific
+  // code matters when a stale catalogue still offers the tool to a superseded session; it does
+  // NOT make the tool visible (that is the grant ledger's job) and it cannot steal the binding.
+  if (toolName === 'brick_claim_master') return true;
+  try {
+    const service = deps.services.get(rootDir);
+    if (service.brickForSupervisorSession(sessionId) !== null) {
+      return (SUPERVISOR_READ_ONLY_TOOL_NAMES as readonly string[]).includes(toolName);
+    }
+    const bindings = service.readBindings();
+    if (bindings.master_session_id === null) return true;
+    return bindings.master_session_id === sessionId;
+  } catch {
+    // An unreadable/uninitialized repo is "not entitled", never a broken dispatch.
+    return false;
+  }
 }
 
 /** The path of the User-Only publish-approval route, relative to {@link API_PREFIX}. */

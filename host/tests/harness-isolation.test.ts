@@ -26,7 +26,6 @@ import { blueprintFixture, createHarness } from './harness.ts';
 import { emitScopedWaterfall, emitToolResult, type AgentDefaultModelSelection } from './mock-host.ts';
 import { createMessageSequence } from '../message-id.ts';
 
-const MASTER = 'isolation-master';
 const FRESH = 'isolation-fresh';
 
 /** A pre-step payload carrying the `/dsh-bricks-master` gesture, exactly as the host emits it. */
@@ -101,13 +100,15 @@ describe('g-015 att-006 — harness isolation (the property that makes concurren
   it('one harness\' activation notice reaches its own agent only (one gesture, one notice)', async () => {
     // Both harnesses use the *same* session id, which is what made this reproducible: the notice
     // used to be produced once per live harness that observed the step.
+    // g-024: the notice is delivered only to the repo's bound Master, so FRESH is made the Master
+    // in both harnesses — what this case pins is *which harness* observed the gesture.
     const a = createHarness();
     const b = createHarness();
     try {
-      await a.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await a.call('brick_claim_master', {}, MASTER);
-      await b.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await b.call('brick_claim_master', {}, MASTER);
+      await a.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await a.call('brick_claim_master', {}, FRESH);
+      await b.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await b.call('brick_claim_master', {}, FRESH);
       // Live agents on both sides (a stand-in silently drops `followup`).
       await a.agents.create({ sessionId: FRESH as never });
       await b.agents.create({ sessionId: FRESH as never });
