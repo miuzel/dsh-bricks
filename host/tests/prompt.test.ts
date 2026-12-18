@@ -436,6 +436,12 @@ describe('dsh-bricks-master skill', () => {
       assert.ok(skill!.content.length > 500, 'the skill body must be a real guide, not a stub');
       assert.match(skill!.content, /Human Gate/);
       assert.match(skill!.content, /brick_dispatch_directive/);
+      // g-027: the guide must steer the Master to delegate brick work, not do it itself.
+      assert.match(skill!.content, /brick_bind_supervisor/, 'dispatch sequence must name the bind step');
+      assert.match(skill!.content, /brick_inspect_brick/, 'the loop must tell the Master how to verify a report');
+      assert.match(skill!.content, /必须分派/, 'the delegate-vs-diy rule must be stated');
+      assert.match(skill!.content, /不要.{0,12}代写|不得.{0,12}代写|不要.{0,12}代改|不得.{0,12}代改/, 'self-doing brick work must be forbidden');
+      assert.match(skill!.content, /重新冻结/, 'contract-change-then-redispatch path must stay');
     } finally {
       h.dispose();
     }
@@ -445,12 +451,18 @@ describe('dsh-bricks-master skill', () => {
     const assets = loadPromptAssets();
     assert.ok(assets.masterSkill.includes('Brick Master'));
     assert.ok(assets.guideHint.length > 0);
+    // g-027: when the asset cannot be read the fallback must still steer toward dispatch.
+    assert.match(assets.guideHint, /brick_dispatch_directive/);
+    assert.match(assets.guideHint, /不要.{0,8}代写|never edit/i);
 
     // A bogus override must degrade to the fallback rather than throw during apply().
     process.env['DSH_BRICKS_PROMPT_DIR'] = '/nonexistent/prompts';
     try {
       const fallback = loadPromptAssets();
       assert.ok(fallback.masterSkill.length > 0, 'a missing asset directory must not yield empty text');
+      assert.match(fallback.masterSkill, /brick_dispatch_directive/, 'the fallback must carry the dispatch orientation');
+      assert.match(fallback.masterSkill, /brick_bind_supervisor/);
+      assert.match(fallback.guideHint, /brick_dispatch_directive/);
     } finally {
       delete process.env['DSH_BRICKS_PROMPT_DIR'];
     }

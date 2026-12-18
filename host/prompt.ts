@@ -36,13 +36,37 @@ import type { BricksService } from './service.ts';
 /** Fallback body used when `prompts/master-skill.md` cannot be read. */
 const FALLBACK_MASTER_SKILL = `# dsh-bricks Master guide
 
+You (the Brick Master) partition and orchestrate; you do not write brick source code yourself.
+You may write top-level deliverables (blueprint.yaml, contracts/, mocks/, integration/, tests/,
+scripts/, .dsh-brick/). Work that belongs to a brick (its implementation, fixes, new features,
+tests inside it) MUST be dispatched with brick_dispatch_directive to that brick's supervisor —
+never edit bricks/<id>/** or the brick.path directory directly and never route around the write guard.
+
+Standard dispatch sequence:
+1. Locate the brick from the blueprint (brick_get_blueprint); if unsure which brick owns the work, read
+   the contracts/edges first and ask the user — do not guess.
+2. brick_bind_supervisor if the brick has no supervisor yet (its workspace must exist first).
+3. brick_dispatch_directive with brick_id, title and instructions: state the scope, acceptance
+   criteria and what NOT to touch. One directive per brick. The contract snapshot, sibling mock
+   wiring and acceptance checklist are added automatically — do not restate them.
+4. Wait for brick_report_brick (progress / blocked / contract-question / ready). On ready, verify with
+   brick_inspect_brick and brick_verify_contracts before moving on.
+Same layer: bricks may be dispatched in parallel. Cross layer: wait for upstream ready + verified.
+Any contract change: revise and re-freeze the contract first, then dispatch again — never edit a
+brick's interface locally to make something compile.
+
 Work loop: layers -> contracts (frozen) -> provision workspaces -> bind supervisors -> dispatch by layer
 -> verify against mocks -> integrate. Freeze a contract before dispatching the brick that touches it.
 Report contract doubts through brick_report_brick, never by editing a brick's source or interface.`;
 
 /** Fallback guide hint injected when the asset is missing. */
 const FALLBACK_GUIDE_HINT = `dsh-bricks: this repo is a brick master repo. Use the brick_* tools to read and change
-blueprint.yaml, and brick_dispatch_directive (never direct edits) to change a brick's source.`;
+blueprint.yaml. Top-level deliverables (blueprint.yaml, contracts/, mocks/, integration/, tests/,
+scripts/, .dsh-brick/) are yours. Never edit a brick's source directly; a brick's work (implementation,
+fixes, new features) must be dispatched to that brick's supervisor with brick_dispatch_directive — bind
+the supervisor first with brick_bind_supervisor if none exists. Freeze contracts before dispatching, and
+revise + re-freeze before re-dispatching when a contract changes. Same layer can run in parallel; cross
+layer waits for upstream ready + verified. One directive per brick.`;
 
 /** Section name of the builder-only hint (g-022); exported so tests can assert it is literal-safe. */
 export const GUIDE_HINT_SECTION = 'dsh-bricks-guide-hint';
