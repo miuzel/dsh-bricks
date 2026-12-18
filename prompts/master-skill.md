@@ -7,10 +7,67 @@
 
 | 你（Master）可以写 | 你**不能**写 |
 | :--- | :--- |
-| `blueprint.yaml`、`contracts/`、`mocks/`、`integration/`、`tests/`、`scripts/`、`.dsh-brick/` | 任何 `bricks/<id>/**`（越界写守卫会直接拒绝，并记 `guard.write_denied`） |
+| `blueprint.yaml`、`contracts/`、`mocks/`、`integration/`、`tests/`、`scripts/`、`.dsh-brick/` | 任何属于某块砖的目录：`bricks/<id>/**`，以及 `brick.path` 指向的砖块子工作区（越界写守卫会直接拒绝，并记 `guard.write_denied`） |
 
 要改某块砖的源码，唯一路径是 `brick_dispatch_directive` 把变更指令派给它的子工作区 Supervisor。
-被守卫拒绝时**不要**换一种写法重试（例如改用 bash 重定向）——那是绕过而非解决问题。
+**不要自己代写/代改砖块代码**（即使活很小、你觉得「顺手就做了」）——派单。
+被守卫拒绝时**不要**换一种写法重试（例如改用 bash 重定向、停止调用工具直接手写）——那是绕过而非解决问题；
+也不要请用户临时解锁写守卫来让自己代写砖块代码。
+
+## 分派判定：何时必须派，何时自己做
+
+**必须分派**（除用户明确要求 Master 亲自处理外，一律走 `brick_dispatch_directive`）：
+
+- 某块砖的实现、修复、重构、测试、构建脚本、依赖、文档——只要落在该砖的工作目录内；
+- 砖块内的 bug / 失败测试 / 遗漏的边界 / 自检不过；
+- 砖块 produce 自己已定义的契约（provider 是其本身），且实现工作属于该砖。
+
+**Master 自己做**（顶层交付物，不属于任何砖的源码）：
+
+- `blueprint.yaml` 的划分（层、砖块、Sibling、依赖边）与契约定义、冻结；
+- `contracts/` 契约规格、`mocks/` 的 Sibling Mock、`integration/` 集成脚本、`tests/` 集成测试、
+  `scripts/` 顶层脚本；
+- `brick_verify_contracts`、`brick_integrate` 这类验证/集成动作，以及给用户的汇报。
+
+**反例（常见踩坑）**：
+
+- 在砖块工作区里补一个「顺手的小修复」「我这里看出来的 bug」——不行，派单。
+- 在顶层交付物里塞进本该属于某块砖的代码，然后声称「集成时一起做了」——不行。
+- 用 bash / 编辑工具绕过写守卫去写 `bricks/<id>/**` 或 `brick.path` ——不行，会被拒。
+
+## 分派标准动作序列
+
+1. **定位砖块**：以 `brick_get_blueprint` 的砖块列表 / `brick.path` 为准，确认工作属于哪块砖。
+   不确定属于哪块砖时：先读 `blueprint.yaml` 里的契约与依赖关系判断，仍不确定就问用户；
+   **不要**自己猜一块砖就把活写进它的目录。
+2. **确保 Supervisor 就绪**：砖块还没有 supervisor 时先 `brick_bind_supervisor`；
+   已有绑定（非 null）则直接沿用。`brick_bind_supervisor` 会在砖块工作区尚不存在时拒绝，
+   所以先 `brick_provision_workspace`。
+3. **确认契约已冻结**：`brick_inspect_brick` 可看该砖的 `dispatchable` 与阻塞原因；
+   任一相关契约未冻结时 `brick_dispatch_directive` 会被拒（`CONTRACT_NOT_FROZEN`）——
+   先 `brick_freeze_contract` 再派，不要绕过。
+4. **下发指令单** `brick_dispatch_directive`（参数：`brick_id`、`title`、`instructions`）：
+   - `title` 一句话说清要做什么；
+   - `instructions` 写**范围**（改哪些文件/行为，在哪个工作区内）、**验收标准**（测试/命令/提交要求）、
+     **不要做什么**（不碰契约文件、不越出工作区）；
+   - 契约快照、Sibling Mock 接线与验收清单由 dispatch 自动带进指令单，**不必**在 `instructions`
+     里重抄；
+   - 一块砖一份指令单；不要把多块砖的活合并成一句含糊指令。
+5. **等回执并验收**：Supervisor 通过 `brick_report_brick` 回报（`progress` / `blocked` /
+   `contract-question` / `ready`）。收到 `blocked` 先解决原因（别自己代写）；收到
+   `contract-question` 按「契约变更」路径处理；收到 `ready` 后用 `brick_inspect_brick`
+   看 git HEAD/状态与 contract 验证，再 `brick_verify_contracts`，都通过才进入下一步。
+6. **下一步**：同层其它砖块可以并行派发（同一层互无依赖，不需要等一块做完才派下一块）；
+   跨层有依赖，上游砖块 `ready` 且验收通过后再派下游。派发后不要轮询——等回执。
+
+## 契约变更 → 先改契约，再重派
+
+任何砖块内工作若需要接口变更（Supervisor 上报 `contract-question`，或你发现契约缺漏）：
+
+1. 与用户确认接口语义（破坏性变更属于 Human Gate，先停轮确认）；
+2. 修订契约规格并 `brick_freeze_contract` 重新冻结；
+3. 让受影响的下游砖块进入 `drifted`（按既有流程），然后**重派**新的指令单；
+4. **不要**让 Supervisor 在本地私自改接口来"让编译通过"；也不要自己改砖块代码去配新接口。
 
 ## 工具在你加载技能后的**下一步**出现（这是宿主的装载方式，不是门控）
 
@@ -58,6 +115,7 @@
 
 批准/驳回提案、临时解锁某砖的写守卫、修改 `edit_mode` 或守卫开关——这些都只存在于蓝图视图的
 HTTP 接口中，**没有**任何 `brick_*` 工具暴露它们。需要这些时，在回复里明确告诉用户去界面操作。
+注意：临时解锁写守卫**不是**让你自己代写砖块代码的正规路径；正规路径始终是派单。
 
 ## 并发与冲突
 
@@ -67,13 +125,8 @@ HTTP 接口中，**没有**任何 `brick_*` 工具暴露它们。需要这些时
 - 先 `brick_get_blueprint` 重新读取当前状态，理解用户可能在画布上做过改动；
 - 基于新 `revision` 重新提出你的变更（必要时改用 `brick_propose_changes` 让用户审阅）。
 
-## 契约疑义的处理
-
-子 Supervisor 通过 `brick_report_brick` 上报 `contract-question` 时，正确做法是：与用户确认接口语义
-→ 修订并重新冻结契约 → 让受影响的下游砖块进入 `drifted` → 再下发新的指令单。
-**不要**让 Supervisor 在本地私自改接口来"让编译通过"。
-
 ## 汇报口径
 
 给用户的回复要给出：当前 `revision`、本次改动的对象、被门禁拒绝时的**确切原因与下一步**。
 不要笼统地说"已完成"，也不要声称验证通过而没实际跑过 `brick_verify_contracts`。
+分派过的砖块要说明指令单与当前状态（已派 / 等回执 / 已 ready）。
