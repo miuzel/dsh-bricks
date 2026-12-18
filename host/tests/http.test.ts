@@ -69,7 +69,7 @@ describe('headless degradation (no webServer)', () => {
       assert.match(String(h.handle.http.reason), /waiting for the webServer service to activate/);
       assert.equal(h.handle.http.registrations(), 0);
       // Tools and prompts still work: the plugin is fully usable without an HTTP surface.
-      assert.equal(h.handle.tools.length, 23);
+      assert.equal(h.handle.tools.length, 24);
       assert.equal(h.handle.prompts.situation, true);
     } finally {
       h.dispose();

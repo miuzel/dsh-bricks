@@ -25,7 +25,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Actor } from '../core/events.ts';
 import { readBindings } from '../core/storage.ts';
 import { BricksService, MASTER_ACTOR } from './service.ts';
@@ -50,6 +51,7 @@ import {
 } from './activation.ts';
 import {
   DEFAULT_ROOT_DIRNAME,
+  LEGACY_ROOT_DIRNAME,
   RootResolver,
   ServiceRegistry,
   canonicalize,
@@ -86,10 +88,11 @@ export const inject = ['tools', 'systemPrompt'];
 /** Plugin configuration (from the `insert.config` block). */
 export interface BricksPluginConfig {
   /**
-   * Brick master repo root. Absolute paths are used verbatim; a relative path is resolved against
-   * the operation's workspace (session cwd / request workspace), then the deployment workspace root.
-   * Default `.dsh-brick-project` — an explicit subdirectory, never the workspace itself, so enabling
-   * the plugin in an arbitrary project cannot scatter `blueprint.yaml` into it.
+   * Brick master **project root** (g-026). Absolute paths are used verbatim; a relative path is
+   * resolved against the operation's workspace (session cwd / request workspace), then the
+   * deployment workspace root. Default `.dsh-bricks` — the hidden metadata root under the project
+   * root (`<project>/.dsh-bricks/`), aligned with `.dsh-graph/`. Brick directories and content
+   * live at the project root itself (the workspace), never inside a hidden directory.
    */
   readonly root?: string | undefined;
   /**
@@ -156,7 +159,7 @@ export interface BricksPluginHandle {
  * Precedence: an absolute `config.root` wins; otherwise the configured (or default) directory name is
  * joined onto `operationWorkspace`, then the deployment-wide `sandboxPolicy.workspaceRoot`.
  * `process.cwd()` is **never** a fallback — the DSH server process cwd is not the user's project, and
- * silently treating it as a brick root wrote `.dsh-brick-project/` into the home directory (defect D).
+ * silently treating it as a brick root wrote `.dsh-bricks/` into the home directory (defect D).
  * When nothing resolves, this returns `null` and callers raise `HOST_WORKSPACE_UNRESOLVED`.
  */
 export function resolveRoot(
@@ -748,7 +751,19 @@ function findSupervisorTarget(
   const candidates = new Set<string>();
   const addRootFor = (workspace: string): void => {
     if (!isAbsolute(workspace)) return;
-    candidates.add(canonicalize(resolve(workspace, relativeRoot)));
+    const canonical = canonicalize(workspace);
+    // g-026: the project root is the workspace itself when it carries a metadata root
+    // (`.dsh-bricks/`, or the legacy `.dsh-brick-project/` awaiting migration).
+    if (relativeRoot === DEFAULT_ROOT_DIRNAME) {
+      const isProject =
+        existsSync(join(canonical, DEFAULT_ROOT_DIRNAME, 'blueprint.yaml')) ||
+        existsSync(join(canonical, LEGACY_ROOT_DIRNAME, 'blueprint.yaml'));
+      if (isProject) {
+        candidates.add(canonical);
+        return;
+      }
+    }
+    candidates.add(canonicalize(resolve(canonical, relativeRoot)));
   };
 
   const workspaceRegistry = ctx.get('workspaceRegistry') as

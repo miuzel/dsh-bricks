@@ -284,9 +284,10 @@ describe('g-023 ① — host-initiated restore self-heals via agent/created', ()
   });
 
   it('a fresh plugin process finds the repo from the session cwd when the configured root is relative', async () => {
-    // Deployment shape: `config.root` is the default relative `.dsh-brick-project`, so the master
-    // repo is `<workspace>/.dsh-brick-project`. After a restart the plugin has resolved no root yet;
-    // the supervisor's own cwd (the nested brick directory) must lead the recovery to it.
+    // Deployment shape (g-026): `config.root` is the default `.dsh-bricks` metadata root, so the
+    // project root is `<workspace>` and metadata lives in `<workspace>/.dsh-bricks/`. After a restart
+    // the plugin has resolved no root yet; the supervisor's own cwd (the layered brick directory at
+    // the project root) must lead the recovery to it.
     const workdir = mkdtempSync(join(tmpdir(), 'dsh-bricks-g023-relative-'));
     try {
       const firstPresets = new ComposingPresetRegistry();
@@ -613,14 +614,15 @@ describe('g-023 real host — agent/created can register into agent.ctx after pu
   it('restores the report tool + contract context on a real cordis/dsh-tools/dsh-system-prompt/dsh-agent stack', async () => {
     const mods = realHostEnvironment!;
     const workspace = mkdtempSync(join(tmpdir(), 'dsh-bricks-g023-real-'));
-    const rootDir = join(workspace, '.dsh-brick-project');
+    // g-026: the project root is the workspace itself.
+    const rootDir = workspace;
     mkdirSync(rootDir, { recursive: true });
     const sessionId = 'brick-real-restore-1';
     const plainSessionId = 'plain-real-session';
     const service = new BricksService({ rootDir });
     service.init({ blueprint: blueprintFixture(), actor: MASTER_ACTOR });
     service.writeBinding('foundation', { supervisor_session_id: sessionId });
-    mkdirSync(join(rootDir, 'bricks/foundation'), { recursive: true });
+    mkdirSync(join(rootDir, 'L0-foundation', 'L0-1-foundation-foundation'), { recursive: true });
 
     const ctx = new mods.cordis.Context();
     let pluginHandle: ReturnType<typeof apply> | null = null;
@@ -666,7 +668,7 @@ describe('g-023 real host — agent/created can register into agent.ctx after pu
       } => {
         const agent = {
           id,
-          session: { id, header: { cwd: join(rootDir, 'bricks/foundation') } },
+          session: { id, header: { cwd: join(rootDir, 'L0-foundation', 'L0-1-foundation-foundation') } },
           status: 'idle',
           followup: () => {},
           ctx: undefined as unknown,

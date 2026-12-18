@@ -46,7 +46,7 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
       // Pinned to the catalogue AND to the Phase-4 count: a tool added without updating
       // MASTER_TOOL_NAMES (or a tool silently dropped) fails here.
       assert.equal(host.handle.tools.length, MASTER_TOOL_NAMES.length);
-      assert.equal(host.handle.tools.length, 23);
+      assert.equal(host.handle.tools.length, 24);
       assert.deepEqual([...host.handle.tools].sort(), [...MASTER_TOOL_NAMES].sort());
 
       // Target §A: nothing is visible until the session loads dsh-bricks-master, and the full
@@ -79,8 +79,8 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
 
       // Top-level deliverables a human (or CI) will inspect.
       for (const rel of [
-        'blueprint.yaml',
-        '.gitignore',
+        '.dsh-bricks/blueprint.yaml',
+        '.dsh-bricks/.gitignore',
         'contracts',
         'integration',
         'tests',
@@ -88,8 +88,8 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
         'scripts/verify.mjs',
         'scripts/integrate.mjs',
         'scripts/install-git-hooks.mjs',
-        '.dsh-brick/config.yaml',
-        '.dsh-brick/events.jsonl',
+        '.dsh-bricks/.dsh-brick/config.yaml',
+        '.dsh-bricks/.dsh-brick/events.jsonl',
       ]) {
         assert.equal(exists(host.root, rel), true, `missing ${rel}`);
       }
@@ -108,7 +108,7 @@ describe('loop 1 — brick_init + brick_claim_master', () => {
       assert.equal(claim['ok'], true);
       assert.equal(claim['master_session_id'], MASTER);
 
-      const bindings = readJson<{ master_session_id: string | null }>(host.root, '.dsh-brick/runtime/bindings.json');
+      const bindings = readJson<{ master_session_id: string | null }>(host.root, '.dsh-bricks/.dsh-brick/runtime/bindings.json');
       assert.equal(bindings.master_session_id, MASTER);
 
       // The same facts are visible through the HTTP surface (one operation, two callers).

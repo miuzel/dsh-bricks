@@ -30,14 +30,26 @@
  * @module host/workspaces
  */
 
-import { realpathSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { BricksService } from './service.ts';
+import { parseBlueprintYaml } from '../core/storage.ts';
 import { HostError } from './errors.ts';
 import type { AgentLike, Context } from './types.ts';
 
-/** The conventional subdirectory a brick master repo lives in, under any workspace. */
-export const DEFAULT_ROOT_DIRNAME = '.dsh-brick-project';
+/**
+ * The conventional hidden root of a brick master project, under any workspace (g-026).
+ *
+ * Aligned with `.dsh-graph/`: metadata lives in `<workspace>/.dsh-bricks/`; the project root
+ * (the workspace itself) is the content root holding `contracts/`, `integration/`, … and the
+ * layered brick directories. `resolveRoot` returns the workspace itself when it already has a
+ * metadata root (`.dsh-bricks/` or the legacy `.dsh-brick-project/`), and the configured/default
+ * directory otherwise.
+ */
+export const DEFAULT_ROOT_DIRNAME = '.dsh-bricks';
+
+/** The pre-g-026 hidden root, still recognised while a project awaits migration. */
+export const LEGACY_ROOT_DIRNAME = '.dsh-brick-project';
 
 /** Query parameter the client appends to every route (see `client/api.ts#buildUrl`). */
 export const WORKSPACE_QUERY_PARAM = 'workspace';
@@ -163,7 +175,69 @@ export function rootUnderWorkspace(
     return { rootDir: canonicalize(configured), workspace: canonicalize(workspace), source: 'configured-absolute' };
   }
   const canonicalWorkspace = canonicalize(workspace);
+
+  // g-026: a project root is the directory that carries the metadata root (`<project>/.dsh-bricks/`,
+  // or the legacy `<project>/.dsh-brick-project/` awaiting migration). When the workspace itself
+  // is such a project, it *is* the root; when the caller's cwd is nested inside one (a supervisor
+  // session in `<project>/<layer>/<brick>`, or a legacy `<project>/.dsh-brick-project/bricks/<id>`
+  // cwd), the nearest ancestor project root wins. Neither case creates anything.
+  const projectRoot = projectRootOf(workspace);
+  if (projectRoot !== null) {
+    return { rootDir: projectRoot, workspace: projectRoot, source };
+  }
+
+  // Not inside a project yet: `.dsh-bricks` names the **metadata** root, so the project root is the
+  // workspace itself (brick_init creates `<workspace>/.dsh-bricks/`). A custom non-default name
+  // still behaves as before: `<workspace>/<configured>` is the root.
+  if (configured === DEFAULT_ROOT_DIRNAME) {
+    return { rootDir: canonicalWorkspace, workspace: canonicalWorkspace, source };
+  }
   return { rootDir: canonicalize(resolve(canonicalWorkspace, configured)), workspace: canonicalWorkspace, source };
+}
+
+/**
+ * The project root for a session cwd (g-026): the cwd itself when it carries a metadata root,
+ * otherwise a **brick directory** of an ancestor project (the supervisor's cwd is
+ * `<project>/<layer>/<brick>`, so the ancestor that carries a blueprint declaring this cwd as a
+ * brick's path is the project root). A plain ancestor directory that merely happens to contain
+ * a metadata root does not capture an unrelated workspace beneath it. Read-only; never creates.
+ */
+export function projectRootOf(workspace: string): string | null {
+  if (!isAbsolute(workspace)) return null;
+  const cwd = canonicalize(workspace);
+  if (hasMetadataRoot(cwd)) return cwd;
+  let current = dirname(cwd);
+  while (true) {
+    if (hasMetadataRoot(current) && isInsideDeclaredBrick(current, cwd)) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/**
+ * Is `candidate` inside (or equal to) a brick directory declared by the project's blueprint?
+ * The supervisor's cwd is normally the brick directory itself, but a shell/tool cwd may be a
+ * further subdirectory of it (e.g. `<brick>/src`). Read-only.
+ */
+function isInsideDeclaredBrick(projectRoot: string, candidate: string): boolean {
+  try {
+    const blueprint = parseBlueprintYaml(readFileSync(resolve(projectRoot, '.dsh-bricks', 'blueprint.yaml'), 'utf8'));
+    return blueprint.bricks.some((brick) => {
+      const dir = canonicalize(resolve(projectRoot, brick.path ?? `bricks/${brick.id}`));
+      return candidate === dir || candidate.startsWith(`${dir}/`);
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Does this directory carry a dsh-bricks metadata root (g-026 `.dsh-bricks/`, or the legacy
+ * `.dsh-brick-project/` awaiting migration)? Read-only; never creates anything.
+ */
+export function hasMetadataRoot(projectRoot: string): boolean {
+  return isDirectory(resolve(projectRoot, DEFAULT_ROOT_DIRNAME)) || isDirectory(resolve(projectRoot, LEGACY_ROOT_DIRNAME));
 }
 
 /**

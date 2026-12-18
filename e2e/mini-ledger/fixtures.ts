@@ -189,13 +189,17 @@ export function makeMiniLedgerBlueprint(options: BlueprintOptions = {}): Bluepri
     { id: 'application', level: 2, title: 'L2 Application — ledger CLI' },
   ];
 
+  // g-026: brick directories live at the project root, laid out by blueprint layer
+  // (`foundation/l0-foundation-money/...`-style path derived by `deriveBrickPaths`).
+  // The three paths below are exactly what `deriveBrickPaths` yields for this fixture:
+  // layer id/level/title and brick id/title drive the segments.
   const bricks: Brick[] = [
     {
       id: BRICK_MONEY,
       title: 'Money Core',
       layer: 'foundation',
       kind: 'local',
-      path: `bricks/${BRICK_MONEY}`,
+      path: `L0-l0-foundation-money/L0-1-l0-foundation-money-money-core`,
       version: '1.0.0',
       status,
       // Pure source, mounted whole: exercises the `git-archive` extractor.
@@ -206,7 +210,7 @@ export function makeMiniLedgerBlueprint(options: BlueprintOptions = {}): Bluepri
       title: 'Ledger Engine',
       layer: 'core',
       kind: 'local',
-      path: `bricks/${BRICK_ENGINE}`,
+      path: `L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine`,
       version: '1.0.0',
       status,
       delivery: {
@@ -221,7 +225,7 @@ export function makeMiniLedgerBlueprint(options: BlueprintOptions = {}): Bluepri
       title: 'Ledger CLI',
       layer: 'application',
       kind: 'local',
-      path: `bricks/${BRICK_CLI}`,
+      path: `L2-l2-application-ledger-cli/L2-1-l2-application-ledger-cli-ledger-cli`,
       version: '1.0.0',
       status,
       delivery: {

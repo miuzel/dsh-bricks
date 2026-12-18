@@ -10,7 +10,7 @@
  * contain a `.git`, a nested `.dsh-graph`, an untracked scratch file, or nothing at all is the same
  * statement — there is no list of blessed names anywhere in this file or in the implementation.
  *
- * The project-root control plane (`.dsh-brick/`) is a *separate* assertion: it lives outside every
+ * The project-root control plane (`.dsh-bricks/.dsh-brick/`) is a *separate* assertion: it lives outside every
  * brick path, so it is untouched by geometry, and its event log may gain exactly one
  * `brick.relocated` record.
  *
@@ -69,6 +69,10 @@ function snapshotTree(root: string): TreeEntry[] {
     for (const name of names) {
       const absolute = join(dir, name);
       const rel = relative(root, absolute).split('\\').join('/');
+      // git's auto-maintenance runs in the background after `git init`/`git commit` and drops
+      // transient `.git/objects/maintenance.lock` / `.git/gc.pid` entries that appear and vanish on
+      // their own. They are not part of the brick's tree and must not make this assertion flaky.
+      if (/^\.git\/(objects\/maintenance\.lock|gc\.pid|maintenance\.lock)$/.test(rel)) continue;
       const stat = lstatSync(absolute);
       if (stat.isSymbolicLink()) {
         const target = readlinkSync(absolute);
@@ -268,10 +272,13 @@ describe('layout: moveBrickDirectory moves the whole tree and refuses cleanly', 
     mkdirSync(join(root, 'bricks', 'a'), { recursive: true });
     assert.throws(() => moveBrickDirectory(root, 'bricks/nope', 'L1/x'), /does not exist/);
     assert.throws(() => moveBrickDirectory(root, 'bricks/a', '../outside'), /must not contain/);
-    assert.throws(() => moveBrickDirectory(root, 'bricks/a', '.dsh-brick/bricks/a'), /control plane/);
+    assert.throws(
+      () => moveBrickDirectory(root, 'bricks/a', '.dsh-bricks/.dsh-brick/bricks/a'),
+      /metadata root|control plane/,
+    );
     assert.throws(() => moveBrickDirectory(root, 'bricks/a', 'bricks/a/nested'), /inside itself/);
     assert.equal(existsSync(join(root, 'bricks', 'a')), true, 'a refusal never moves anything');
-    assert.equal(existsSync(join(root, '.dsh-brick')), false, 'a refusal never creates the control plane');
+    assert.equal(existsSync(join(root, '.dsh-bricks', '.dsh-brick')), false, 'a refusal never creates the control plane');
   });
 });
 
@@ -334,8 +341,8 @@ describe('brick_relocate_workspace: Master can reorder brick directories', () =>
 
     const treeBefore = snapshotTree(brickDir);
     const gitBefore = gitFingerprint(brickDir);
-    const eventsBefore = readFileSync(join(h.root, '.dsh-brick', 'events.jsonl'), 'utf8').trim().split('\n');
-    const controlBefore = snapshotTree(join(h.root, '.dsh-brick'));
+    const eventsBefore = readFileSync(join(h.root, '.dsh-bricks', '.dsh-brick', 'events.jsonl'), 'utf8').trim().split('\n');
+    const controlBefore = snapshotTree(join(h.root, '.dsh-bricks', '.dsh-brick'));
 
     const target = 'L1-base/L1-1-db/database-service';
     const result = (await h.call('brick_relocate_workspace', { brick_id: 'foundation', target_path: target }, MASTER)) as {
@@ -357,7 +364,7 @@ describe('brick_relocate_workspace: Master can reorder brick directories', () =>
     assert.equal(brick.path, target);
 
     // The control plane changed only by the one relocation record.
-    const eventsAfter = readFileSync(join(h.root, '.dsh-brick', 'events.jsonl'), 'utf8').trim().split('\n');
+    const eventsAfter = readFileSync(join(h.root, '.dsh-bricks', '.dsh-brick', 'events.jsonl'), 'utf8').trim().split('\n');
     const newEvents = eventsAfter.slice(eventsBefore.length).map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
     assert.ok(newEvents.length >= 1, 'the move was recorded');
     const appended = newEvents.find((event) => event.type === 'brick.relocated');
@@ -372,7 +379,7 @@ describe('brick_relocate_workspace: Master can reorder brick directories', () =>
     assert.equal(appended.payload['from'], provisioned.path);
     assert.equal(appended.payload['to'], target);
     // And nothing but events.jsonl inside the control plane differs.
-    const changed = snapshotTree(join(h.root, '.dsh-brick')).filter((entry) => {
+    const changed = snapshotTree(join(h.root, '.dsh-bricks', '.dsh-brick')).filter((entry) => {
       const old = controlBefore.find((previous) => previous.path === entry.path);
       return old === undefined || old.sha256 !== entry.sha256;
     });
@@ -472,13 +479,13 @@ describe('brick_relocate_workspace: Master can reorder brick directories', () =>
     const authPath = h.handle.service.readBlueprint().bricks.find((b) => b.id === 'other')!.path!;
 
     const treeBefore = snapshotTree(join(h.root, provisioned.path));
-    const eventsBefore = readFileSync(join(h.root, '.dsh-brick', 'events.jsonl'), 'utf8');
+    const eventsBefore = readFileSync(join(h.root, '.dsh-bricks', '.dsh-brick', 'events.jsonl'), 'utf8');
     const revisionBefore = h.handle.service.readBlueprint().revision;
 
     for (const bad of [
       authPath, // target already occupied by another brick
       '../escape', // escapes the repo
-      '.dsh-brick/moved', // would enter the control plane
+      '.dsh-bricks/.dsh-brick/moved', // would enter the control plane
       `${provisioned.path}/nested`, // inside the source itself
     ]) {
       // The host tool layer reports a refusal as `{ ok: false, code, message }` rather than throwing
@@ -492,7 +499,7 @@ describe('brick_relocate_workspace: Master can reorder brick directories', () =>
     }
 
     assert.deepEqual(snapshotTree(join(h.root, provisioned.path)), treeBefore, 'the source tree is untouched');
-    assert.equal(readFileSync(join(h.root, '.dsh-brick', 'events.jsonl'), 'utf8'), eventsBefore, 'no event appended');
+    assert.equal(readFileSync(join(h.root, '.dsh-bricks', '.dsh-brick', 'events.jsonl'), 'utf8'), eventsBefore, 'no event appended');
     assert.equal(h.handle.service.readBlueprint().revision, revisionBefore, 'no blueprint write');
     assert.equal(h.handle.service.readBlueprint().bricks.find((b) => b.id === 'foundation')!.path, provisioned.path);
   });
@@ -510,23 +517,30 @@ describe('brick_relocate_workspace: Master can reorder brick directories', () =>
  * These cases are the executable answer to "老蓝图在新版本下还能不能读写".
  */
 describe('legacy bricks/<id> blueprints: fully compatible, no migration needed', () => {
-  it('keeps explicitly declared bricks/<id> paths exactly as written', async () => {
+  it('g-026: brick_init rewrites declared bricks/<id> paths to the layered layout', async () => {
     const h = createHarness();
     try {
       const legacy = blueprintFixture(); // every brick declares `path: bricks/<id>`
       await h.call('brick_init', { blueprint: legacy }, MASTER);
       await h.call('brick_claim_master', {}, MASTER);
 
+      // g-026: a fresh project never starts on the legacy `bricks/<id>` container; brick_init
+      // derives the layered path (`L0-foundation/L0-1-foundation-foundation`) from the blueprint.
       const bricks = h.handle.service.readBlueprint().bricks;
       for (const brick of bricks) {
-        assert.equal(brick.path, `bricks/${brick.id}`, `legacy path for "${brick.id}" must be preserved verbatim`);
+        assert.match(
+          brick.path ?? '',
+          new RegExp(`^L0-[^/]+/L0-\\d+-[^/]+-${brick.id}$`),
+          `"${brick.id}" must get a derived layered path, got ${String(brick.path)}`,
+        );
       }
+      assert.equal(existsSync(join(h.root, 'bricks')), false, 'no legacy container is created');
     } finally {
       h.dispose();
     }
   });
 
-  it('provisions, inspects and guards a legacy-layout brick normally', async () => {
+  it('g-026: provisions the derived layered path at the project root and guards it', async () => {
     const h = createHarness();
     try {
       await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
@@ -535,13 +549,13 @@ describe('legacy bricks/<id> blueprints: fully compatible, no migration needed',
       const provisioned = (await h.call('brick_provision_workspace', { brick_id: 'foundation' }, MASTER)) as {
         path: string;
       };
-      assert.equal(provisioned.path, 'bricks/foundation', 'provisioning does not relocate a legacy brick');
+      assert.match(provisioned.path, /^L0-[^/]+\/L0-\d+-[^/]+-foundation$/, 'layered path at the project root');
       assert.equal(existsSync(join(h.root, provisioned.path, '.git')), true);
 
       const inspected = (await h.call('brick_inspect_brick', { brick_id: 'foundation' }, MASTER)) as {
         git?: { repoPath?: string };
       };
-      assert.equal(inspected.git?.repoPath, 'bricks/foundation');
+      assert.equal(inspected.git?.repoPath, provisioned.path);
 
       // The guard still protects the legacy directory (the prefix rule remains as a fallback).
       const blueprint = h.handle.service.readBlueprint();
@@ -566,13 +580,15 @@ describe('legacy bricks/<id> blueprints: fully compatible, no migration needed',
     }
   });
 
-  it('an upsert that omits `path` on a legacy blueprint keeps the existing legacy path', async () => {
+  it('an upsert that omits `path` keeps the existing derived path', async () => {
     const h = createHarness();
     try {
       await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
       await h.call('brick_claim_master', {}, MASTER);
       const blueprint = h.handle.service.readBlueprint();
       const foundation = blueprint.bricks.find((b) => b.id === 'foundation')!;
+      const derived = foundation.path!;
+      assert.match(derived, /^L0-[^/]+\/L0-\d+-[^/]+-foundation$/, 'init derived the layered path');
 
       // A status-only upsert: `path` is carried through untouched (nothing re-derives it).
       await h.call(
@@ -582,7 +598,7 @@ describe('legacy bricks/<id> blueprints: fully compatible, no migration needed',
       );
       assert.equal(
         h.handle.service.readBlueprint().bricks.find((b) => b.id === 'foundation')!.path,
-        'bricks/foundation',
+        derived,
       );
     } finally {
       h.dispose();

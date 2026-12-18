@@ -28,6 +28,7 @@ export const BRICKS_ERROR_CODES = [
   'EVENT_LOG_CORRUPT',
   'MOCK_NOT_FOUND',
   'LOCK_TIMEOUT',
+  'LEGACY_LAYOUT',
 ] as const;
 
 export type BricksErrorCode = (typeof BRICKS_ERROR_CODES)[number];

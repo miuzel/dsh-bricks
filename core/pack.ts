@@ -54,6 +54,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { BricksError } from './errors.ts';
+import { defaultBrickPath } from './layout.ts';
 import type { Actor } from './events.ts';
 import {
   assertUserActor,
@@ -505,7 +506,7 @@ interface PayloadPlan {
 function planPayload(rootDir: string, brick: Brick, build: boolean): PayloadPlan {
   const sourceDir =
     brick.kind === 'local'
-      ? resolveInsideRoot(rootDir, brick.path ?? `${BRICKS_PATHS.bricks}/${brick.id}`, `brick "${brick.id}".path`)
+      ? resolveInsideRoot(rootDir, brick.path ?? defaultBrickPath(brick.id), `brick "${brick.id}".path`)
       : resolveInsideRoot(
           rootDir,
           brick.delivery?.mount_to ?? '',

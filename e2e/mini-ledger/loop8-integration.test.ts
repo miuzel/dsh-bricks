@@ -46,6 +46,12 @@ after(() => cleanupTempRoots());
 
 const MASTER = 'master-session';
 
+/** g-026: a brick receives its blueprint path (layered, at the project root); legacy fallback keeps the flat form. */
+function brickPathOf(host: E2EHost, id: string): string {
+  const brick = host.handle.service.readBlueprint().bricks.find((b) => b.id === id);
+  return brick?.path ?? id;
+}
+
 interface LockJson {
   schema_version: number;
   blueprint_revision: number;
@@ -104,10 +110,11 @@ async function boot(options: { readonly scenario?: 'with-sibling' | 'internal-on
   await host.call(MASTER, 'brick_init', { blueprint });
   await host.call(MASTER, 'brick_claim_master');
 
+  // g-026: brick directories live at their blueprint `path` (layered, at the project root).
   const commitBricks = (): void => {
     for (const [id, files] of Object.entries(brickFiles())) {
-      const dir = join(host.root, 'bricks', id);
-      if (!exists(host.root, `bricks/${id}/.git`)) initRepo(dir, files);
+      const dir = join(host.root, brickPathOf(host, id));
+      if (!exists(host.root, `${brickPathOf(host, id)}/.git`)) initRepo(dir, files);
     }
   };
   commitBricks();
@@ -140,9 +147,9 @@ describe('loop 8 — deterministic integration', () => {
     const { host } = await boot();
     try {
       // Introduce an uncommitted change in a brick: the "integrate from a clean commit" promise.
-      writeFileSync(join(host.root, 'bricks/ledger-engine/src/index.mjs'), 'export const dirty = true;\n');
-      const lockBefore = exists(host.root, 'bricks.lock.json') ? readJson(host.root, 'bricks.lock.json') : null;
-      const eventsBefore = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') }).length;
+      writeFileSync(join(host.root, brickPathOf(host, 'ledger-engine'), 'src/index.mjs'), 'export const dirty = true;\n');
+      const lockBefore = exists(host.root, '.dsh-bricks/bricks.lock.json') ? readJson(host.root, '.dsh-bricks/bricks.lock.json') : null;
+      const eventsBefore = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).length;
 
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(result.ok, false);
@@ -150,9 +157,9 @@ describe('loop 8 — deterministic integration', () => {
       assert.match(result.summary, /refused/);
 
       // Zero side effects: no lock written, no mount produced, no integration event.
-      assert.deepEqual(exists(host.root, 'bricks.lock.json') ? readJson(host.root, 'bricks.lock.json') : null, lockBefore);
+      assert.deepEqual(exists(host.root, '.dsh-bricks/bricks.lock.json') ? readJson(host.root, '.dsh-bricks/bricks.lock.json') : null, lockBefore);
       assert.equal(exists(host.root, 'integration/vendor/ledger-engine/index.mjs'), false);
-      const events = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') });
+      const events = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') });
       assert.equal(events.length, eventsBefore);
       assert.equal(events.filter((e) => e.type === 'integration.executed').length, 0);
     } finally {
@@ -172,7 +179,7 @@ describe('loop 8 — deterministic integration', () => {
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(result.ok, false);
       assert.ok(result.failures.some((f) => f.code === 'BRICK_DRIFTED'), JSON.stringify(result.failures));
-      assert.equal(exists(host.root, 'bricks.lock.json'), false);
+      assert.equal(exists(host.root, '.dsh-bricks/bricks.lock.json'), false);
     } finally {
       host.dispose();
     }
@@ -186,7 +193,7 @@ describe('loop 8 — deterministic integration', () => {
       assert.equal(result.ok, false);
       const codes = result.failures.map((f) => f.code);
       assert.ok(codes.includes('CONTRACT_HASH_MISMATCH') || codes.includes('CONTRACT_NOT_VERIFIED'), JSON.stringify(codes));
-      assert.equal(exists(host.root, 'bricks.lock.json'), false);
+      assert.equal(exists(host.root, '.dsh-bricks/bricks.lock.json'), false);
     } finally {
       host.dispose();
     }
@@ -249,10 +256,10 @@ describe('loop 8 — deterministic integration', () => {
       ]);
 
       // The lock records the exact commits that were extracted.
-      const lock = readJson<LockJson>(host.root, 'bricks.lock.json');
+      const lock = readJson<LockJson>(host.root, '.dsh-bricks/bricks.lock.json');
       assert.equal(lock.schema_version, 1);
       for (const brickId of ['money-core', 'ledger-engine', 'ledger-cli']) {
-        const head = git(join(host.root, 'bricks', brickId), ['rev-parse', 'HEAD']).trim();
+        const head = git(join(host.root, brickPathOf(host, brickId)), ['rev-parse', 'HEAD']).trim();
         assert.equal(lock.bricks[brickId]!.commit, head, `${brickId} lock commit is not its real HEAD`);
         assert.match(lock.bricks[brickId]!.artifact_sha256, /^sha256:[0-9a-f]{64}$/);
       }
@@ -263,7 +270,7 @@ describe('loop 8 — deterministic integration', () => {
       assert.equal(lock.integration_verify.sibling_mode, 'mock');
 
       // Exactly one integration event, carrying the revision it was built from.
-      const executed = readEvents({ file: join(host.root, '.dsh-brick/events.jsonl') }).filter(
+      const executed = readEvents({ file: join(host.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).filter(
         (e) => e.type === 'integration.executed',
       );
       assert.equal(executed.length, 1);
@@ -276,7 +283,7 @@ describe('loop 8 — deterministic integration', () => {
       // ---- determinism: a second run on unchanged sources reproduces every hash -----------------
       const second = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(second.ok, true, JSON.stringify(second.failures));
-      const lock2 = readJson<LockJson>(host.root, 'bricks.lock.json');
+      const lock2 = readJson<LockJson>(host.root, '.dsh-bricks/bricks.lock.json');
       for (const brickId of ['money-core', 'ledger-engine', 'ledger-cli']) {
         assert.equal(
           lock2.bricks[brickId]!.artifact_sha256,
@@ -296,7 +303,7 @@ describe('loop 8 — deterministic integration', () => {
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock', release: true })) as unknown as IntegrateResult;
       assert.equal(result.ok, true, JSON.stringify(result.failures));
       assert.equal(result.release, true);
-      const lock = readJson<LockJson>(host.root, 'bricks.lock.json');
+      const lock = readJson<LockJson>(host.root, '.dsh-bricks/bricks.lock.json');
       assert.equal(lock.release, true);
       assert.deepEqual(result.mockLeakFindings, []);
 
@@ -316,20 +323,20 @@ describe('loop 8 — deterministic integration', () => {
     try {
       // A leak that a real developer could plausibly commit: importing a fixture from mocks/.
       writeTree(host.root, {
-        'bricks/ledger-cli/src/index.mjs': [
+        [`${brickPathOf(host, 'ledger-cli')}/src/index.mjs`]: [
           "import { FIXTURE } from '../../mocks/fx-gateway/server.mjs';",
           'export function fxEndpoint() { return FIXTURE; }',
           '',
         ].join('\n'),
       });
-      commitAll(join(host.root, 'bricks/ledger-cli'), 'leak');
+      commitAll(join(host.root, brickPathOf(host, 'ledger-cli')), 'leak');
 
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(result.ok, false);
       assert.ok(result.failures.some((f) => f.code === 'MOCK_LEAK'), JSON.stringify(result.failures));
       assert.ok(result.mockLeakFindings.length >= 1);
       // Nothing was swapped into place: the audit runs on the staged tree, before the swap.
-      assert.equal(exists(host.root, 'bricks.lock.json'), false);
+      assert.equal(exists(host.root, '.dsh-bricks/bricks.lock.json'), false);
     } finally {
       host.dispose();
     }
@@ -341,7 +348,7 @@ describe('loop 8 — deterministic integration', () => {
       assert.equal(exists(host.root, 'mocks'), false);
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(result.ok, true, JSON.stringify(result.failures));
-      const lock = readJson<LockJson>(host.root, 'bricks.lock.json');
+      const lock = readJson<LockJson>(host.root, '.dsh-bricks/bricks.lock.json');
       assert.deepEqual(lock.siblings, {});
       assert.equal(lock.integration_verify.exit_code, 0);
       // No Sibling ⇒ no mock is started around the verify command either (the feature is opt-in
@@ -357,8 +364,8 @@ describe('loop 8 — deterministic integration', () => {
     try {
       // Break a mounted artifact so the verify command exits non-zero: the mock it was talking to
       // must still be reaped. This is the "no leaked process on the exception path" guarantee.
-      writeTree(host.root, { 'bricks/ledger-engine/src/index.mjs': 'export const post = () => ({ balanced: false });\n' });
-      commitAll(join(host.root, 'bricks/ledger-engine'), 'break the engine');
+      writeTree(host.root, { [`${brickPathOf(host, 'ledger-engine')}/src/index.mjs`]: 'export const post = () => ({ balanced: false });\n' });
+      commitAll(join(host.root, brickPathOf(host, 'ledger-engine')), 'break the engine');
 
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(result.ok, false);
@@ -430,13 +437,13 @@ describe('loop 8 — deterministic integration', () => {
       writeTree(host.root, masterFiles(blueprint));
       await host.call(MASTER, 'brick_init', { blueprint });
       await host.call(MASTER, 'brick_claim_master');
-      for (const [id, files] of Object.entries(brickFiles())) initRepo(join(host.root, 'bricks', id), files);
+      for (const [id, files] of Object.entries(brickFiles())) initRepo(join(host.root, brickPathOf(host, id)), files);
 
       const result = (await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' })) as unknown as IntegrateResult;
       assert.equal(result.ok, false);
       const codes = new Set(result.failures.map((f) => f.code));
       assert.ok(codes.has('BRICK_STATUS_NOT_INTEGRATABLE'), JSON.stringify([...codes]));
-      assert.equal(exists(host.root, 'bricks.lock.json'), false);
+      assert.equal(exists(host.root, '.dsh-bricks/bricks.lock.json'), false);
     } finally {
       host.dispose();
     }
@@ -455,10 +462,10 @@ describe('loop 8 — integration surfaces', () => {
       assert.equal(integrateResponse.statusCode, 200, integrateResponse.body);
       const body = integrateResponse.json<IntegrateResult>();
       assert.equal(body.ok, true, JSON.stringify(body.failures));
-      assert.equal(exists(host.root, 'bricks.lock.json'), true);
+      assert.equal(exists(host.root, '.dsh-bricks/bricks.lock.json'), true);
 
       // The UI can read the resulting lock through the file it already serves; assert it parses.
-      const lock = readJson<LockJson>(host.root, 'bricks.lock.json');
+      const lock = readJson<LockJson>(host.root, '.dsh-bricks/bricks.lock.json');
       assert.equal(lock.bricks['money-core']!.delivery_mode, 'git-archive');
     } finally {
       host.dispose();

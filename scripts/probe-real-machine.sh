@@ -176,14 +176,14 @@ run_stage "stage 1: init + claim + upsert brick" 1
 
 revision() { python3 -c "
 import re, sys
-text = open('$SCRATCH/project/.dsh-brick-project/blueprint.yaml').read()
+text = open('$SCRATCH/project/.dsh-bricks/blueprint.yaml').read()
 match = re.search(r'^revision:\s*(\d+)', text, re.M)
 print(match.group(1) if match else 'MISSING')
 "; }
 REV=$(revision)
 [ "$REV" != MISSING ] && ok "blueprint.yaml exists at revision $REV" || { bad "no blueprint.yaml"; exit 1; }
 
-cat > "$SCRATCH/project/.dsh-brick-project/contracts/foundation__api.yaml" <<'EOF'
+cat > "$SCRATCH/project/contracts/foundation__api.yaml" <<'EOF'
 openapi: 3.0.0
 info:
   title: foundation api

@@ -16,11 +16,32 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-const ROOT = resolve(new URL('..', import.meta.url).pathname);
+// g-026 layout: the script lives in `<project>/scripts/`, the metadata root is
+// `<project>/.dsh-bricks/` (written here at generation time; see core/scripts.ts).
+const META = '__DSH_BRICKS_METADATA_DIR__';
+// The project root is the nearest ancestor that carries the metadata root, so a script copied
+// elsewhere still resolves against the project it belongs to. Fallback: the script's parent dir.
+function projectRoot() {
+  let current = dirname(process.argv[1] ? resolve(process.argv[1]) : resolve(new URL('.', import.meta.url).pathname));
+  for (;;) {
+    if (existsSync(join(current, META))) return current;
+    const parent = dirname(current);
+    if (parent === current) return resolve(new URL('..', import.meta.url).pathname);
+    current = parent;
+  }
+}
+const ROOT = projectRoot();
 
 function die(message, code = 1) {
   console.error(message);
   process.exit(code);
+}
+
+/** Read a metadata-root file (blueprint.yaml, bricks.lock.json, …). */
+function readMeta(rel) {
+  const file = join(ROOT, META, rel);
+  if (!existsSync(file)) return null;
+  return readFileSync(file, 'utf8');
 }
 
 function readText(rel) {
@@ -151,14 +172,14 @@ function parseScalar(raw) {
 }
 
 function loadProject() {
-  const blueprintText = readText('blueprint.yaml');
-  if (blueprintText === null) die('blueprint.yaml not found; run this script from a dsh-bricks project root.', 2);
+  const blueprintText = readMeta('blueprint.yaml');
+  if (blueprintText === null) die(META + '/blueprint.yaml not found; run this script from a dsh-bricks project root.', 2);
   const blueprint = parseYaml(blueprintText);
   if (typeof blueprint !== 'object' || blueprint === null || Array.isArray(blueprint)) {
     die('blueprint.yaml did not parse to a mapping', 2);
   }
   let lock = null;
-  const lockText = readText('bricks.lock.json');
+  const lockText = readMeta('bricks.lock.json');
   if (lockText !== null) {
     try {
       lock = JSON.parse(lockText);

@@ -248,7 +248,7 @@ describe('core/integrate: verifyContracts', { skip: SKIP_NO_GIT }, () => {
     assert.equal(report.ok, true, report.summary);
   });
 
-  it('persists a report under .dsh-brick/reports/ when asked', async () => {
+  it('persists a report under .dsh-bricks/.dsh-brick/reports/ when asked', async () => {
     const { root, blueprint } = buildLedgerProject({ scenario: 'no-siblings' });
     initAndFreeze(root, blueprint);
     const report = await verifyContracts({ rootDir: root, mode: 'mock', writeReport: true });

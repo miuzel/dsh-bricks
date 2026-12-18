@@ -455,7 +455,7 @@ export function proposalFixture(overrides: Partial<Proposal> = {}): Proposal {
 /**
  * The **real** `prop-0001` diff from `cobalt-next` (g-016), transcribed verbatim.
  *
- * Copied from `.dsh-brick-project/.dsh-brick/proposals/prop-0001.json` rather than invented: the whole
+ * Copied from `.dsh-brick-project/.dsh-bricks/.dsh-brick/proposals/prop-0001.json` rather than invented: the whole
  * g-016 defect is that this exact payload was written by the Master and never displayed, so a fixture
  * that merely "looks like" a diff would not have caught it. Keep this byte-faithful; if core's shape
  * changes, this fixture should fail loudly.

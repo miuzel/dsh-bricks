@@ -5,7 +5,7 @@
  * plugin is installed the only reachable entry is `<profile>/node_modules/dsh-bricks -> <repo>/dist`,
  * so `import.meta.url` lives in the workspace and the require either fails or — worse — succeeds
  * against a *pinned older* dsh whose `dsh-tools/pipeline` has no `AgentToolRegistry` export at all.
- * Either way no registry was included and every session inherited all 23 tool names.
+ * Either way no registry was included and every session inherited all 23 tool names (24 since g-026).
  *
  * Three things are asserted here, matching the acceptance criteria:
  *
@@ -307,7 +307,7 @@ describe('g-012 — ③ the in-body gate still refuses calls when visibility is 
       const degraded = createHarness({ realRegistryResolution: true, execPath: null });
       try {
         assert.equal(degraded.handle.toolVisibility.toolVisibility, 'degraded');
-        assert.equal(degraded.handle.tools.length, 23, 'the catalogue is known even when gating is degraded');
+        assert.equal(degraded.handle.tools.length, 24, 'the catalogue is known even when gating is degraded');
       } finally {
         degraded.dispose();
       }

@@ -69,7 +69,7 @@ if (failures.length > 0) {
 }
 
 // ---- extraction (two-phase: stage, then swap) --------------------------------------------------
-const staging = join(ROOT, '.dsh-brick', 'runtime', 'scripts-staging');
+const staging = join(ROOT, META, '.dsh-brick', 'runtime', 'scripts-staging');
 rmSync(staging, { recursive: true, force: true });
 mkdirSync(staging, { recursive: true });
 
@@ -266,7 +266,7 @@ const newLock = {
   },
 };
 
-writeFileSync(join(ROOT, 'bricks.lock.json'), JSON.stringify(newLock, null, 2) + '\n');
+writeFileSync(join(ROOT, META, 'bricks.lock.json'), JSON.stringify(newLock, null, 2) + '\n');
 console.log(
   'integrate: OK — ' +
     Object.keys(lockBricks).length +

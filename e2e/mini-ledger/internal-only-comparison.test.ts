@@ -48,7 +48,9 @@ async function boot(scenario: 'with-sibling' | 'internal-only'): Promise<E2EHost
   writeTree(host.root, masterFiles(blueprint));
   await host.call(MASTER, 'brick_init', { blueprint });
   await host.call(MASTER, 'brick_claim_master');
-  for (const [id, files] of Object.entries(brickFiles())) initRepo(join(host.root, 'bricks', id), files);
+  // g-026: brick directories live at their blueprint path (layered, at the project root).
+  const paths = new Map(host.handle.service.readBlueprint().bricks.map((b) => [b.id, b.path!] as const));
+  for (const [id, files] of Object.entries(brickFiles())) initRepo(join(host.root, paths.get(id) ?? id), files);
   for (const contractId of host.handle.service.readBlueprint().contracts.map((c) => c.id)) {
     asRecord(
       await host.call(MASTER, 'brick_freeze_contract', {
@@ -107,7 +109,7 @@ describe('internal-only structure — Sibling and Mock are optional', () => {
       assert.equal(result['ok'], true, JSON.stringify(result['failures']));
       assert.equal(result['integrationVerifyExitCode'], 0);
 
-      const lock = readJson<LockShape>(host.root, 'bricks.lock.json');
+      const lock = readJson<LockShape>(host.root, '.dsh-bricks/bricks.lock.json');
       assert.deepEqual(lock.siblings, {}, 'a zero-sibling lock must have an empty siblings map');
       // The bricks themselves are mounted identically — including both extraction modes.
       assert.deepEqual(
@@ -161,8 +163,8 @@ describe('internal-only structure — Sibling and Mock are optional', () => {
         const result = asRecord(await host.call(MASTER, 'brick_integrate', { sibling_mode: 'mock' }));
         assert.equal(result['ok'], true, JSON.stringify(result['failures']));
       }
-      const a = readJson<LockShape>(withSibling.root, 'bricks.lock.json');
-      const b = readJson<LockShape>(internalOnly.root, 'bricks.lock.json');
+      const a = readJson<LockShape>(withSibling.root, '.dsh-bricks/bricks.lock.json');
+      const b = readJson<LockShape>(internalOnly.root, '.dsh-bricks/bricks.lock.json');
 
       // Same schema, same bricks, same delivery modes.
       assert.equal(a.schema_version, b.schema_version);

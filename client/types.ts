@@ -24,7 +24,7 @@ export type ContractStatus = Contract['status'];
 export type SiblingProtocol = Sibling['protocol'];
 export type EditMode = 'direct' | 'proposal-on-breaking' | 'proposal-always';
 
-/** One brick's runtime binding record (`.dsh-brick/runtime/bindings.json`). */
+/** One brick's runtime binding record (`.dsh-bricks/.dsh-brick/runtime/bindings.json`). */
 export interface BindingRecord {
   readonly workspace_id: string | null;
   readonly supervisor_session_id: string | null;

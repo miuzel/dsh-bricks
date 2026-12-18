@@ -59,7 +59,7 @@ function workerScript(root: string, name: string, body: string): string {
 }
 
 function eventsFile(root: string): string {
-  return join(root, '.dsh-brick/events.jsonl');
+  return join(root, '.dsh-bricks/.dsh-brick/events.jsonl');
 }
 
 /** A denial decision good enough for `recordGuardDenial`. */
@@ -122,7 +122,7 @@ describe('core/concurrency: seq allocation is monotonic across real processes', 
     const root = initRepo();
     const { acquireLock } = await import('../lock.ts');
     // Hold the events lock in this process, then ask a child to record one denial with a tiny budget.
-    const lockDir = join(root, '.dsh-brick/.events.lock');
+    const lockDir = join(root, '.dsh-bricks/.dsh-brick/.events.lock');
     // A live local pid is never stolen, however long it holds the lock.
     const release = acquireLock({ dir: lockDir });
     try {
@@ -252,7 +252,7 @@ describe('core/concurrency: blueprint CAS under real processes', () => {
 describe('core/concurrency: failure and lock-release policy', () => {
   it('a throwing critical section always releases the lock (no wedged repo)', () => {
     const root = initRepo();
-    const lockDir = join(root, '.dsh-brick/.control.lock');
+    const lockDir = join(root, '.dsh-bricks/.dsh-brick/.control.lock');
     // A CAS rejection throws inside the lock: it must not leak.
     assert.throws(
       () =>
@@ -283,7 +283,7 @@ describe('core/concurrency: failure and lock-release policy', () => {
 
   it('a stale lock from a dead process is reclaimed instead of wedging the repo', async () => {
     const root = initRepo();
-    const lockDir = join(root, '.dsh-brick/.events.lock');
+    const lockDir = join(root, '.dsh-bricks/.dsh-brick/.events.lock');
     const { mkdirSync } = await import('node:fs');
     // Simulate a crashed writer: a lock dir whose owner pid no longer exists.
     const dead = await new Promise<number>((res) => {
@@ -324,7 +324,7 @@ describe('core/concurrency: failure and lock-release policy', () => {
     // The binding must NOT have changed: the guard is never left unlocked without an audit trail.
     assert.deepEqual(readBindings(root).bricks, {}, 'binding unchanged when the event append fails');
     // And the lock was released, so the repo is not wedged for the next caller.
-    assert.equal(existsSync(join(root, '.dsh-brick/.control.lock')), false);
+    assert.equal(existsSync(join(root, '.dsh-bricks/.dsh-brick/.control.lock')), false);
 
     // Repair and confirm the same toggle now works end to end.
     rmSync(file, { recursive: true });
@@ -337,7 +337,7 @@ describe('core/concurrency: failure and lock-release policy', () => {
   it('guard denial in a repo with no events file yet is recorded (never ENOENT)', async () => {
     const root = initRepo();
     const { rmSync } = await import('node:fs');
-    const dir = join(root, '.dsh-brick');
+    const dir = join(root, '.dsh-bricks', '.dsh-brick');
     rmSync(eventsFile(root), { force: true });
     const { recordGuardDenial } = await import('../guard.ts');
     const seq = recordGuardDenial(root, { path: 'bricks/auth/x.ts', tool: 'write', decision: denial('x.ts') });

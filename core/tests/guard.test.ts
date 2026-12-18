@@ -115,16 +115,17 @@ describe('core/guard: allow-list positive controls', () => {
   it('allows every top-level master-repo deliverable', () => {
     const ws = setup();
     const paths = [
-      'blueprint.yaml',
-      'bricks.lock.json',
+      // g-026: metadata deliverables live under the metadata root; content deliverables at the root.
+      '.dsh-bricks/blueprint.yaml',
+      '.dsh-bricks/bricks.lock.json',
       'contracts/auth__token.md',
       'contracts/nested/deep.md',
       'mocks/payment-gw/server.ts',
       'integration/main.ts',
       'tests/contracts/a.test.ts',
       'scripts/build.sh',
-      '.gitignore',
-      'README.md',
+      '.dsh-bricks/.gitignore',
+      '.dsh-bricks/README.md',
     ];
     for (const p of paths) {
       const d = decide(ws, p);
@@ -134,7 +135,8 @@ describe('core/guard: allow-list positive controls', () => {
   });
 
   it('exposes the default allow lists so callers can audit them', () => {
-    assert.ok(DEFAULT_ALLOWED_EXACT.includes('blueprint.yaml'));
+    assert.ok(DEFAULT_ALLOWED_EXACT.includes('.dsh-bricks/blueprint.yaml'));
+    assert.ok(DEFAULT_ALLOWED_EXACT.includes('.dsh-bricks/bricks.lock.json'));
     assert.ok(DEFAULT_ALLOWED_GLOBS.includes('contracts/**'));
     assert.ok(DEFAULT_ALLOWED_GLOBS.includes('mocks/**'));
     assert.ok(DEFAULT_ALLOWED_GLOBS.includes('integration/**'));
@@ -159,8 +161,8 @@ describe('core/guard: allow-list positive controls', () => {
 
   it('allows .dsh-brick control-plane writes and root scratch files', () => {
     const ws = setup();
-    assert.equal(decide(ws, '.dsh-brick/config.yaml').allowed, true);
-    assert.equal(decide(ws, '.dsh-brick/events.jsonl').allowed, true);
+    assert.equal(decide(ws, '.dsh-bricks/.dsh-brick/config.yaml').allowed, true);
+    assert.equal(decide(ws, '.dsh-bricks/.dsh-brick/events.jsonl').allowed, true);
     assert.equal(decide(ws, 'scratch-notes.md').allowed, true);
   });
 });
@@ -330,7 +332,7 @@ describe('core/guard: unlock toggle is a user-only gate', () => {
     const afterRelock = decide(ws, 'bricks/auth/index.ts', { bindings: readBindings(ws.root), now });
     assert.equal(afterRelock.allowed, false, 'lock must be restorable');
 
-    const toggles = readEvents({ file: join(ws.root, '.dsh-brick/events.jsonl') }).filter(
+    const toggles = readEvents({ file: join(ws.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).filter(
       (e) => e.type === 'guard.override_toggled',
     );
     assert.equal(toggles.length, 2);
@@ -352,7 +354,7 @@ describe('core/guard: guard.write_denied recording', () => {
     const d = decide(ws, 'bricks/auth/index.ts');
     assert.equal(d.allowed, false);
     const seq = recordGuardDenial(ws.root, { path: 'bricks/auth/index.ts', tool: 'write', decision: d });
-    const event = readEvents({ file: join(ws.root, '.dsh-brick/events.jsonl') }).find((e) => e.seq === seq)!;
+    const event = readEvents({ file: join(ws.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).find((e) => e.seq === seq)!;
     assert.equal(event.type, 'guard.write_denied');
     assert.equal(event.payload['brick_id'], 'auth');
     assert.equal(event.payload['reason'], 'guarded-brick-path');
@@ -415,7 +417,7 @@ describe('core/guard: bash static target detection', () => {
   it('allows bash writes to top-level deliverables and mocks/', () => {
     const ws = setup();
     for (const command of [
-      'echo "a: 1" > blueprint.yaml',
+      'echo "a: 1" > .dsh-bricks/blueprint.yaml',
       'cp spec.md contracts/new.md',
       'mkdir -p mocks/payment-gw',
       'echo x > scripts/build.sh',
@@ -484,7 +486,7 @@ describe('core/guard: bash static target detection', () => {
     });
     assert.equal(report.violations.length, 2);
     recordBashGuardDenial(ws.root, report);
-    const denied = readEvents({ file: join(ws.root, '.dsh-brick/events.jsonl') }).filter(
+    const denied = readEvents({ file: join(ws.root, '.dsh-bricks/.dsh-brick/events.jsonl') }).filter(
       (e) => e.type === 'guard.write_denied',
     );
     assert.equal(denied.length, 2);
@@ -524,7 +526,7 @@ describe('core/guard: policy loading', () => {
 
     const config = readConfig(ws.root);
     writeFileSync(
-      join(ws.root, '.dsh-brick/config.yaml'),
+      join(ws.root, '.dsh-bricks/.dsh-brick/config.yaml'),
       serializeConfig({ ...config, write_guard: { enabled: false, allow_paths: ['docs/**'] } }),
     );
     assert.deepEqual(readWriteGuardPolicy(ws.root), { enabled: false, allowPaths: ['docs/**'] });

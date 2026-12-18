@@ -124,14 +124,14 @@ describe('loop 3 — CAS concurrency conflict', () => {
     try {
       const revision = host.handle.service.readBlueprint().revision;
       await host.call(MASTER, 'brick_upsert_brick', addPeerBrick(revision, 'Peer A'));
-      const before = readText(host.root, 'blueprint.yaml');
-      const eventsBefore = readText(host.root, '.dsh-brick/events.jsonl');
+      const before = readText(host.root, '.dsh-bricks/blueprint.yaml');
+      const eventsBefore = readText(host.root, '.dsh-bricks/.dsh-brick/events.jsonl');
 
       const response = await host.http('POST', '/blueprint/bricks', addPeerBrick(revision, 'Peer B'));
       assert.equal(response.statusCode, 409);
 
-      assert.equal(readText(host.root, 'blueprint.yaml'), before);
-      assert.equal(readText(host.root, '.dsh-brick/events.jsonl'), eventsBefore);
+      assert.equal(readText(host.root, '.dsh-bricks/blueprint.yaml'), before);
+      assert.equal(readText(host.root, '.dsh-bricks/.dsh-brick/events.jsonl'), eventsBefore);
     } finally {
       host.dispose();
     }
@@ -332,7 +332,7 @@ describe('loop 3 — User-Only approval gate', () => {
       assert.equal(ok.statusCode, 200, ok.body);
       const bindings = readJson<{ bricks: Record<string, { write_guard_unlocked_until: string | null }> }>(
         host.root,
-        '.dsh-brick/runtime/bindings.json',
+        '.dsh-bricks/.dsh-brick/runtime/bindings.json',
       );
       assert.equal(typeof bindings.bricks['ledger-cli']!.write_guard_unlocked_until, 'string');
     } finally {

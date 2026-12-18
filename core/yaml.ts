@@ -1,7 +1,7 @@
 /**
  * Dependency-free YAML subset codec.
  *
- * The engine owns exactly two YAML files (`blueprint.yaml` and `.dsh-brick/config.yaml`).
+ * The engine owns exactly two YAML files (`.dsh-bricks/blueprint.yaml` and `.dsh-bricks/.dsh-brick/config.yaml`).
  * Both are plain block-style documents whose schema is closed and known in advance:
  * mappings, sequences of mappings/scalars, plain/quoted scalars, block scalars and comments.
  * This module implements that closed subset with *symmetric* parse/stringify round-tripping,
