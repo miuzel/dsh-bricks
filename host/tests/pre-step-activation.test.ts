@@ -94,8 +94,12 @@ describe('g-013 ① — activation happens in the gesture step', () => {
   it('grants the Master surface during the pre-step that carries the skill-invocation source', async () => {
     const h = createHarness();
     try {
+      // g-024: the Master surface belongs to the repo's bound Master, so the session under test
+      // (FRESH) is bound before the gesture. The binding is written directly (not via
+      // `brick_claim_master`), because activating FRESH is exactly what this case must observe
+      // happening in the gesture step — what it pins is the *timing*, not a later step.
       await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await h.call('brick_claim_master', {}, MASTER);
+      h.handle.service.bindMaster(FRESH);
       await liveAgent(h, FRESH);
       assert.deepEqual([...h.registry.namesFor(h.agentOf(FRESH))], [], 'precondition: nothing granted yet');
 
@@ -114,9 +118,9 @@ describe('g-013 ① — activation happens in the gesture step', () => {
   it('also activates from the bare gesture text, without waiting for the host to classify it', async () => {
     const h = createHarness();
     try {
-      await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await h.call('brick_claim_master', {}, MASTER);
-      await liveAgent(h, MASTER);
+      // g-024: FRESH is the repo's bound Master here (see the case above).
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
       await liveAgent(h, FRESH);
       await step(h, FRESH, [gestureMessage(false)]);
       assert.equal(h.registry.namesFor(h.agentOf(FRESH)).length, MASTER_TOOL_NAMES.length);
@@ -162,8 +166,9 @@ describe('g-013 ① — the model is told the timing, not left to guess', () => 
   it('delivers a model-visible notice naming the next-step boundary and forbidding a re-injection hunt', async () => {
     const h = createHarness();
     try {
-      await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await h.call('brick_claim_master', {}, MASTER);
+      // g-024: only the repo's bound Master is granted the surface and receives the notice.
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
       // A live Agent for the gesture session (a stand-in silently drops `followup`).
       await liveAgent(h, FRESH);
       await step(h, FRESH, [gestureMessage(true)]);
@@ -193,8 +198,9 @@ describe('g-013 ① — the model is told the timing, not left to guess', () => 
   it('does not deliver the notice twice for a session that is already activated', async () => {
     const h = createHarness();
     try {
-      await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await h.call('brick_claim_master', {}, MASTER);
+      // g-024: FRESH is the repo's bound Master (see the case above).
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
       await liveAgent(h, FRESH);
       await step(h, FRESH, [gestureMessage(true)]);
       await step(h, FRESH, [gestureMessage(true)]);
@@ -240,9 +246,9 @@ describe('g-013 ① — the wasted step: before vs after', () => {
   it('AFTER (this fix): activation lands in the gesture step and the notice removes the wasted step', async () => {
     const h = createHarness();
     try {
-      await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
-      await h.call('brick_claim_master', {}, MASTER);
-      await liveAgent(h, MASTER);
+      // g-024: FRESH is the repo's bound Master (see the case above).
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
 
       // Step 1: the gesture step. The catalogue for *this* step is already frozen (host behaviour),
       // but the session is activated and the model is told what that means.

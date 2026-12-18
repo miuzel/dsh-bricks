@@ -556,6 +556,8 @@ stateDiagram-v2
 | | `brick_import_brick` | Master | 从已发布源导入外部 Brick，校验哈希与契约并在蓝图中创建 `kind: external-published` 只读节点 |
 | **子 Supervisor 专属** | `brick_report_brick` | Sub-Supervisor | **仅注入到子 Brick Supervisor 会话**：结构化回传进度、契约疑义、阻塞原因或提交 `ready` 候选 commit |
 
+> **Master 独占语义（g-024）**：只有 `bindings.json` 当前 `master_session_id` 的会话持有 Master 工具面，砖块 Supervisor 只持只读面 + `brick_report_brick`，其余会话（含被取代的旧 Master）在任何激活路径上都不被授予工具、不收到激活通知。`brick_claim_master` 只在「未绑定」或「当前 Master 自己重 claim」时成功；其他会话得到 `MASTER_ALREADY_CLAIMED`。换绑没有 UI/HTTP 路由，需显式清空（或改写）`.dsh-brick/runtime/bindings.json` 的 `master_session_id` 后再 claim；claim 事件会立即收回 live 旧 Master 的工具面（相对 root 懒创建的仓库同样订阅）。
+
 ### 5.2 HTTP + SSE 路由表（单一前缀 `/api/dsh-bricks`）
 
 遵循 `dsh-graph` 已验证的单一前缀注册模式：Host 仅注册一次 `ctx.webServer.register({ kind: 'prefix', path: '/api/dsh-bricks', handler })`，内部按路径分发并校验当前 workspace 上下文。

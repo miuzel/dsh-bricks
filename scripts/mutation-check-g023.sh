@@ -90,7 +90,7 @@ pairs() { mktemp "$SCRATCH_ROOT/pairs-XXXXXX"; }
 
 # --- M1: the agent/created recovery path is removed (the reported defect) ---------------------
 P="$(pairs)"; cat >"$P" <<'PAIRS'
-      restoreActivation(agent, definitions, activation, grant, log);\n      restoreSupervisorSurface(agent);=>      restoreActivation(agent, definitions, activation, grant, log);
+      restoreActivation(agent, definitions, activation, log);\n      restoreSupervisorSurface(agent);=>      restoreActivation(agent, definitions, activation, log);
 PAIRS
 case_run 'M1 agent/created recovery removed' host/index.ts "$P"
 
