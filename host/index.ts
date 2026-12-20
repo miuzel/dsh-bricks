@@ -356,6 +356,16 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
       return;
     }
     grant(agent, panel);
+    if (reason === 'restored') {
+      // g-029: the host emits `agent/created` for every session on a DSH restart and plugins
+      // restore `activation` from the recorded request header. A restored session was already
+      // activated before the restart; sending it the transition notice would be a followup
+      // (a wake-up) on every boot — even when the session is idle and its next step is not
+      // being prepared. Grant the surface quietly; the notice belongs to the real transition
+      // signals (a skill load, a `/dsh-bricks-master` gesture).
+      log(`restored activation for session ${sessionId} via ${reason}: ${panel.length} tools (no notice)`);
+      return;
+    }
     log(`activated session ${sessionId} via ${reason}: ${panel.length} tools`);
     // The catalogue changes for the *next* step (see `host/activation.ts` §3 and
     // `scripts/probe-pre-step-order.mjs`). Say so to the model in the same turn, so it does not read

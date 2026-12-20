@@ -577,3 +577,51 @@ describe('g-024 ⑤ — an ordinary session is never granted a brick tool nor no
     }
   });
 });
+
+// ===========================================================================
+// ⑥ — a restored activation is silent (g-029): no follow-up on DSH restart
+// ===========================================================================
+
+describe('g-029 — restoring an already-activated Master does not wake the session', () => {
+  it('a restored Master gets its surface quietly: no activation-notice follow-up', async () => {
+    const h = createHarness();
+    try {
+      // A real bound Master (so the surface is positive) ...
+      await h.call('brick_init', { blueprint: blueprintFixture() }, A);
+      await h.call('brick_claim_master', {}, A);
+      // ... then a fresh Agent identity for the same session, as the host makes on a restart.
+      h.agents.kill(A);
+      const before = noticesOf(h, A);
+      const restored = await driveActivation(h, A, 'restored');
+
+      assert.deepEqual(
+        granted(h, h.agentOf(A)).sort(),
+        [...MASTER_TOOL_SURFACE].sort(),
+        'the restored Master keeps its full surface',
+      );
+      assert.equal(noticesOf(h, A), before, 'a restored activation must not send the activation notice');
+      assert.equal(h.agents.followupsOf(A).length, before, 'and no follow-up of any kind');
+      assert.equal((restored.session as { id?: string }).id, A);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('a real skill load still gets the one-step notice (only restored is silent)', async () => {
+    const h = createHarness();
+    try {
+      // A fresh Agent created while no repo is bound yet: this is the session that will load the
+      // skill and become the first Master (the bootstrap path — the only one where a load grants).
+      await h.agents.create({ sessionId: 'session-fresh' as never, meta: { cwd: h.root } });
+      assert.equal(noticesOf(h, 'session-fresh'), 0, 'no notice before the skill load');
+      h.activate('session-fresh');
+      assert.equal(noticesOf(h, 'session-fresh'), 1, 'a skill load gets exactly one notice');
+      // Binding the claim afterwards must not add another notice.
+      await h.call('brick_init', { blueprint: blueprintFixture() }, 'session-fresh');
+      await h.call('brick_claim_master', {}, 'session-fresh');
+      assert.equal(noticesOf(h, 'session-fresh'), 1, 'claiming does not re-notify');
+    } finally {
+      h.dispose();
+    }
+  });
+});
