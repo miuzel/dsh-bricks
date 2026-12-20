@@ -533,6 +533,11 @@ export class MockAgent implements AgentLike {
   readonly followups: UserMessage[] = [];
   /** The `agentOptions` the Agent was created/resumed with (kept, never flattened). */
   private readonly options: AgentOptions | undefined;
+  /**
+   * g-029: models the real `Agent.status` getter (`idle` | `running`). `running` means a turn (or
+   * driver) is in progress; the report scanner reads it as the busy signal at scan time.
+   */
+  statusValue: 'idle' | 'running' = 'idle';
   /** Turns that actually started. A followup only becomes a turn when the host can resolve a model. */
   turns = 0;
   /** The error the real host would have written into `turn/end`, when the route was missing. */
@@ -558,6 +563,10 @@ export class MockAgent implements AgentLike {
    */
   get modelSelection(): MockModelSelection | null {
     return resolveMockModel(this.options);
+  }
+
+  get status(): 'idle' | 'running' {
+    return this.statusValue;
   }
 
   followup(message: UserMessage): void {
@@ -1234,6 +1243,13 @@ export function emitToolResult(
 export function emitAgentCreated(agent: AgentLike, source: 'startup' | 'resume' | 'clear' | 'compact' = 'startup'): void {
   for (const bucket of bucketsForEvent('agent/created', agent)) {
     for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, source });
+  }
+}
+
+/** g-029: deliver one `agent/status` (`{ agent, status }`) to the listeners of the agent's instance. */
+export function emitAgentStatus(agent: AgentLike, status: 'idle' | 'running'): void {
+  for (const bucket of bucketsForEvent('agent/status', agent)) {
+    for (const listener of [...bucket]) (listener as unknown as (payload: unknown) => void)({ agent, status });
   }
 }
 
