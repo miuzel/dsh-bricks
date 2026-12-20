@@ -833,13 +833,35 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_inspect_brick',
       description:
         'Read-only inspection of one brick: git HEAD/status, contract verification state, directive history, supervisor ' +
-        'session and its activity.',
+        'session and its activity, and the supervisor reports (`reports`, `unconsumed_reports`). When the bound Master ' +
+        'calls it, the brick\'s unconsumed reports are marked consumed (`directive.report_consumed` audit record); pass ' +
+        'consume_reports=false to read without consuming.',
       parameters: {
         type: 'object',
-        properties: { brick_id: str },
+        properties: { brick_id: str, consume_reports: bool },
         required: ['brick_id'],
       },
-      run: (args, _exec, _deps, call) => call.service.inspectBrick(args.string('brick_id', true)!),
+      run: (args, exec, _deps, call) => {
+        const brickId = args.string('brick_id', true)!;
+        const wantConsume = args.bool('consume_reports');
+        // Only the bound Master consumes reports: a supervisor reading the brick, or the HTTP route
+        // (which calls `service.inspectBrick` with no options), never marks anything consumed.
+        const sessionId = callerSessionId(exec);
+        let masterSession: string | null = null;
+        try {
+          masterSession = call.service.readBindings().master_session_id;
+        } catch {
+          masterSession = null;
+        }
+        const isMaster = sessionId !== null && masterSession !== null && sessionId === masterSession;
+        const consumeReports = isMaster && wantConsume !== false;
+        return call.service.inspectBrick(brickId, {
+          consumeReports,
+          ...(sessionId !== null ? { consumedBy: sessionId } : {}),
+          via: 'brick_inspect_brick',
+          actor: actorFor(exec),
+        });
+      },
     },
     {
       name: 'brick_verify_contracts',
@@ -1114,12 +1136,18 @@ export function describePublishApproval(
  * Using it from an unrelated session is impossible rather than merely discouraged: the definition
  * does not exist there.
  */
-export function makeReportTool(brickId: string, sessionId: string): ToolDefinition {
+export function makeReportTool(
+  brickId: string,
+  sessionId: string,
+  service: Pick<BricksService, 'recordReport'> | null = null,
+): ToolDefinition {
   return {
     name: REPORT_TOOL_NAME,
     description:
       'Report back to the Brick Master: kind=progress|contract-question|blocked|ready with a short message. ' +
-      'Use contract-question instead of changing an interface locally. ready requires the commit sha and a self-check summary.',
+      'Use contract-question instead of changing an interface locally. ready requires the commit sha and a self-check summary. ' +
+      'Every call is recorded as one durable directive.reported event (in the project event log) so an idle Master is woken ' +
+      'and can read it with brick_inspect_brick.',
     parameters: {
       type: 'object',
       properties: {
@@ -1145,15 +1173,33 @@ export function makeReportTool(brickId: string, sessionId: string): ToolDefiniti
           new BricksError('INVALID_INPUT', 'A ready report must include the commit sha.', { brickId }),
         );
       }
-      return {
+      const message = a.string('message', true)!;
+      const selfCheck = a.string('self_check') ?? null;
+      const receipt = {
         ok: true,
         brick_id: brickId,
         session_id: sessionId,
         kind,
-        message: a.string('message', true)!,
+        message,
         commit,
-        self_check: a.string('self_check') ?? null,
+        self_check: selfCheck,
+        // g-029: the durable record of this report. `report_seq` is the event's seq in
+        // `events.jsonl` — the identity the Master consumes and the scanner notifies about.
+        report_seq: null as number | null,
       };
+      if (service !== null) {
+        // One call, one `directive.reported` event. A finished project (no blueprint) cannot hold
+        // the audit line: the receipt is still returned, the report is simply not durable.
+        try {
+          const recorded = service.recordReport({ brickId, kind, message, commit, selfCheck, sessionId });
+          receipt.report_seq = recorded.seq;
+        } catch (error) {
+          if (error instanceof HostError && error.code === 'NOT_INITIALIZED') return receipt;
+          // A corrupt log must not make the report look delivered: surface the diagnosable refusal.
+          return toHostErrorBody(error);
+        }
+      }
+      return receipt;
     },
   };
 }

@@ -148,6 +148,15 @@ export interface HarnessOptions {
    * the context has no `inject`, so only the retry loop can recover the surface.
    */
   readonly injectImpl?: Context['inject'];
+  /**
+   * g-029: injectable timers (and optional interval) for the report scanner. Installed as the
+   * test-only `dshBricksReportScan` service so tests never arm a real 60 s timer.
+   */
+  readonly reportScan?: {
+    readonly setTimeout?: (callback: () => void, ms: number) => unknown;
+    readonly clearTimeout?: (handle: unknown) => void;
+    readonly intervalMs?: number;
+  };
 }
 
 /**
@@ -363,6 +372,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
       // The hook observation list is process-wide; tests pin it so suites cannot leak into each other.
       dshBricksObservedPaths: options.observedPaths ?? [],
       ...(options.baseUrl !== undefined ? { dshBricksBaseUrl: options.baseUrl } : {}),
+      ...(options.reportScan !== undefined ? { dshBricksReportScan: options.reportScan } : {}),
       ...(options.realRegistryResolution === true
         ? {}
         : {

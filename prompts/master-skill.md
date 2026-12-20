@@ -54,9 +54,16 @@
      里重抄；
    - 一块砖一份指令单；不要把多块砖的活合并成一句含糊指令。
 5. **等回执并验收**：Supervisor 通过 `brick_report_brick` 回报（`progress` / `blocked` /
-   `contract-question` / `ready`）。收到 `blocked` 先解决原因（别自己代写）；收到
-   `contract-question` 按「契约变更」路径处理；收到 `ready` 后用 `brick_inspect_brick`
-   看 git HEAD/状态与 contract 验证，再 `brick_verify_contracts`，都通过才进入下一步。
+   `contract-question` / `ready`），每次回报都落盘为一条 `directive.reported` 事件。收到
+   `blocked` 先解决原因（别自己代写）；收到 `contract-question` 按「契约变更」路径处理；收到
+   `ready` 后用 `brick_inspect_brick` 看 git HEAD/状态与 contract 验证，再 `brick_verify_contracts`，
+   都通过才进入下一步。
+   - 你休眠（无 turn 在跑）时，插件每 60 秒扫描一次未消费的回执，并只在**你闲置**时用一条
+     `dsh-bricks-report-notice` 消息唤醒你（正在跑 turn 时不会打断）。无未消费回执时不会通知。
+   - 读取回执用 `brick_inspect_brick`：返回 `reports` / `unconsumed_reports`；以绑定 Master
+     身份调用时，该砖块的未消费回执会被标记为已消费（追加一条 `directive.report_consumed`
+     审计记录，原 `directive.reported` 不改写）。传 `consume_reports: false` 只读不消费。
+     同一批回执在你消费前只通知一次；消费后不再就它通知。
 6. **下一步**：同层其它砖块可以并行派发（同一层互无依赖，不需要等一块做完才派下一块）；
    跨层有依赖，上游砖块 `ready` 且验收通过后再派下游。派发后不要轮询——等回执。
 

@@ -62,7 +62,11 @@ import {
   type ResolvedRoot,
 } from './workspaces.ts';
 import { API_PREFIX, registerHttp, type HttpRegistration } from './http.ts';
-import { createMessageSequence, makeMessageId } from './message-id.ts';
+import { createMessageSequence, makeMessageId, type MessageIdProducer } from './message-id.ts';
+import {
+  REPORT_NOTICE_SOURCE_KIND,
+  ReportScanner,
+} from './report-scanner.ts';
 import {
   installModuleHooks,
   resolveAgentToolRegistry,
@@ -149,6 +153,11 @@ export interface BricksPluginHandle {
    */
   readonly http: HttpRegistration;
   readonly prompts: { readonly guideHint: boolean; readonly situation: boolean; readonly skill: boolean };
+  /**
+   * g-029: the periodic unconsumed-report scanner (stopped by {@link dispose}). Read live state via
+   * `scan()`, `isMasterBusy(...)`; tests drive it with injected timers.
+   */
+  readonly reportScanner: ReportScanner;
   /** Resolve the root an operation in `workspace` would use (diagnostics; throws when unresolvable). */
   readonly resolveRootFor: (workspace: string | undefined | null) => ResolvedRoot;
   readonly dispose: () => void;
@@ -218,21 +227,74 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
    */
   const nextMessageSeq = createMessageSequence();
 
-  // The master's session is only known after `brick_claim_master` or a restart; the notifier is
-  // therefore late-bound and silently no-ops when nobody is bound.
-  const notifyMaster = (text: string): void => {
-    if (service === null) return;
-    const masterSession = service.readBindings().master_session_id;
-    if (masterSession === null) return;
+  /**
+   * One wake-up follow-up to a Master session through `agent.followup`.
+   *
+   * The message shape is `{ id, role, content, source }` exactly (g-015: the host's inbox replay
+   * validates the record with no optional keys). `source.kind` is the producer's own tag so a
+   * consumer (UI / prompt) can tell a user-decision notice from the g-029 report wake-up.
+   */
+  const followupMaster = (
+    masterSession: string,
+    text: string,
+    identity: { readonly id: string; readonly sourceKind: string; readonly reason?: string | undefined },
+  ): boolean => {
     const agent = liveAgentOf(ctx, masterSession);
-    agent?.followup({
-      // A follow-up is replayed from the inbox on every session load, and the host's projection
-      // rejects a message without an id (g-015). Four HTTP routes call this notifier, so a missing
-      // id here broke the Master session's history exactly as the directive message did.
-      id: makeMessageId('dsh-bricks-user-decision', masterSession, `notice-${nextMessageSeq()}`),
-      role: 'user',
-      content: [{ type: 'text', text }],
-      source: { kind: 'dsh-bricks-user-decision' },
+    if (agent === undefined || typeof agent.followup !== 'function') return false;
+    try {
+      agent.followup({
+        // A follow-up is replayed from the inbox on every session load, and the host's projection
+        // rejects a message without an id (g-015). Four HTTP routes call this notifier, so a missing
+        // id here broke the Master session's history exactly as the directive message did.
+        id: identity.id,
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: {
+          kind: identity.sourceKind,
+          ...(identity.reason !== undefined ? { reason: identity.reason } : {}),
+        },
+      });
+      return true;
+    } catch (error) {
+      log(`dsh-bricks: Master follow-up could not be delivered (${String(error)})`);
+      return false;
+    }
+  };
+
+  /**
+   * Wake the bound Master with one follow-up (the single `notifyMaster` path).
+   *
+   * The master's session is only known after `brick_claim_master` or a restart; the notifier is
+   * therefore late-bound and silently no-ops when nobody is bound (or the Master is not live).
+   *
+   * Options are for producers that need their own identity: the g-029 report scanner passes a
+   * stable batch-derived `messageId` and its own `source.kind` (`dsh-bricks-report-notice`), while
+   * the user-decision notifications (HTTP routes, default) keep the `dsh-bricks-user-decision` tag
+   * and a per-process sequence id.
+   */
+  const notifyMaster = (
+    text: string,
+    options?: {
+      readonly service?: BricksService | undefined;
+      readonly messageId?: string | undefined;
+      readonly sourceKind?: MessageIdProducer | undefined;
+      readonly reason?: string | undefined;
+    },
+  ): boolean => {
+    const scope = options?.service ?? service;
+    if (scope === null) return false;
+    let masterSession: string | null = null;
+    try {
+      masterSession = scope.readBindings().master_session_id;
+    } catch {
+      return false;
+    }
+    if (masterSession === null) return false;
+    const sourceKind = options?.sourceKind ?? 'dsh-bricks-user-decision';
+    return followupMaster(masterSession, text, {
+      id: options?.messageId ?? makeMessageId('dsh-bricks-user-decision', masterSession, `notice-${nextMessageSeq()}`),
+      sourceKind,
+      ...(options?.reason !== undefined ? { reason: options.reason } : {}),
     });
   };
 
@@ -244,7 +306,9 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     const created = new Orchestrator({
       ctx,
       service: target,
-      makeReportTool: (brickId, sessionId) => makeReportTool(brickId, sessionId),
+      // g-029: the report tool writes the durable `directive.reported` event through the root's
+      // service — the same event log the scanner reads and the Master consumes from.
+      makeReportTool: (brickId, sessionId) => makeReportTool(brickId, sessionId, target),
       newSessionId: () => `brick-${randomUUID()}` as never,
       ...(config?.supervisorPreset !== undefined ? { agentPreset: config.supervisorPreset } : {}),
       log,
@@ -428,6 +492,38 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
   // root created later on a session's first tool call goes through the factory above.
   for (const root of services.roots()) watchClaims(services.get(root));
 
+  // -- g-029: periodic unconsumed-report scanner ---------------------------
+  //
+  // Every tick (60 s by default) reads each root's event log for `directive.reported` events the
+  // Master has not consumed and wakes an **idle** Master through `notifyMaster` (`agent.followup`).
+  // A busy Master (turn running) is never interrupted; the next idle tick announces the batch.
+  // Timers are injectable for tests through the optional `ctx.get('dshBricksReportScan')` service
+  // (the same test-only-service pattern as `dshBricksExecPath`); nothing is armed after dispose.
+  const reportScanOverrides = ctx.get('dshBricksReportScan') as
+    | {
+        readonly setTimeout?: ((callback: () => void, ms: number) => unknown) | undefined;
+        readonly clearTimeout?: ((handle: unknown) => void) | undefined;
+        readonly intervalMs?: number | undefined;
+      }
+    | undefined;
+  const reportScanner = new ReportScanner({
+    listServices: () => services.roots().map((root) => services.get(root)),
+    liveAgentOf: (sessionId) => liveAgentOf(ctx, sessionId),
+    notify: ({ service: rootService, messageId, text }) =>
+      notifyMaster(text, {
+        service: rootService,
+        messageId,
+        sourceKind: REPORT_NOTICE_SOURCE_KIND,
+        reason: 'unconsumed-reports',
+      }),
+    ...(reportScanOverrides?.intervalMs !== undefined ? { intervalMs: reportScanOverrides.intervalMs } : {}),
+    ...(reportScanOverrides?.setTimeout !== undefined ? { setTimeout: reportScanOverrides.setTimeout } : {}),
+    ...(reportScanOverrides?.clearTimeout !== undefined ? { clearTimeout: reportScanOverrides.clearTimeout } : {}),
+    log,
+  });
+  reportScanner.start();
+  disposers.push(() => reportScanner.stop());
+
   // -- write guard (hard constraint #1) ------------------------------------
   const guard = createMasterWriteGuard({
     // "Which repo does this call belong to?" is answered per execution from the session's own
@@ -447,6 +543,8 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     const off = ctx.on('session/event', ((session: { id?: string }, event: { type: string; data?: Record<string, unknown> }) => {
       const sessionId = typeof session?.id === 'string' ? session.id : null;
       if (sessionId === null) return;
+      // g-029: the Master's turn state drives the report scanner's busy/idle decision.
+      reportScanner.observeSessionEvent(sessionId, event);
       // Passive observation is per-root: use the session's own repo when it has one.
       const agent = liveAgentOf(ctx, sessionId);
       const resolved = tryResolve(roots, agent, 'session/event');
@@ -456,6 +554,18 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     if (typeof off === 'function') disposers.push(off);
   } catch (error) {
     log(`session/event observation unavailable: ${String(error)}`);
+  }
+
+  // g-029: `agent/status` (`idle` ⇄ `running`) is the host's own busy signal; the scanner folds it
+  // into the Master's turn state instead of polling. Absent on older hosts — the session/event
+  // turn boundary and the live `agent.status` getter still cover the decision.
+  try {
+    const off = ctx.on('agent/status', ((payload: { readonly agent?: AgentLike; readonly status?: unknown }) => {
+      reportScanner.observeAgentStatus(payload?.agent, payload?.status);
+    }) as never);
+    if (typeof off === 'function') disposers.push(off);
+  } catch (error) {
+    log(`agent/status observation unavailable (report scanner uses turn boundaries only): ${String(error)}`);
   }
 
   /**
@@ -501,6 +611,8 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     const off = ctx.on('agent/disposed', (({ agent }: { agent: AgentLike }) => {
       activation.forget(agent);
       revoke(agent);
+      const disposedSession = agent?.session?.id ?? agent?.id;
+      if (typeof disposedSession === 'string') reportScanner.forgetSession(disposedSession);
     }) as never);
     if (typeof off === 'function') disposers.push(off);
   } catch {
@@ -558,6 +670,7 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     tools: definitions.map((d) => d.name),
     http,
     prompts,
+    reportScanner,
     resolveRootFor: (workspace) => {
       const resolved = rootUnderWorkspace(workspace, config ?? {}, 'session-cwd');
       if (resolved === null) {

@@ -54,6 +54,8 @@ describe('core/events: vocabulary and record shape', () => {
       'brick.relocated',
       // g-026 extends the closed set: a pre-g-026 project was migrated to the split layout.
       'layout.migrated',
+      // g-029 extends the closed set: the Master consumed supervisor reports.
+      'directive.report_consumed',
       'guard.write_denied', 'guard.override_toggled',
       'integration.executed', 'version.released', 'brick.packed', 'brick.published', 'brick.imported',
     ];

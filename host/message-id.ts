@@ -33,7 +33,9 @@ export type MessageIdProducer =
   /** `notifyMaster` — user approvals/rejections on the HTTP surface. */
   | 'dsh-bricks-user-decision'
   /** The "your tools appear next step" notice after `dsh-bricks-master` activates. */
-  | 'dsh-bricks-activation-notice';
+  | 'dsh-bricks-activation-notice'
+  /** g-029: the idle-Master wake-up about unconsumed supervisor reports. */
+  | 'dsh-bricks-report-notice';
 
 /** Separator between the three segments. Never appears inside an encoded segment. */
 const SEPARATOR = ':';

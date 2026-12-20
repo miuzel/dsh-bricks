@@ -36,7 +36,7 @@ import type {
   Layer,
   Sibling,
 } from '../core/model.ts';
-import type { Actor } from '../core/events.ts';
+import type { Actor, BricksEvent } from '../core/events.ts';
 import {
   BRICKS_PATHS,
   approveProposal,
@@ -59,6 +59,8 @@ import {
   type BlueprintChangeOutcome,
   type Proposal,
   type ProposalDrift,
+  type ReportConsumptionState,
+  type ReportedReceipt,
 } from '../core/index.ts';
 import { evaluateContractDispatch, type ContractDispatchReport } from '../core/machine.ts';
 import { isLegacyBrickPath } from '../core/layout.ts';
@@ -90,6 +92,7 @@ import {
   type VerifyMode,
   type VerifyReport,
 } from '../core/index.ts';
+import { readEvents, projectReports } from '../core/events.ts';
 import {
   brickDirectoryOf,
   deriveBrickPaths,
@@ -156,6 +159,24 @@ export interface SupervisorActivity {
   readonly lastEventAt: string;
   readonly lastEventType: string;
   readonly lastSummary: string | null;
+}
+
+/**
+ * One supervisor report as the inspection surface shows it (g-029): snake_case mirrors the
+ * `directive.reported` payload the Master reads in the event log.
+ */
+export interface InspectedReport {
+  readonly seq: number;
+  readonly ts: string;
+  readonly brick_id: string;
+  readonly kind: string;
+  readonly message: string;
+  readonly commit: string | null;
+  readonly self_check: string | null;
+  readonly session_id: string | null;
+  readonly directive_id: string | null;
+  readonly consumed: boolean;
+  readonly consumed_by_seq: number | null;
 }
 
 /** Structural snapshot handed to the Master's dynamic situational prompt (DESIGN.md §4.2.1). */
@@ -877,7 +898,16 @@ export class BricksService {
    * Composed from the engine's own diagnostics (git status/HEAD, dispatch gate) plus this service's
    * runtime view, so the agent sees exactly what the gates will see — no second, softer judgement.
    */
-  inspectBrick(brickId: string): {
+  inspectBrick(
+    brickId: string,
+    options: {
+      /** g-029: mark this brick's unconsumed reports consumed (Master's explicit read). */
+      readonly consumeReports?: boolean | undefined;
+      readonly consumedBy?: string | undefined;
+      readonly via?: string | undefined;
+      readonly actor?: Actor | undefined;
+    } = {},
+  ): {
     readonly brick: Brick;
     readonly binding: BindingRecord | null;
     readonly git: unknown;
@@ -885,6 +915,12 @@ export class BricksService {
     readonly dispatch: ContractDispatchReport;
     readonly activity: SupervisorActivity | null;
     readonly directives: readonly string[];
+    /** g-029: supervisor reports of this brick (`directive.reported`), oldest first. */
+    readonly reports: readonly InspectedReport[];
+    /** g-029: the subset of {@link reports} the Master has not consumed yet. */
+    readonly unconsumed_reports: readonly InspectedReport[];
+    /** g-029: seqs of the unconsumed reports this call marked consumed (empty unless consuming). */
+    readonly consumed_reports: readonly number[];
   } {
     const blueprint = this.readBlueprint();
     const brick = blueprint.bricks.find((b) => b.id === brickId);
@@ -901,6 +937,35 @@ export class BricksService {
       binding?.supervisor_session_id !== null && binding?.supervisor_session_id !== undefined
         ? this.getActivity(binding.supervisor_session_id)
         : null;
+    let reports: readonly ReportedReceipt[] = [];
+    try {
+      const state = this.readReports(brickId);
+      reports = state.reports;
+    } catch {
+      // A log that cannot be decoded must not make inspection impossible; the Master sees no reports.
+      reports = [];
+    }
+    const unconsumedBefore = reports.filter((report) => !report.consumed);
+    let consumedReports: readonly number[] = [];
+    if (options.consumeReports === true) {
+      const unconsumedSeqs = unconsumedBefore.map((report) => report.seq);
+      if (unconsumedSeqs.length > 0) {
+        const consumed = this.consumeReports({
+          brickId,
+          reportSeqs: unconsumedSeqs,
+          consumedBy: options.consumedBy ?? 'master',
+          via: options.via ?? 'brick_inspect_brick',
+          actor: options.actor ?? { kind: 'master', ...(options.consumedBy !== undefined ? { session_id: options.consumedBy } : {}) },
+        });
+        consumedReports = consumed.consumedSeqs;
+        if (consumed.seq !== null) {
+          const consumedSet = new Set(consumed.consumedSeqs);
+          reports = reports.map((report) =>
+            consumedSet.has(report.seq) ? { ...report, consumed: true, consumedBySeq: consumed.seq } : report,
+          );
+        }
+      }
+    }
     return {
       brick,
       binding,
@@ -909,6 +974,11 @@ export class BricksService {
       dispatch,
       activity,
       directives: this.listDirectivesFor(brickId),
+      reports: reports.map(toInspectedReport),
+      // The reports that were unconsumed when this call started — what the Master is being shown.
+      // After a consuming call they are marked consumed in `reports` (and listed in `consumed_reports`).
+      unconsumed_reports: unconsumedBefore.map(toInspectedReport),
+      consumed_reports: consumedReports,
     };
   }
 
@@ -1160,12 +1230,13 @@ export class BricksService {
       | 'supervisor.bound'
       | 'directive.dispatched'
       | 'directive.reported'
+      | 'directive.report_consumed'
       | 'brick.relocated',
     payload: Readonly<Record<string, unknown>>,
     actor: Actor,
-  ): void {
+  ): BricksEvent {
     this.assertInitialized();
-    appendNextEvent({
+    const event = appendNextEvent({
       file: pathIn(this.rootDir, BRICKS_PATHS.events),
       actor,
       type,
@@ -1175,6 +1246,110 @@ export class BricksService {
       payload: { revision: this.readBlueprint().revision, ...payload },
       now: this.now(),
     });
+    return event;
+  }
+
+  // -- supervisor reports (g-029) -------------------------------------------
+
+  /**
+   * Record a supervisor's report: append exactly one `directive.reported` event and announce it on
+   * the live domain bus (`report/received`). Returns the event seq, the report's identity inside the
+   * log.
+   *
+   * The event is the durable truth; the bus event is only a live notification (SSE listeners and the
+   * prompt layer). Nothing else is written here: whether a report has been consumed is derived from
+   * a separate `directive.report_consumed` record (see {@link consumeReports}), never from the
+   * report line itself.
+   */
+  recordReport(input: {
+    readonly brickId: string;
+    readonly kind: string;
+    readonly message: string;
+    readonly commit: string | null;
+    readonly selfCheck: string | null;
+    readonly sessionId: string | null;
+    readonly directiveId?: string | null;
+  }): { readonly seq: number; readonly event: ReportedReceipt } {
+    const actor: Actor = input.sessionId !== null ? { kind: 'supervisor', session_id: input.sessionId } : { kind: 'supervisor' };
+    const payload: Record<string, unknown> = {
+      brick_id: input.brickId,
+      kind: input.kind,
+      message: input.message,
+      commit: input.commit,
+      self_check: input.selfCheck,
+      session_id: input.sessionId,
+      ...(input.directiveId !== undefined && input.directiveId !== null ? { directive_id: input.directiveId } : {}),
+    };
+    const durable = this.appendEvent('directive.reported', payload, actor);
+    const seq = durable.seq;
+    const reported: ReportedReceipt = {
+      seq,
+      ts: durable.ts,
+      brickId: input.brickId,
+      kind: input.kind,
+      message: input.message,
+      commit: input.commit,
+      selfCheck: input.selfCheck,
+      sessionId: input.sessionId,
+      directiveId: input.directiveId ?? null,
+      consumed: false,
+      consumedBySeq: null,
+    };
+    this.emit('report/received', { ...payload, seq }, input.brickId);
+    return { seq, event: reported };
+  }
+
+  /**
+   * Fold the event log into the report conversation (every `directive.reported`, minus the ones a
+   * `directive.report_consumed` record has marked). Read-only; a missing log yields an empty state.
+   *
+   * A corrupt log throws `EVENT_LOG_CORRUPT` from the engine, exactly like every other log reader;
+   * callers that must survive it (the background scanner, `inspectBrick`) catch around the call.
+   */
+  readReports(brickId?: string): ReportConsumptionState {
+    const events = readEvents({ file: pathIn(this.rootDir, BRICKS_PATHS.events) });
+    return projectReports(events, brickId);
+  }
+
+  /**
+   * Mark supervisor reports as consumed by appending one `directive.report_consumed` record; the
+   * original `directive.reported` lines are never modified, so the audit trail is kept intact and a
+   * consumer is traceable to the exact reports it covered.
+   *
+   * Refuses (no write) when nothing is unconsumed, so a repeated call is a no-op rather than a
+   * stream of empty records. Only reports that exist in the log can be consumed; the ids given are
+   * intersected with the brick's unconsumed reports.
+   */
+  consumeReports(input: {
+    readonly brickId?: string | undefined;
+    readonly reportSeqs?: readonly number[] | undefined;
+    readonly untilSeq?: number | undefined;
+    readonly consumedBy: string;
+    readonly via: string;
+    readonly actor: Actor;
+  }): { readonly consumedSeqs: readonly number[]; readonly seq: number | null } {
+    const state = this.readReports(input.brickId);
+    const candidates = input.brickId === undefined ? state.reports : state.reports.filter((r) => r.brickId === input.brickId);
+    const unconsumed = candidates.filter((r) => !r.consumed);
+    let targets: ReportedReceipt[];
+    if (input.reportSeqs !== undefined) {
+      const wanted = new Set(input.reportSeqs);
+      targets = unconsumed.filter((r) => wanted.has(r.seq));
+    } else if (input.untilSeq !== undefined) {
+      targets = unconsumed.filter((r) => r.seq <= input.untilSeq!);
+    } else {
+      targets = unconsumed;
+    }
+    if (targets.length === 0) return { consumedSeqs: [], seq: null };
+    const seqs = targets.map((r) => r.seq);
+    const payload: Record<string, unknown> = {
+      report_seqs: seqs,
+      consumed_by: input.consumedBy,
+      via: input.via,
+      ...(input.brickId !== undefined ? { brick_id: input.brickId } : {}),
+    };
+    const seq = this.appendEvent('directive.report_consumed', payload, input.actor).seq;
+    return { consumedSeqs: seqs, seq };
   }
 
   // -- directive artifacts -------------------------------------------------
@@ -1474,4 +1649,21 @@ function specDrifted(rootDir: string, contract: Contract): boolean {
   } catch {
     return true;
   }
+}
+
+/** Map one folded report to the snake_case inspection shape (mirrors the event payload). */
+function toInspectedReport(report: ReportedReceipt): InspectedReport {
+  return {
+    seq: report.seq,
+    ts: report.ts,
+    brick_id: report.brickId,
+    kind: report.kind,
+    message: report.message,
+    commit: report.commit,
+    self_check: report.selfCheck,
+    session_id: report.sessionId,
+    directive_id: report.directiveId,
+    consumed: report.consumed,
+    consumed_by_seq: report.consumedBySeq,
+  };
 }

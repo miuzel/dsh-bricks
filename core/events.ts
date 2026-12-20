@@ -61,6 +61,8 @@ export const EVENT_TYPES = [
   'brick.relocated',
   // Layout (g-026): a pre-g-026 project was migrated to the split layout (`.dsh-bricks/` + layered bricks)
   'layout.migrated',
+  // Reports (g-029): the Master consumed one or more supervisor reports (`directive.reported`).
+  'directive.report_consumed',
   // Guards & gates
   'guard.write_denied',
   'guard.override_toggled',
@@ -903,4 +905,169 @@ export function projectedBrickStatus(state: ProjectionState, brickId: string): B
 export function projectedBlockedFrom(state: ProjectionState, brickId: string): BrickStatus | null {
   const entry = state.bricks[brickId];
   return entry && entry.status === 'blocked' ? entry.blockedFrom : null;
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor reports (g-029): which `directive.reported` events the Master has consumed
+// ---------------------------------------------------------------------------
+
+/** The kinds `brick_report_brick` accepts (host/tools.ts). Kept as plain strings: the log is JSON. */
+export type ReportedKind = 'progress' | 'contract-question' | 'blocked' | 'ready';
+
+/** One supervisor report decoded from a `directive.reported` event. */
+export interface ReportedReceipt {
+  /** The event's `seq`: the stable identity of this report in the log. */
+  readonly seq: number;
+  readonly ts: string;
+  readonly brickId: string;
+  readonly kind: string;
+  readonly message: string;
+  readonly commit: string | null;
+  readonly selfCheck: string | null;
+  readonly sessionId: string | null;
+  readonly directiveId: string | null;
+  /** True when a `directive.report_consumed` record names this seq (directly, a range or a watermark). */
+  readonly consumed: boolean;
+  /** The seq of the consuming record, or `null` while unconsumed. */
+  readonly consumedBySeq: number | null;
+}
+
+export interface ConsumedReceiptMark {
+  readonly seq: number;
+  readonly consumedAt: string;
+  readonly consumedBy: string | null;
+  readonly via: string | null;
+  readonly consumedBySeq: number;
+}
+
+export interface ReportConsumptionState {
+  readonly reports: readonly ReportedReceipt[];
+  readonly consumedMarks: readonly ConsumedReceiptMark[];
+  /** Highest per-brick watermark across all consuming records (`0` when none). */
+  readonly watermark: number;
+  readonly unconsumed: readonly ReportedReceipt[];
+}
+
+/**
+ * Fold the report conversation of the log: every `directive.reported` event, and which of them a
+ * `directive.report_consumed` record has marked as consumed.
+ *
+ * The report is identified by its **event seq** — never by content or position in a separate file —
+ * so the audit trail (the original `directive.reported` line) is never rewritten and a consumer can
+ * always be traced back to the exact reports it covered. A consuming record marks reports either by
+ * explicit seq list (`report_seqs`), by a seq range (`from_seq` / `through_seq`) or by a watermark
+ * (`last_seq`: everything at or below it). Unknown event types, a record without a brick id or a
+ * consuming record naming no report are skipped without throwing: older logs (written before
+ * g-029) simply yield nothing.
+ */
+export function projectReports(events: readonly BricksEvent[], brickId?: string): ReportConsumptionState {
+  const reports: ReportedReceipt[] = [];
+  type Consumer = {
+    readonly seq: number;
+    readonly ts: string;
+    readonly brickId: string | null;
+    readonly consumedBy: string | null;
+    readonly via: string | null;
+    readonly seqs: ReadonlySet<number> | null;
+    readonly fromSeq: number | null;
+    readonly throughSeq: number | null;
+    readonly watermark: number | null;
+  };
+  const consumers: Consumer[] = [];
+
+  const seqNumber = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : null;
+  const seqList = (value: unknown): ReadonlySet<number> | null => {
+    if (!Array.isArray(value)) return null;
+    const out = new Set<number>();
+    for (const entry of value) {
+      const n = seqNumber(entry);
+      if (n !== null) out.add(n);
+    }
+    return out;
+  };
+  const optionalText = (value: unknown): string | null =>
+    typeof value === 'string' && value.length > 0 ? value : null;
+
+  for (const event of events) {
+    const p = event.payload;
+    if (event.type === 'directive.reported') {
+      const id = optionalText(p['brick_id']);
+      if (id === null) continue;
+      const commit = optionalText(p['commit']);
+      reports.push({
+        seq: event.seq,
+        ts: event.ts,
+        brickId: id,
+        kind: optionalText(p['kind']) ?? 'progress',
+        message: typeof p['message'] === 'string' ? p['message'] : '',
+        commit,
+        selfCheck: typeof p['self_check'] === 'string' ? p['self_check'] : null,
+        sessionId: optionalText(p['session_id']) ?? optionalText(event.actor.session_id),
+        directiveId: optionalText(p['directive_id']),
+        consumed: false,
+        consumedBySeq: null,
+      });
+      continue;
+    }
+    if (event.type === 'directive.report_consumed') {
+      const seqs = seqList(p['report_seqs']);
+      const fromSeq = seqNumber(p['from_seq']);
+      const throughSeq = seqNumber(p['through_seq']);
+      const explicitWatermark = seqNumber(p['last_seq']);
+      const derivedWatermark =
+        fromSeq !== null && throughSeq !== null && throughSeq >= fromSeq ? throughSeq : null;
+      const watermark = explicitWatermark ?? derivedWatermark;
+      if ((seqs === null || seqs.size === 0) && fromSeq === null && watermark === null) continue;
+      consumers.push({
+        seq: event.seq,
+        ts: event.ts,
+        brickId: optionalText(p['brick_id']),
+        consumedBy: optionalText(p['consumed_by']),
+        via: optionalText(p['via']),
+        seqs,
+        fromSeq,
+        throughSeq,
+        watermark,
+      });
+    }
+  }
+
+  const marks: ConsumedReceiptMark[] = [];
+  const consumed = reports.map((report) => {
+    let by: Consumer | null = null;
+    for (const consumer of consumers) {
+      if (consumer.brickId !== null && consumer.brickId !== report.brickId) continue;
+      const named =
+        consumer.seqs?.has(report.seq) === true ||
+        (consumer.fromSeq !== null &&
+          report.seq >= consumer.fromSeq &&
+          (consumer.throughSeq === null || report.seq <= consumer.throughSeq)) ||
+        (consumer.watermark !== null && report.seq <= consumer.watermark);
+      if (!named) continue;
+      // The first record that named the report is the one that consumed it.
+      if (by === null) by = consumer;
+      marks.push({
+        seq: report.seq,
+        consumedAt: consumer.ts,
+        consumedBy: consumer.consumedBy,
+        via: consumer.via,
+        consumedBySeq: consumer.seq,
+      });
+    }
+    return by === null ? report : { ...report, consumed: true, consumedBySeq: by.seq };
+  });
+
+  const filtered = brickId === undefined ? consumed : consumed.filter((report) => report.brickId === brickId);
+  let watermark = 0;
+  for (const consumer of consumers) {
+    if (brickId !== undefined && consumer.brickId !== null && consumer.brickId !== brickId) continue;
+    if (consumer.watermark !== null && consumer.watermark > watermark) watermark = consumer.watermark;
+  }
+  return {
+    reports: filtered,
+    consumedMarks: marks,
+    watermark,
+    unconsumed: filtered.filter((report) => !report.consumed),
+  };
 }

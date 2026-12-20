@@ -106,6 +106,7 @@ export {
   eventLogLockDir,
   lastEventSeq,
   projectEvents,
+  projectReports,
   projectedBlockedFrom,
   projectedBrickStatus,
   readEvents,
@@ -127,6 +128,10 @@ export {
   type ProposalState,
   type ProposalStatus as ProjectionProposalStatus,
   type ReadEventLogOptions,
+  type ConsumedReceiptMark,
+  type ReportedKind,
+  type ReportedReceipt,
+  type ReportConsumptionState,
   type RevisionSummary,
 } from './events.ts';
 
