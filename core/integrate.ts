@@ -1488,7 +1488,27 @@ export interface IntegrateOptions {
   readonly runIntegrationVerify?: boolean | undefined;
   /** Run each brick's `delivery.build_cmd` for `dist-extract` (default `true`). */
   readonly build?: boolean | undefined;
+  /**
+   * g-036: lock upgrade (rebase). When `true`, a brick whose sub-repo HEAD no longer matches the
+   * commit declared in `bricks.lock.json` is **not** refused with `SUBREPO_HEAD_MISMATCH`; instead
+   * the run proceeds through every other gate (dirty tree, contract hash, verify, cross-building,
+   * mock leak, integration verify) and the new lock records the current HEAD. The rebased bricks
+   * are reported in `IntegrateResult.lockRebased` and in the `integration.executed` event.
+   *
+   * Default (`false` / omitted): `SUBREPO_HEAD_MISMATCH` still refuses with zero side effects, so
+   * a lock can only be advanced through this explicit opt-in — never by hand-editing the lock file.
+   */
+  readonly acceptHead?: boolean | undefined;
   readonly readyTimeoutMs?: number | undefined;
+}
+
+/** g-036: one brick whose lock commit was rebased to the current sub-repo HEAD in this run. */
+export interface LockRebaseEntry {
+  readonly brickId: string;
+  /** The commit previously declared in `bricks.lock.json` (or the blueprint `source.commit`). */
+  readonly from: string | null;
+  /** The sub-repo HEAD written into the new lock. */
+  readonly to: string | null;
 }
 
 export interface BrickIntegrationOutcome {
@@ -1531,6 +1551,12 @@ export interface IntegrateResult {
    * never mistakes "never ran" for "ran and passed with no exit code".
    */
   readonly integrationVerifyRan: boolean;
+  /**
+   * g-036: bricks whose lock commit was rebased to their current HEAD (only with
+   * `acceptHead: true`). Always an array (`[]` when no lock entry moved), never omitted, so a
+   * reader can tell "no rebase happened" from "this result predates the field".
+   */
+  readonly lockRebased: readonly LockRebaseEntry[];
   readonly summary: string;
   readonly reportPath: string | null;
 }
@@ -1556,6 +1582,12 @@ export function evaluateIntegrationGates(input: {
    * directory is irrelevant and must not block it; `mock` mode needs the directory present.
    */
   readonly siblingMode?: VerifyMode | undefined;
+  /**
+   * g-036: lock upgrade path — accept a sub-repo HEAD that differs from the commit declared in
+   * `bricks.lock.json` and record the current HEAD in the new lock instead of refusing with
+   * `SUBREPO_HEAD_MISMATCH`. Every other gate still applies.
+   */
+  readonly acceptHead?: boolean | undefined;
 }): readonly IntegrationGateFailure[] {
   const rootDir = resolve(input.rootDir);
   const failures: IntegrationGateFailure[] = [];
@@ -1622,11 +1654,15 @@ export function evaluateIntegrationGates(input: {
       continue;
     }
     if (diag.headMismatch) {
+      // g-036: the explicit lock-upgrade path. The brick passes this gate; every other gate below
+      // still runs, and the new lock records the current HEAD (see `lockRebased`).
+      if (input.acceptHead === true) continue;
       failures.push(
         fail(
           'SUBREPO_HEAD_MISMATCH',
           brick.id,
-          `sub-repo HEAD ${diag.head ?? '<unknown>'} does not match declared commit ${diag.declaredCommit ?? '<none>'} for brick "${brick.id}"`,
+          `sub-repo HEAD ${diag.head ?? '<unknown>'} does not match declared commit ${diag.declaredCommit ?? '<none>'} for brick "${brick.id}" ` +
+            '(after the brick delivered a new commit, re-run brick_integrate with accept_head: true to upgrade the lock; never hand-edit bricks.lock.json)',
         ),
       );
       continue;
@@ -1706,6 +1742,11 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
   const actor = options.actor ?? { kind: 'system' };
   const blueprint = readBlueprintYaml(rootDir);
   const config = readIntegrationConfig(rootDir);
+  const acceptHead = options.acceptHead === true;
+  const buildSkipped = options.build === false;
+  // g-036: the commits to rebase, computed before any write from the lock as it stands now. Only
+  // with `acceptHead`; `[]` otherwise. The lock itself is written only on a fully successful run.
+  const lockRebased: LockRebaseEntry[] = acceptHead ? planLockRebase(rootDir, blueprint) : [];
 
   const base = {
     release,
@@ -1719,6 +1760,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     // Every early refusal in this function happens before `integration.verify_cmd` is even
     // considered, so the honest default is "did not run"; the one place that flips it is below.
     integrationVerifyRan: false,
+    lockRebased: [] as readonly LockRebaseEntry[],
     reportPath: null,
   } satisfies Partial<IntegrateResult>;
 
@@ -1727,6 +1769,7 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     rootDir,
     blueprint,
     release,
+    acceptHead,
     siblingMode,
     ...(config?.integration.allow_workspace_link_on_release !== undefined
       ? { allowWorkspaceLinkOnRelease: config.integration.allow_workspace_link_on_release }
@@ -2064,6 +2107,10 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
         bricks: outcomes.map((o) => ({ brick_id: o.brickId, mode: o.mode, mount_to: o.mountTo, artifact_sha256: o.artifactSha256 })),
         siblings: Object.entries(lock.siblings).map(([id, s]) => ({ sibling_id: id, mock_sha256: s.mock_sha256 })),
         integration_verify_exit_code: integrationVerifyExitCode,
+        // g-036: parameters + rebase facts, so the audit log says how the lock was advanced.
+        accept_head: acceptHead,
+        build: options.build !== false,
+        lock_rebased: lockRebased.map((r) => ({ brick_id: r.brickId, from: r.from, to: r.to })),
       },
       now,
     },
@@ -2090,9 +2137,33 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     integrationMocks,
     integrationVerifyExitCode,
     integrationVerifyRan,
-    summary: `integrated ${outcomes.length} brick(s) (${siblingMode} mode${release ? ', release' : ''}); lock written to ${lockPath}`,
+    lockRebased,
+    summary:
+      `integrated ${outcomes.length} brick(s) (${siblingMode} mode${release ? ', release' : ''}` +
+      `${buildSkipped ? ', build: off' : ''}${lockRebased.length > 0 ? `, ${lockRebased.length} lock commit(s) rebased` : ''}); ` +
+      `lock written to ${lockPath}`,
     reportPath,
   };
+}
+
+/**
+ * g-036: bricks whose sub-repo HEAD differs from the declared commit in the current lock.
+ *
+ * Read-only. Uses the same diagnostic as the `SUBREPO_HEAD_MISMATCH` gate so the reported
+ * `from`/`to` are exactly what the gate compared (`from` = committed field as declared, possibly
+ * an abbreviated sha; `to` = full HEAD recorded in the new lock).
+ */
+function planLockRebase(rootDir: string, blueprint: Blueprint): LockRebaseEntry[] {
+  const lock = readBricksLock(rootDir);
+  const out: LockRebaseEntry[] = [];
+  for (const brick of blueprint.bricks) {
+    if (brick.kind !== 'local') continue;
+    if (!(INTEGRATABLE_BRICK_STATUSES as readonly string[]).includes(brick.status)) continue;
+    const diag = diagnoseBrickRepo(rootDir, brick, lock);
+    if (!diag.isGitRepo || !diag.headMismatch) continue;
+    out.push({ brickId: brick.id, from: diag.declaredCommit, to: diag.head });
+  }
+  return out;
 }
 
 function readIntegrationConfig(rootDir: string): BricksConfig | null {

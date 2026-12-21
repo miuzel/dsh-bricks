@@ -337,6 +337,7 @@ export {
   type IntegrateResult,
   type IntegrationGateCode,
   type IntegrationGateFailure,
+  type LockRebaseEntry,
   type MockHandle,
   type MockLeakFinding,
   type MockProcessInfo,

@@ -181,6 +181,102 @@ describe('core/integrate: gate — HEAD vs declared commit', { skip: SKIP_NO_GIT
     assert.equal(failure.subject, 'money-core');
     assertNoSideEffects(root, 'HEAD mismatch', lockBaseline);
   });
+
+  it('acceptHead upgrades the lock to the new HEAD after a member delivers a commit (g-036)', async () => {
+    const { root, commits, lockBaseline } = validProject();
+    // A member brick delivered a new commit on top of the locked one.
+    writeTree(join(root, 'bricks/money-core'), { 'extra.txt': 'extra\n' });
+    git(join(root, 'bricks/money-core'), ['add', '-A']);
+    git(join(root, 'bricks/money-core'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'advance']);
+    const newHead = git(join(root, 'bricks/money-core'), ['rev-parse', 'HEAD']).trim();
+    assert.notEqual(newHead, commits['money-core']);
+
+    const result = await integrate({ rootDir: root, acceptHead: true });
+    assert.equal(result.ok, true, JSON.stringify(result.failures));
+    assert.equal(result.failures.length, 0);
+    assert.deepEqual(
+      result.lockRebased.map((r) => ({ ...r })),
+      [{ brickId: 'money-core', from: commits['money-core'], to: newHead }],
+    );
+    assert.match(result.summary, /1 lock commit\(s\) rebased/);
+
+    // The new lock records the delivered commit, and only that entry moved.
+    const lock = result.lock!;
+    assert.equal(lock.bricks['money-core']!.commit, newHead);
+    assert.equal(lock.bricks['ledger-engine']!.commit, commits['ledger-engine']);
+    assert.equal(lock.bricks['ledger-cli']!.commit, commits['ledger-cli']);
+    assert.notEqual(lockBaseline, readFileSync(join(root, '.dsh-bricks/bricks.lock.json'), 'utf8'));
+    assert.deepEqual(readJson(root, '.dsh-bricks/bricks.lock.json'), lock);
+    assert.notEqual(result.lockPath, null);
+
+    // The audit event carries the rebase facts and the accepted parameters.
+    const executed = eventsOf(root).filter((e) => e.type === 'integration.executed') as {
+      type: string;
+      payload?: Record<string, unknown>;
+    }[];
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0]!.payload?.['accept_head'], true);
+    assert.deepEqual(executed[0]!.payload?.['lock_rebased'], [{ brick_id: 'money-core', from: commits['money-core'], to: newHead }]);
+
+    // A second run without the opt-in no longer needs the upgrade: the lock matches HEAD.
+    const rerun = await integrate({ rootDir: root });
+    assert.equal(rerun.ok, true, JSON.stringify(rerun.failures));
+    assert.deepEqual(rerun.lockRebased, []);
+    // acceptHead with nothing to rebase reports an empty list, never a fabricated entry.
+    const noop = await integrate({ rootDir: root, acceptHead: true });
+    assert.equal(noop.ok, true);
+    assert.deepEqual(noop.lockRebased, []);
+  });
+
+  it('acceptHead does not bypass the other gates, and a failed upgrade leaves the lock untouched (g-036)', async () => {
+    const { root, commits, lockBaseline } = validProject();
+    // Advance the sub-repo, then break a *different* gate: a dirty tree.
+    writeTree(join(root, 'bricks/money-core'), { 'extra.txt': 'extra\n' });
+    git(join(root, 'bricks/money-core'), ['add', '-A']);
+    git(join(root, 'bricks/money-core'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'advance']);
+    writeFileSync(join(root, 'bricks/ledger-engine/src/index.mjs'), 'export const tampered = true;\n');
+
+    const dirty = await integrate({ rootDir: root, acceptHead: true });
+    assert.equal(dirty.ok, false);
+    assert.ok(dirty.failures.some((f) => f.code === 'SUBREPO_DIRTY' && f.subject === 'ledger-engine'), JSON.stringify(dirty.failures));
+    assert.equal(dirty.failures.some((f) => f.code === 'SUBREPO_HEAD_MISMATCH'), false, 'accepted HEAD must not be reported as a mismatch');
+    assertNoSideEffects(root, 'acceptHead + dirty tree', lockBaseline);
+
+    // Clean the dirty file and break the contract-hash gate instead: still refused, still no writes.
+    git(join(root, 'bricks/ledger-engine'), ['checkout', '--', 'src/index.mjs']);
+    writeFileSync(join(root, 'contracts/money-core__money.md'), 'tampered spec\n');
+    const tampered = await integrate({ rootDir: root, acceptHead: true });
+    assert.equal(tampered.ok, false);
+    assert.ok(tampered.failures.some((f) => f.code === 'CONTRACT_HASH_MISMATCH'), JSON.stringify(tampered.failures));
+    assertNoSideEffects(root, 'acceptHead + contract hash mismatch', lockBaseline);
+    // The pre-acceptance lock is byte-identical: the new HEAD was not written anywhere.
+    assert.deepEqual(readJson(root, '.dsh-bricks/bricks.lock.json'), JSON.parse(lockBaseline));
+    assert.equal((readJson(root, '.dsh-bricks/bricks.lock.json') as { bricks: Record<string, { commit: string }> }).bricks['money-core']!.commit, commits['money-core']);
+
+    // Without the opt-in the HEAD gate still wins (the default stays a refusal).
+    const dflt = await integrate({ rootDir: root });
+    assert.equal(dflt.ok, false);
+    assert.ok(dflt.failures.some((f) => f.code === 'SUBREPO_HEAD_MISMATCH' && f.subject === 'money-core'), JSON.stringify(dflt.failures));
+    assert.match(dflt.failures.find((f) => f.code === 'SUBREPO_HEAD_MISMATCH')!.message, /accept_head: true/);
+  });
+
+  it('evaluateIntegrationGates only drops SUBREPO_HEAD_MISMATCH when acceptHead is set', () => {
+    const { root, blueprint } = validProject();
+    writeTree(join(root, 'bricks/money-core'), { 'extra.txt': 'extra\n' });
+    git(join(root, 'bricks/money-core'), ['add', '-A']);
+    git(join(root, 'bricks/money-core'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'advance']);
+
+    const strict = evaluateIntegrationGates({ rootDir: root, blueprint, release: false });
+    assert.ok(strict.some((f) => f.code === 'SUBREPO_HEAD_MISMATCH' && f.subject === 'money-core'));
+    const relaxed = evaluateIntegrationGates({ rootDir: root, blueprint, release: false, acceptHead: true });
+    assert.equal(relaxed.some((f) => f.code === 'SUBREPO_HEAD_MISMATCH'), false, JSON.stringify(relaxed));
+    assert.equal(relaxed.length, 0, JSON.stringify(relaxed));
+
+    // A dirty sub-repo is still refused even with acceptHead.
+    writeFileSync(join(root, 'bricks/money-core/stray.txt'), 'stray\n');
+    const dirty = evaluateIntegrationGates({ rootDir: root, blueprint, release: false, acceptHead: true });
+    assert.ok(dirty.some((f) => f.code === 'SUBREPO_DIRTY' && f.subject === 'money-core'), JSON.stringify(dirty));
+  });
 });
 
 describe('core/integrate: gate — contracts', { skip: SKIP_NO_GIT }, () => {

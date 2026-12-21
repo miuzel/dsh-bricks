@@ -900,18 +900,29 @@ function toolSpecs(): readonly ToolSpec[] {
         'accepts, extracts, checks and mounts); "recompilable" bricks are rebuilt in an isolated scratch tree of ' +
         'clean HEAD. Any build surface (build_cmd / package.json scripts / build scripts) that references ../, an ' +
         'absolute path, a parent scan or a temp dir is refused with CROSS_BUILD_DEPENDENCY and a concrete fix — do ' +
-        'not work around it by widening the build search or moving staging; fix the brick or ship a frozen artifact.',
+        'not work around it by widening the build search or moving staging; fix the brick or ship a frozen artifact. ' +
+        'Lock upgrade: when a member brick delivered a NEW commit, its sub-repo HEAD no longer matches the commit in ' +
+        'bricks.lock.json and integration is refused with SUBREPO_HEAD_MISMATCH by default. Re-run with ' +
+        'accept_head: true to rebase the lock to the current HEAD — every other gate (zero-dirty-tree, frozen contracts, ' +
+        'verify, cross-build, mock leak, integration verify) still applies, and the result/event report lockRebased ' +
+        '({brickId, from, to}). NEVER hand-edit bricks.lock.json to get past the gate: the lock is a gate input. ' +
+        'build: false skips the build_cmd of recompilable bricks (mount their committed artifacts instead); frozen ' +
+        'bricks are never built regardless.',
       parameters: {
         type: 'object',
         properties: {
           sibling_mode: { type: 'string', enum: ['mock', 'live'] },
           release: bool,
+          accept_head: bool,
+          build: bool,
         },
       },
       run: (args, _exec, _deps, call) =>
         call.service.integrate({
           siblingMode: args.string('sibling_mode') === 'live' ? 'live' : 'mock',
           release: args.bool('release') === true,
+          ...(args.bool('accept_head') === true ? { acceptHead: true } : {}),
+          ...(args.bool('build') !== undefined ? { build: args.bool('build') } : {}),
         }),
     },
     {

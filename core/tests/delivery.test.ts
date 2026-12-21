@@ -443,6 +443,58 @@ describe('g-035: brick_integrate delivery semantics', { skip: SKIP_NO_GIT }, () 
     assert.equal(failure.field, 'delivery.build_cmd');
     assert.match(failure.message, /ledger-cli/);
   });
+
+  it('g-036: build: false skips recompilable build_cmd and leaves frozen bricks untouched', async () => {
+    // ledger-engine: recompilable with a COMMITTED dist/ (a deliberate stale artifact whose
+    // marker differs from src/), so "no build ran" is observable both in the record and in the
+    // mounted bytes. ledger-cli stays recompilable (with its build) for the contrast.
+    const { root, blueprint } = buildLedgerProject({ scenario: 'no-siblings', integrationVerify: false });
+    initAndFreeze(root, blueprint);
+    writeTree(join(root, 'bricks/ledger-engine'), { 'dist/index.mjs': 'export const committedMarker = true;\n' });
+    git(join(root, 'bricks/ledger-engine'), ['add', '-A']);
+    git(join(root, 'bricks/ledger-engine'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'commit stale dist']);
+    // ledger-cli: frozen delivery shipping a committed dist/. The committed dist is what must be
+    // mounted; the integrator never rebuilds it regardless of the `build` switch.
+    writeTree(join(root, 'bricks/ledger-cli'), { 'dist/index.mjs': 'export const frozenMarker = true;\n' });
+    refreshBlueprintDelivery(root, 'ledger-cli', {
+      mode: 'dist-extract',
+      build: 'frozen',
+      extract_from: 'dist/**',
+      mount_to: 'integration/vendor/ledger-cli',
+    });
+    // A frozen brick with a build.mjs is valid (the script is simply never run).
+    writeTree(join(root, 'bricks/ledger-cli'), { 'build.mjs': `process.exit(9);\n` });
+    git(join(root, 'bricks/ledger-cli'), ['add', '-A']);
+    git(join(root, 'bricks/ledger-cli'), ['commit', '--quiet', '--no-gpg-sign', '-m', 'frozen dist + unused build script']);
+    dropIntegrationVerify(root);
+    seedLock(root, {
+      'money-core': git(join(root, 'bricks/money-core'), ['rev-parse', 'HEAD']).trim(),
+      'ledger-engine': git(join(root, 'bricks/ledger-engine'), ['rev-parse', 'HEAD']).trim(),
+      'ledger-cli': git(join(root, 'bricks/ledger-cli'), ['rev-parse', 'HEAD']).trim(),
+    });
+
+    const result = await integrate({ rootDir: root, build: false });
+    assert.equal(result.ok, true, JSON.stringify(result.failures));
+    const engine = result.bricks.find((b) => b.brickId === 'ledger-engine')!;
+    assert.equal(engine.deliveryBuild, 'recompilable');
+    assert.equal(engine.buildRan, false, 'build: false must not run a recompilable build_cmd');
+    const mountedEngine = await import(join(root, 'integration/vendor/ledger-engine/index.mjs'));
+    assert.equal(mountedEngine.committedMarker, true, 'the committed artifact is mounted when the build is skipped');
+    const cli = result.bricks.find((b) => b.brickId === 'ledger-cli')!;
+    assert.equal(cli.deliveryBuild, 'frozen');
+    assert.equal(cli.buildRan, false, 'frozen bricks never run build_cmd');
+    assert.equal(result.failures.length, 0, 'the frozen build script must not have been executed');
+    const mountedCli = await import(join(root, 'integration/vendor/ledger-cli/index.mjs'));
+    assert.equal(mountedCli.frozenMarker, true);
+
+    const lock = readJson(root, '.dsh-bricks/bricks.lock.json') as {
+      bricks: Record<string, { delivery_build: string; build_ran: boolean }>;
+    };
+    assert.equal(lock.bricks['ledger-engine']!.delivery_build, 'recompilable');
+    assert.equal(lock.bricks['ledger-engine']!.build_ran, false);
+    assert.equal(lock.bricks['ledger-cli']!.delivery_build, 'frozen');
+    assert.equal(lock.bricks['ledger-cli']!.build_ran, false);
+  });
 });
 
 // ---------------------------------------------------------------------------
