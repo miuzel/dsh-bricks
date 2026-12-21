@@ -350,6 +350,9 @@ describe('g-026: legacy-layout detection and migration', () => {
       tool: 'write',
       bindings: { bricks: {} },
       blueprint: migrated,
+      // g-032: new projects default to write_guard.enabled=false; this test asserts the guard's
+      // decision logic, so it opts in explicitly.
+      policy: { enabled: true, allowPaths: [] },
     });
     const denied = decide(guardInput(`${dir}/src/index.mjs`));
     assert.equal(denied.allowed, false, `master write into ${dir} must be denied`);

@@ -295,8 +295,17 @@ async function layoutHarness(): Promise<Harness> {
   const fixture = blueprintFixture();
   const blueprint = { ...fixture, bricks: fixture.bricks.map(({ path: _path, ...rest }) => rest) };
   await h.call('brick_init', { blueprint });
+  // g-032: a new project's config defaults to write_guard.enabled=false; these suites assert the
+  // guard's behaviour, so opt in explicitly.
+  enableWriteGuard(h.root);
   await h.call('brick_claim_master', {}, MASTER);
   return h;
+}
+
+/** Flip the project config's write guard on (g-032: default is `false`). */
+function enableWriteGuard(root: string): void {
+  const file = join(root, '.dsh-bricks/.dsh-brick/config.yaml');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/enabled: false/m, 'enabled: true'));
 }
 
 describe('brick_relocate_workspace: Master can reorder brick directories', () => {
@@ -544,6 +553,8 @@ describe('legacy bricks/<id> blueprints: fully compatible, no migration needed',
     const h = createHarness();
     try {
       await h.call('brick_init', { blueprint: blueprintFixture() }, MASTER);
+      // g-032: guard off by default; this test asserts the guard, so switch it on.
+      enableWriteGuard(h.root);
       await h.call('brick_claim_master', {}, MASTER);
 
       const provisioned = (await h.call('brick_provision_workspace', { brick_id: 'foundation' }, MASTER)) as {

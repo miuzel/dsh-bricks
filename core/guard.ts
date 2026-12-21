@@ -8,8 +8,12 @@
  *    exact same canonicalization and unlock logic.
  *
  * Symlink containment is enforced against the **realpath of the deepest existing ancestor**, so
- * `../` traversal and symlinked parent directories cannot escape `rootDir` or sneak into a
- * guarded `bricks/<id>/`. Honest boundary (per DESIGN §4.1): static `bash` analysis cannot be
+ * `../` traversal and symlinked parent directories cannot sneak into a guarded brick directory
+ * (a symlink that resolves into `brick.path/**` or `bricks/<id>/**` is still denied, even when its
+ * real target lives outside the repo). The guard's remit is **brick source trees only** (g-032):
+ * a target that belongs to no brick — inside or outside the repo — is not the guard's business; a
+ * symlink escape *out* of the repo is the host sandbox's job, not `WRITE_GUARD_DENIED`.
+ * Honest boundary (per DESIGN §4.1): static `bash` analysis cannot be
  * complete without OS-level isolation; it is a defence-in-depth layer, not a sandbox.
  */
 
@@ -117,13 +121,6 @@ function resolveReal(target: string): string {
   }
 }
 
-/** True when `child` is `parent` itself or lives strictly inside it (both already canonical). */
-function isWithin(parent: string, child: string): boolean {
-  const p = parent.endsWith(sep) ? parent.slice(0, -1) : parent;
-  if (child === p) return true;
-  return child.startsWith(`${p}${sep}`);
-}
-
 // ---------------------------------------------------------------------------
 // Glob → RegExp (only the two forms the config needs)
 // ---------------------------------------------------------------------------
@@ -177,13 +174,12 @@ export const DEFAULT_ALLOWED_GLOBS: readonly string[] = [
 // ---------------------------------------------------------------------------
 
 export const GUARD_REASONS = [
-  'outside-root',
+  'not-guarded',
   'guarded-brick-path',
   'allowed-top-level',
   'allowed-explicit',
   'allowed-brick-unlocked',
   'guard-disabled',
-  'not-guarded',
 ] as const;
 export type GuardReason = (typeof GUARD_REASONS)[number];
 
@@ -294,9 +290,8 @@ function isGuardedStatus(status: BrickStatus | null): boolean {
  * Decide whether a write to `path` is permitted.
  *
  * Order of checks:
- * 1. lexical escape / realpath escape outside `rootDir` => deny (`outside-root`);
- * 2. guard disabled => allow;
- * 3. **A brick's own directory**, resolved from the blueprint (g-013 problem 3):
+ * 1. guard disabled => allow (`guard-disabled`);
+ * 2. **A brick's own directory**, resolved from the blueprint (g-013 problem 3):
  *    - the directory is whatever `brick.path` says when the brick declares one, and
  *      `bricks/<id>` otherwise — never the literal prefix alone, because a provisioned brick now
  *      lives at `L1-base/L1-1-db/database-service`;
@@ -305,9 +300,11 @@ function isGuardedStatus(status: BrickStatus | null): boolean {
  *    - a brick in `scaffolded..blocked` **or** any brick directory (unknown/undeletable origin)
  *      => deny unless the brick has an active unlock window;
  *    - `proposed` / `archived` bricks are not yet / no longer protected => allow;
- * 4. explicit allow list, then default top-level allow list => allow;
- * 5. anything else inside the repo (e.g. `.dsh-brick/**`, root-level scratch files) => allow,
- *    because the guard's remit is Brick sources only.
+ * 3. explicit allow list, then default top-level allow list => allow;
+ * 4. anything else — including paths outside the repo and device/special paths (`/dev/null`, …)
+ *    — => allow (`not-guarded`): the guard's remit is Brick sources only (g-032). A symlink whose
+ *    **real** target resolves into a guarded brick directory is still denied in step 2, because
+ *    ownership is decided on the canonical (realpath) relative path.
  */
 export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
   const rootDir = resolve(input.rootDir);
@@ -315,7 +312,12 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
   const canonical = canonicalizePath(rootDir, input.path);
   const rootReal = canonicalizePath(rootDir, '.').real;
   const relRepo = toPosix(relative(rootReal, canonical.real));
-  const relativePath = relRepo.startsWith('..') ? '' : relRepo;
+  const outsideRoot = relRepo.startsWith('..');
+  const relativePath = outsideRoot ? '' : relRepo;
+  // Lexical repo-relative path (no realpath): used only when the canonical path escapes the repo,
+  // to decide whether the *intended* target is a brick-write attempt through a symlink.
+  const lexicalRelRepo = toPosix(relative(rootReal, canonical.absolute));
+  const lexicalRepoPath = lexicalRelRepo.startsWith('..') || isAbsolute(lexicalRelRepo) ? '' : lexicalRelRepo;
 
   const base = {
     canonicalPath: canonical.real,
@@ -325,17 +327,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
     brickStatus: null,
   } as const;
 
-  // (1) Containment — lexical or real.
-  const lexicalRel = relative(resolve(rootDir), canonical.absolute);
-  const lexicallyOutside = lexicalRel.startsWith('..') || isAbsolute(lexicalRel);
-  if (lexicallyOutside || !isWithin(rootReal, canonical.real)) {
-    const message = lexicallyOutside
-      ? `Refused: "${input.path}" resolves outside the brick master repo (${rootDir}).`
-      : `Refused: "${input.path}" escapes the brick master repo through a symlink (real path ${canonical.real}).`;
-    return { ...base, allowed: false, reason: 'outside-root', brickId: null, parentBrickIds: [], message, guidance: null };
-  }
-
-  // (2) Global kill switch (user-only gate; the caller is responsible for authorizing it).
+  // (1) Global kill switch (user-only gate; the caller is responsible for authorizing it).
   if (input.policy?.enabled === false) {
     return {
       ...base,
@@ -348,6 +340,70 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
     };
   }
 
+  // (1b) Outside the repo: not brick source territory. This is the host sandbox's concern
+  // (g-032: the guard only stops writes into brick source trees; `/dev/null` and other device
+  // targets are not refused here). A path *inside* the repo whose real target escapes through a
+  // symlink is likewise not brick source; only a symlink that lands inside a brick is caught below
+  // (its canonical path is relative to the repo).
+  if (outsideRoot) {
+    // A symlink whose *lexical* position is inside a brick directory (e.g. `bricks/auth` →
+    // `/etc`, or `bricks/auth/link.ts` → outside): the Master is reaching into a brick's tree, and
+    // that tree must not be escape-writable. Judge by the lexical owner so a symlinked brick
+    // directory pointing outside the repo stays denied (the safety property g-013 established).
+    const lexicalOwner = declaredBrickOwning(input.blueprint, lexicalRepoPath);
+    const lexicalSegments = lexicalRepoPath.split('/').filter((s) => s.length > 0);
+    const lexicallyUnderBricks = lexicalSegments[0] === BRICKS_PATHS.bricks;
+    if (lexicalOwner !== null || lexicallyUnderBricks) {
+      const brickId = lexicalOwner?.id ?? (lexicalSegments.length >= 2 ? lexicalSegments[1]! : null);
+      if (brickId !== null) {
+        const brickById = new Map<string, BrickStatus>();
+        if (input.blueprint) for (const b of input.blueprint.bricks) brickById.set(b.id, b.status);
+        const known = brickById.get(brickId);
+        const status = known ?? null;
+        const binding = input.bindings?.bricks[brickId];
+        const unlockedUntil = normalizeUnlockUntil(binding?.write_guard_unlocked_until, now);
+        const guarded = known === undefined || isGuardedStatus(status);
+        if (guarded) {
+          if (unlockedUntil !== null) {
+            return {
+              ...base,
+              unlockedUntil,
+              brickStatus: status,
+              allowed: true,
+              reason: 'allowed-brick-unlocked',
+              brickId,
+              parentBrickIds: [brickId],
+              message: `Brick "${brickId}" is temporarily unlocked until ${unlockedUntil}.`,
+              guidance: null,
+            };
+          }
+          return {
+            ...base,
+            brickStatus: status,
+            allowed: false,
+            reason: 'guarded-brick-path',
+            brickId,
+            parentBrickIds: [brickId],
+            message:
+              status === null
+                ? `Refused: "${lexicalOwner?.dir ?? defaultBrickPath(brickId)}/**" belongs to an undeclared brick and is treated as guarded (it resolves outside the repo through a symlink to ${canonical.real}).`
+                : `Refused: brick "${brickId}" is "${status}"; the Master must not write its source tree ("${lexicalOwner?.dir ?? defaultBrickPath(brickId)}/**"), and this target resolves outside the repo through a symlink (real path ${canonical.real}).`,
+            guidance: GUIDANCE,
+          };
+        }
+      }
+    }
+    return {
+      ...base,
+      allowed: true,
+      reason: 'not-guarded',
+      brickId: null,
+      parentBrickIds: [],
+      message: `"${input.path}" is outside the brick master repo; the write guard only protects brick source trees.`,
+      guidance: null,
+    };
+  }
+
   const blueprint = input.blueprint;
   const brickById = new Map<string, { status: BrickStatus }>();
   if (blueprint) {
@@ -356,7 +412,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
 
   const parentBrickIds: string[] = [];
 
-  // (3) A brick's own directory protection.
+  // (2) A brick's own directory protection.
   const owner = declaredBrickOwning(blueprint, relativePath);
   const segments = relativePath.split('/').filter((s) => s.length > 0);
   // g-026: a path under the legacy `bricks/` container that no declared brick owns is still
@@ -430,7 +486,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
     };
   }
 
-  // (4) Explicit allows (config.write_guard.allow_paths) then the default top-level list.
+  // (3) Explicit allows (config.write_guard.allow_paths) then the default top-level list.
   const allowPaths = input.policy?.allowPaths ?? [];
   const explicit = allowPaths.some((g) => globToRegExp(g).test(relativePath));
   if (explicit) {
@@ -465,7 +521,7 @@ export function evaluateWriteGuard(input: WriteGuardInput): WriteGuardDecision {
     reason: 'not-guarded',
     brickId: null,
     parentBrickIds,
-    message: `"${relativePath}" is inside the master repo and outside brick source trees.`,
+    message: `"${relativePath}" is outside brick source trees.`,
     guidance: null,
   };
 }
@@ -715,6 +771,22 @@ function isFlag(token: string): boolean {
   return token.startsWith('-') && token.length > 1;
 }
 
+/**
+ * Is `path` a device / pseudo-file target that never denotes a brick source file? (g-032)
+ *
+ * `2>/dev/null`, `>/dev/null`, `tee /dev/null`, `/dev/stdout|stderr|stdin|tty`, `/proc/self/fd/*`
+ * and `/proc/<pid>/fd/*` are legitimate plumbing targets of ordinary shell commands; the guard's
+ * remit is brick source trees, so these are never violations. Pure (no filesystem access): the
+ * static bash scan should stay side-effect free.
+ */
+export function isDevicePath(inputPath: string): boolean {
+  const p = inputPath.replace(/\\/g, '/');
+  if (p === '/dev/null') return true;
+  if (/^\/dev\/(stdout|stderr|stdin|tty)$/.test(p)) return true;
+  if (/^\/proc\/(self|\d+)\/fd(\/|$)/.test(p)) return true;
+  return false;
+}
+
 /** Flags whose *next* token is their value (so it must not be mistaken for a path operand). */
 const FLAGS_WITH_VALUE: ReadonlySet<string> = new Set([
   '-e', '-f', '-d', '-i', '--expression', '-m', '-M', '-l', '-w',
@@ -777,6 +849,8 @@ export function extractBashWriteTargets(command: string, cwd = '.'): BashTarget[
 function collectStageTargets(segment: string, targets: BashTarget[]): void {
   const { tokens, redirects } = tokenizeShell(segment);
   for (const r of redirects) {
+    // g-032: `2>/dev/null` and friends are device plumbing, not a write into brick sources.
+    if (isDevicePath(r.path)) continue;
     targets.push({ command: tokens[0] ?? '?', path: r.path, kind: 'redirect' });
   }
 
@@ -804,7 +878,7 @@ function collectStageTargets(segment: string, targets: BashTarget[]): void {
       }
       return;
     case 'tee':
-      for (const a of args) if (a !== '/dev/null') targets.push({ command: cmd, path: a, kind: 'tee' });
+      for (const a of args) if (!isDevicePath(a)) targets.push({ command: cmd, path: a, kind: 'tee' });
       return;
     case 'cp':
     case 'rsync':
@@ -819,18 +893,18 @@ function collectStageTargets(segment: string, targets: BashTarget[]): void {
     case 'rmdir':
     case 'unlink':
     case 'shred':
-      for (const a of args) targets.push({ command: cmd, path: a, kind: 'remove' });
+      for (const a of args) if (!isDevicePath(a)) targets.push({ command: cmd, path: a, kind: 'remove' });
       return;
     case 'truncate':
     case 'touch':
     case 'mkdir':
     case 'chmod':
     case 'chown':
-      for (const a of args) targets.push({ command: cmd, path: a, kind: 'create' });
+      for (const a of args) if (!isDevicePath(a)) targets.push({ command: cmd, path: a, kind: 'create' });
       return;
     case 'dd': {
       const of = args.find((a) => a.startsWith('of='));
-      if (of) targets.push({ command: cmd, path: of.slice(3), kind: 'create' });
+      if (of && !isDevicePath(of.slice(3))) targets.push({ command: cmd, path: of.slice(3), kind: 'create' });
       return;
     }
     case 'sed':
@@ -839,11 +913,11 @@ function collectStageTargets(segment: string, targets: BashTarget[]): void {
     case 'python3':
       // In-place editing: `-i`, `-i.bak`, and clusters such as perl's `-pi` / `-pie`.
       if (rawArgs.some((a) => /^-[a-zA-Z]*i/.test(a))) {
-        for (const a of args) targets.push({ command: cmd, path: a, kind: 'inplace-edit' });
+        for (const a of args) if (!isDevicePath(a)) targets.push({ command: cmd, path: a, kind: 'inplace-edit' });
       }
       return;
     case 'patch':
-      for (const a of args) targets.push({ command: cmd, path: a, kind: 'inplace-edit' });
+      for (const a of args) if (!isDevicePath(a)) targets.push({ command: cmd, path: a, kind: 'inplace-edit' });
       return;
     default:
       // Generic fallback: any argument that clearly points into a brick directory.
@@ -876,6 +950,8 @@ export function inspectBashCommandForWriteGuard(options: BashGuardOptions): Bash
   const extraTargets: BashTarget[] = cdPaths.map((p) => ({ command: 'cd', path: p, kind: 'create' }));
 
   for (const target of [...targets, ...extraTargets]) {
+    // Defence in depth: an explicitly-extracted device target is never a brick write either.
+    if (isDevicePath(target.path)) continue;
     const decision = evaluateWriteGuard({
       rootDir,
       path: target.path,

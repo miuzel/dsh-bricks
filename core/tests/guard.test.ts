@@ -11,6 +11,7 @@ import {
   extractBashWriteTargets,
   globToRegExp,
   inspectBashCommandForWriteGuard,
+  isDevicePath,
   readWriteGuardPolicy,
   recordBashGuardDenial,
   recordGuardDenial,
@@ -220,23 +221,45 @@ describe('core/guard: bricks/<id>/** negative controls', () => {
 });
 
 describe('core/guard: traversal and symlink bypasses', () => {
-  it('blocks ../ traversal that leaves the repo', () => {
+  it('does NOT refuse writes that leave the repo (outside-root is no longer a guard violation)', () => {
+    // g-032: the guard's remit is brick source trees only. A target outside the repo (lexical `..`
+    // or absolute) is the host sandbox's business, never WRITE_GUARD_DENIED.
     const ws = setup();
-    const d = decide(ws, '../outside.txt');
-    assert.equal(d.allowed, false);
-    assert.equal(d.reason, 'outside-root');
-    assert.equal(decide(ws, '../../etc/passwd').allowed, false);
-    assert.equal(decide(ws, '/etc/passwd').allowed, false);
+    for (const p of ['../outside.txt', '../../etc/passwd', '/etc/passwd', '/tmp/some-file.txt']) {
+      const d = decide(ws, p);
+      assert.equal(d.allowed, true, `${p} must not be guarded (reason ${d.reason})`);
+      assert.equal(d.reason, 'not-guarded');
+      assert.equal(d.brickId, null);
+    }
   });
 
-  it('blocks a symlinked brick directory pointing outside the repo', () => {
+  it('still blocks a symlinked brick directory pointing outside the repo (symlink INTO a brick)', () => {
     const ws = setup();
     const outside = makeTempRoot();
-    // Point an *undeclared* brick dir at an outside directory (undeclared => still guarded).
+    // Point an *undeclared* brick dir at an outside directory (undeclared => still guarded). The
+    // symlink resolves outside the repo, so it is judged by its lexical position under `bricks/` —
+    // the undeclared-brick conservative case — and must stay denied.
     symlinkSync(outside, join(ws.root, 'bricks/linked-brick'));
     const d = decide(ws, 'bricks/linked-brick/escape.ts');
     assert.equal(d.allowed, false, 'must not write through a symlink that escapes the repo');
-    assert.equal(d.reason, 'outside-root');
+    assert.equal(d.reason, 'guarded-brick-path');
+    assert.equal(d.brickId, 'linked-brick');
+  });
+
+  it('blocks a symlink pointing outside the repo THROUGH a declared brick directory', () => {
+    const ws = setup();
+    const outside = makeTempRoot();
+    // A path that looks like an allow-listed deliverable but really lands inside a declared brick tree.
+    symlinkSync(outside, join(ws.root, 'contracts/escape'));
+    const d = decide(ws, 'contracts/escape/index.ts');
+    assert.equal(d.allowed, true, 'a symlink resolving outside the repo is not a brick write');
+    assert.equal(d.reason, 'not-guarded');
+
+    // The reverse direction is the one that matters: a symlink *into* a brick must still be denied.
+    symlinkSync(join(ws.root, 'bricks/auth'), join(ws.root, 'contracts/into-brick'));
+    const into = decide(ws, 'contracts/into-brick/index.ts');
+    assert.equal(into.allowed, false);
+    assert.equal(into.reason, 'guarded-brick-path');
   });
 
   it('blocks a symlinked parent that redirects a top-level allow into a brick tree', () => {
@@ -256,6 +279,7 @@ describe('core/guard: traversal and symlink bypasses', () => {
     symlinkSync(outside, join(ws.root, 'bricks/auth/link.ts'));
     const d = decide(ws, 'bricks/auth/link.ts');
     assert.equal(d.allowed, false);
+    assert.equal(d.reason, 'guarded-brick-path');
   });
 
   it('still allows a symlink that stays inside the repo', () => {
@@ -458,14 +482,16 @@ describe('core/guard: bash static target detection', () => {
   it('blocks bash traversal escapes and symlinked brick dirs', () => {
     const ws = setup();
     const outside = makeTempRoot();
+    // g-032: an escape out of the repo is not the guard's business (the host sandbox handles it).
     const escape = inspectBashCommandForWriteGuard({
       rootDir: ws.root,
       command: 'echo pwned > ../outside.txt',
       blueprint: ws.blueprint,
       policy: ENABLED,
     });
-    assert.equal(escape.allowed, false);
+    assert.equal(escape.allowed, true);
 
+    // But a symlinked brick dir pointing outside the repo is still a brick write: it must be denied.
     symlinkSync(outside, join(ws.root, 'bricks/linked-brick'));
     const viaLink = inspectBashCommandForWriteGuard({
       rootDir: ws.root,
@@ -474,6 +500,65 @@ describe('core/guard: bash static target detection', () => {
       policy: ENABLED,
     });
     assert.equal(viaLink.allowed, false);
+
+    // `..` traversal that lands back INSIDE a brick is still denied.
+    const backIntoBrick = inspectBashCommandForWriteGuard({
+      rootDir: ws.root,
+      command: 'echo pwned > contracts/../bricks/auth/index.ts',
+      blueprint: ws.blueprint,
+      policy: ENABLED,
+    });
+    assert.equal(backIntoBrick.allowed, false);
+  });
+
+  it('exempts device and pseudo-file targets from the guard (g-032)', () => {
+    const ws = setup();
+    assert.equal(isDevicePath('/dev/null'), true);
+    assert.equal(isDevicePath('/dev/stdout'), true);
+    assert.equal(isDevicePath('/dev/stderr'), true);
+    assert.equal(isDevicePath('/dev/stdin'), true);
+    assert.equal(isDevicePath('/dev/tty'), true);
+    assert.equal(isDevicePath('/proc/self/fd/1'), true);
+    assert.equal(isDevicePath('/proc/self/fd/2'), true);
+    assert.equal(isDevicePath('/proc/1234/fd/2'), true);
+    assert.equal(isDevicePath('/dev/null2'), false);
+    assert.equal(isDevicePath('bricks/auth/dev/null'), false);
+    assert.equal(isDevicePath('/dev/zero'), false);
+
+    const commands = [
+      'echo hi 2>/dev/null',
+      'echo hi >/dev/null',
+      'echo hi > /dev/null',
+      'echo hi >> /dev/null',
+      'cat foo > /dev/null 2>&1',
+      'echo hi | tee /dev/null',
+      'tee /dev/stdout',
+      'tee /dev/stderr',
+      'echo hi > /dev/stdout',
+      'echo hi > /dev/stderr',
+      'echo hi > /proc/self/fd/1',
+      'echo hi 2>/proc/4321/fd/2',
+      'dd if=/dev/zero of=/dev/null count=1',
+      'node script.mjs >/dev/null 2>&1',
+    ];
+    for (const command of commands) {
+      const report = inspectBashCommandForWriteGuard({
+        rootDir: ws.root,
+        command,
+        blueprint: ws.blueprint,
+        policy: ENABLED,
+      });
+      assert.equal(report.allowed, true, `${command} must be allowed (${report.message})`);
+      assert.deepEqual(report.violations, []);
+    }
+    // The device exemption must not weaken the brick check in the same command line.
+    const mixed = inspectBashCommandForWriteGuard({
+      rootDir: ws.root,
+      command: 'echo hi 2>/dev/null > bricks/auth/index.ts',
+      blueprint: ws.blueprint,
+      policy: ENABLED,
+    });
+    assert.equal(mixed.allowed, false);
   });
 
   it('records guard.write_denied for each blocked bash target', () => {
@@ -520,16 +605,16 @@ describe('core/guard: bash static target detection', () => {
 });
 
 describe('core/guard: policy loading', () => {
-  it('reads enabled/allow_paths from the project config', () => {
+  it('reads enabled/allow_paths from the project config (new projects default to off)', () => {
     const ws = setup();
-    assert.deepEqual(readWriteGuardPolicy(ws.root), { enabled: true, allowPaths: [] });
+    assert.deepEqual(readWriteGuardPolicy(ws.root), { enabled: false, allowPaths: [] });
 
     const config = readConfig(ws.root);
     writeFileSync(
       join(ws.root, '.dsh-bricks/.dsh-brick/config.yaml'),
-      serializeConfig({ ...config, write_guard: { enabled: false, allow_paths: ['docs/**'] } }),
+      serializeConfig({ ...config, write_guard: { enabled: true, allow_paths: ['docs/**'] } }),
     );
-    assert.deepEqual(readWriteGuardPolicy(ws.root), { enabled: false, allowPaths: ['docs/**'] });
+    assert.deepEqual(readWriteGuardPolicy(ws.root), { enabled: true, allowPaths: ['docs/**'] });
   });
 
   it('fails closed to enabled when the config file is missing', () => {

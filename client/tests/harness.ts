@@ -261,7 +261,27 @@ export class MockHost {
     if (method === 'POST' && route === '/blueprint/bricks') return this.json(200, { outcome: { kind: 'applied' }, revision: 9 });
     if (method === 'DELETE' && /^\/blueprint\/bricks\/[^/]+$/.test(route)) return this.json(200, { revision: 9 });
     if (method === 'PUT' && route === '/blueprint/layers') return this.json(200, { revision: 9 });
-    if (method === 'PUT' && route === '/config') return this.json(200, { config: this.state.config });
+    if (method === 'PUT' && route === '/config') {
+      // Mirror `BricksService.updateConfig`: shallow-merge the top-level sections that are objects,
+      // so a `{ write_guard: { enabled } }` patch keeps `allow_paths` and every other section.
+      const patch = (body ?? {}) as Record<string, unknown>;
+      const current = this.state.config;
+      if (current === null) {
+        return this.json(409, { ok: false, code: 'NOT_INITIALIZED', message: 'not initialized', details: {} });
+      }
+      const mergeBlock = <T extends object>(base: T, incoming: unknown): T =>
+        typeof incoming === 'object' && incoming !== null ? { ...base, ...(incoming as Partial<T>) } : base;
+      const next = {
+        ...current,
+        ...(typeof patch['edit_mode'] === 'string' ? { edit_mode: patch['edit_mode'] } : {}),
+        write_guard: mergeBlock(current.write_guard, patch['write_guard']),
+        supervisor: mergeBlock(current.supervisor, patch['supervisor']),
+        registry: mergeBlock(current.registry, patch['registry']),
+        integration: mergeBlock(current.integration, patch['integration']),
+      };
+      this.state = { ...this.state, config: next };
+      return this.json(200, { config: next });
+    }
 
     return this.json(404, { ok: false, code: 'ROUTE_NOT_FOUND', message: `Unknown route ${route}`, details: {} });
   }

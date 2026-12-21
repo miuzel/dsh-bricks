@@ -26,6 +26,7 @@ import { ProposalBanner } from './ProposalBanner.tsx';
 import { InspectorDrawer, type Selection } from './InspectorDrawer.tsx';
 import { IntegrationPanel } from './IntegrationPanel.tsx';
 import { HeaderBadge } from './HeaderBadge.tsx';
+import { SettingsPanel } from './SettingsPanel.tsx';
 import { badgeCounts, indexBlueprint, type NodeRef } from '../canvas-model.ts';
 import {
   navigateToSupervisor,
@@ -65,6 +66,7 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
   const t = props.i18n?.t ?? props.t;
 
   const [tab, setTab] = React.useState<'canvas' | 'integration'>('canvas');
+  const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [selection, setSelection] = React.useState<Selection>(null);
   const [pendingProposalId, setPendingProposalId] = React.useState<string | null>(null);
   const [deciding, setDeciding] = React.useState(false);
@@ -261,6 +263,28 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
     [store, t],
   );
 
+  /** g-032: switch the project-level `write_guard.enabled` via the User-Only `PUT /config`. */
+  const handleToggleWriteGuardEnabled = React.useCallback(
+    async (enabled: boolean) => {
+      setBusy(true);
+      setActionError(null);
+      setActionNotice(null);
+      const value = await store.action(
+        (client) => client.updateConfig({ write_guard: { enabled } }),
+        { successKey: enabled ? 'settings.writeGuard.enabledOn' : 'settings.writeGuard.enabledOff' },
+      );
+      setBusy(false);
+      if (value === null) {
+        // The failure text goes where the toggle lives; the store's conflict banner may be unrelated.
+        const conflict = store.getState().conflict;
+        setActionError(conflict !== null ? conflict.message : t('error.generic', { message: '' }));
+      } else {
+        setActionNotice(null);
+      }
+    },
+    [store, t],
+  );
+
   const handleFreezeContract = React.useCallback(
     async (contractId: string) => {
       // **Honest limitation, stated rather than faked.** `brick_freeze_contract` exists only as an
@@ -348,8 +372,29 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
         : null,
       React.createElement('span', { style: { flex: '1 1 auto' } }),
       React.createElement(HeaderBadge, { counts, role: null, t, onOpenView: () => setTab('canvas') }),
+      React.createElement(
+        Button,
+        {
+          onClick: () => setSettingsOpen((open) => !open),
+          testId: 'settings-button',
+          active: settingsOpen,
+        },
+        t('settings.button'),
+      ),
       React.createElement(Button, { onClick: () => void store.refresh(), testId: 'refresh-view' }, t('common.refresh')),
     ),
+    // -- workspace settings (g-032) ----------------------------------------
+    settingsOpen && data.config !== null
+      ? React.createElement(SettingsPanel, {
+          config: data.config,
+          t,
+          busy,
+          errorText: actionError,
+          noticeText: actionNotice,
+          onToggleWriteGuard: (enabled: boolean) => void handleToggleWriteGuardEnabled(enabled),
+          onClose: () => setSettingsOpen(false),
+        })
+      : null,
     // -- conflict ----------------------------------------------------------
     conflictText !== null
       ? React.createElement(

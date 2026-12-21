@@ -577,6 +577,13 @@ export async function bootPublishable(
     writeSpec(harness.root, contract.spec_path, `# ${contract.id}\n\nContract spec for ${contract.id}.\n`);
   }
   await harness.call('brick_init', { blueprint });
+  // g-032: the default config has the write guard off; the shared fixture is used by suites that
+  // assert the guard, so opt in explicitly here.
+  const initialConfigPath = join(harness.root, '.dsh-bricks/.dsh-brick/config.yaml');
+  writeFileSync(
+    initialConfigPath,
+    readFileSync(initialConfigPath, 'utf8').replace(/enabled: false/m, 'enabled: true'),
+  );
   const configPath = join(harness.root, '.dsh-bricks/.dsh-brick/config.yaml');
   writeFileSync(configPath, readFileSync(configPath, 'utf8').replace(/local_dir:.*$/m, `local_dir: "${registry}"`));
 

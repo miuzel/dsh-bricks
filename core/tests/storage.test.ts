@@ -208,7 +208,8 @@ describe('core/storage: config', () => {
     assert.deepEqual([...EDIT_MODES], ['direct', 'proposal-on-breaking', 'proposal-always']);
     const config = defaultConfig();
     assert.equal(config.edit_mode, 'proposal-on-breaking');
-    assert.equal(config.write_guard.enabled, true);
+    // g-032: the write guard is an optional hard gate, off by default (prompt-level soft constraint).
+    assert.equal(config.write_guard.enabled, false);
     assert.deepEqual(config.write_guard.allow_paths, []);
     assert.equal(config.supervisor.default_agent_preset, null);
   });
@@ -227,7 +228,7 @@ describe('core/storage: config', () => {
   it('fills defaults for omitted sections', () => {
     const parsed = parseConfig('edit_mode: direct\n');
     assert.equal(parsed.edit_mode, 'direct');
-    assert.equal(parsed.write_guard.enabled, true);
+    assert.equal(parsed.write_guard.enabled, false);
     assert.equal(parsed.supervisor.auto_init_dsh_graph, false);
   });
 });
