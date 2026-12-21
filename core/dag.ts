@@ -351,11 +351,15 @@ export function validateBlueprint(input: unknown): ValidationResult {
   const parsed = parseAndValidateModel(input);
   const relationDiagnostics = validateBlueprintRelations(parsed);
   const diagnostics: ValidationDiagnostic[] = [...parsed.diagnostics, ...relationDiagnostics];
+  // g-035: warnings are advisory (e.g. a recompilable build_cmd that reaches into the parent
+  // building). They do not make the blueprint invalid; the hard refusal happens in the
+  // integration gate (CROSS_BUILD_DEPENDENCY) and `brick_validate` surfaces them as warnings.
+  const errors = diagnostics.filter((d) => d.severity === 'error');
 
-  if (diagnostics.length > 0 || !parsed.blueprint) {
+  if (errors.length > 0 || !parsed.blueprint) {
     return {
       valid: false,
-      diagnostics,
+      diagnostics: diagnostics.filter((d) => d.severity === 'error' || !parsed.blueprint),
     };
   }
 
@@ -370,7 +374,7 @@ export function validateBlueprint(input: unknown): ValidationResult {
   return {
     valid: true,
     blueprint: parsed.blueprint,
-    diagnostics: [],
+    diagnostics,
     topology,
   };
 }

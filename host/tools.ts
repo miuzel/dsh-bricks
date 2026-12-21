@@ -396,6 +396,8 @@ export function parseBrick(raw: unknown): Brick {
             ...(typeof delivery['build_cmd'] === 'string' ? { build_cmd: delivery['build_cmd'] } : {}),
             ...(typeof delivery['extract_from'] === 'string' ? { extract_from: delivery['extract_from'] } : {}),
             ...(typeof delivery['mount_to'] === 'string' ? { mount_to: delivery['mount_to'] } : {}),
+            // g-035: delivery semantics (`frozen` | `recompilable`). Omitted ⇒ inferred by the model.
+            ...(delivery['build'] === 'frozen' || delivery['build'] === 'recompilable' ? { build: delivery['build'] } : {}),
           },
         }
       : {}),
@@ -552,7 +554,9 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_validate',
       description:
         'Validate bottom-up layering, external boundary rules, contract hashes and mocks, local git/workspace binding ' +
-        'state, and detect external drift (diagnosis only; no mutation).',
+        'state, delivery semantics and cross-building build dependencies (build_cmd, package.json scripts and ' +
+        'build scripts that reach ../, an absolute path, a parent scan or a temporary directory), and detect external ' +
+        'drift (diagnosis only; no mutation).',
       parameters: {
         type: 'object',
         properties: { apply: { type: 'boolean', description: 'Apply drift propagation instead of reporting only. Default false.' } },
@@ -578,7 +582,12 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_upsert_brick',
       description:
         'Create or update a brick (metadata + owning layer). base_revision required; cross-layer moves are validated ' +
-        'against every touching edge. Edit-mode decides direct write vs. proposal.',
+        'against every touching edge. Edit-mode decides direct write vs. proposal. ' +
+        'delivery.build chooses the delivery semantics: "frozen" (the integrator only accepts/extracts/checks/mounts ' +
+        'the committed artifact — never runs build_cmd) or "recompilable" (the integrator may rebuild in a closed ' +
+        'scratch tree; build_cmd and build scripts must read only the brick\'s own committed sources — no ../, no ' +
+        'absolute path, no parent scan, no sibling checkout). Omitted ⇒ inferred: dist-extract + build_cmd = ' +
+        'recompilable, everything else = frozen.',
       parameters: {
         type: 'object',
         properties: { brick: { type: 'object' }, base_revision: num },
@@ -886,7 +895,12 @@ function toolSpecs(): readonly ToolSpec[] {
       name: 'brick_integrate',
       description:
         'Run the deterministic integration pipeline (zero-dirty-tree / zero-drift / self-contained gates), extract each ' +
-        'brick per delivery.mode into integration/, run integration tests and update bricks.lock.json.',
+        'brick per delivery.mode into integration/, run integration tests and update bricks.lock.json. ' +
+        'delivery.build: "frozen" bricks are extracted as committed and their build_cmd is NEVER run (the integrator ' +
+        'accepts, extracts, checks and mounts); "recompilable" bricks are rebuilt in an isolated scratch tree of ' +
+        'clean HEAD. Any build surface (build_cmd / package.json scripts / build scripts) that references ../, an ' +
+        'absolute path, a parent scan or a temp dir is refused with CROSS_BUILD_DEPENDENCY and a concrete fix — do ' +
+        'not work around it by widening the build search or moving staging; fix the brick or ship a frozen artifact.',
       parameters: {
         type: 'object',
         properties: {
@@ -1006,6 +1020,18 @@ function isString(value: unknown): value is string {
  * 2. **Workspace resolution** (defect D) — the calling session's cwd decides *which* repo this call
  *    touches. No workspace means `HOST_WORKSPACE_UNRESOLVED`, never `process.cwd()`.
  */
+/**
+ * The master tool catalogue as pure data (name + description + parameters), without any host
+ * dependency. Exported so tests and docs can assert what the model is actually told — e.g. the
+ * g-035 delivery-semantics wording must stay in sync with `core/delivery.ts`.
+ */
+export function inspectToolCatalogue(): readonly {
+  readonly name: MasterToolName;
+  readonly description: string;
+}[] {
+  return toolSpecs().map((s) => ({ name: s.name, description: s.description }));
+}
+
 export function createMasterTools(deps: ToolContextDeps): readonly ToolDefinition[] {
   const specs = toolSpecs();
   const declared = specs.map((s) => s.name);

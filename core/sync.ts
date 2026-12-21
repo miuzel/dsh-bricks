@@ -15,6 +15,8 @@ import { BricksError } from './errors.ts';
 import { defaultBrickPath } from './layout.ts';
 import { DRIFTABLE_BRICK_STATUSES, assertBrickTransition, assertContractTransition } from './machine.ts';
 import type { Blueprint, Brick, BrickStatus, Contract } from './model.ts';
+import { effectiveDeliveryBuild } from './model.ts';
+import { formatBuildFindings, inspectDeliveryBuildCommandFor, scanBrickBuildSurface } from './delivery.ts';
 import {
   appendNextEvents,
   lastEventSeq,
@@ -640,6 +642,33 @@ export function syncExternalChanges(input: SyncExternalChangesInput): ExternalSy
         }
       }
       brickDiagnostics.push(diag);
+    }
+  }
+
+  // g-035: a brick's build surface must not reach into the parent building. `brick_validate` is
+  // the pre-dispatch check: it reports the cross-building reference as a warning (the blueprint is
+  // still valid) so the Master fixes the brick's delivery contract before dispatching.
+  for (const brick of blueprint.bricks) {
+    const delivery = brick.delivery;
+    if (delivery === undefined) continue;
+    if (brick.kind === 'local') {
+      const surfaceDir = pathIn(rootDir, brick.path ?? defaultBrickPath(brick.id));
+      if (existsSync(surfaceDir)) {
+        const surfaceFindings = scanBrickBuildSurface(surfaceDir);
+        if (surfaceFindings.length > 0) {
+          warnings.push(
+            `brick "${brick.id}" build surface references the parent building: ${formatBuildFindings(brick.id, surfaceFindings)}`,
+          );
+        }
+      }
+    }
+    if (effectiveDeliveryBuild(delivery) === 'recompilable') {
+      const cmdFindings = inspectDeliveryBuildCommandFor(delivery);
+      if (cmdFindings.length > 0) {
+        warnings.push(
+          `brick "${brick.id}": ${formatBuildFindings(brick.id, cmdFindings)}`,
+        );
+      }
     }
   }
 

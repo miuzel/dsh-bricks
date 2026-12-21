@@ -55,6 +55,17 @@ Same layer: bricks may be dispatched in parallel. Cross layer: wait for upstream
 Any contract change: revise and re-freeze the contract first, then dispatch again — never edit a
 brick's interface locally to make something compile.
 
+Delivery semantics (delivery.build): "frozen" means the integrator only accepts, extracts, checks and
+mounts the brick's committed artifact — it never runs the brick's build_cmd; "recompilable" means the
+brick is rebuilt from its own committed sources in a closed scratch tree (no ../, no absolute path, no
+parent scan, no sibling checkout, no temp dir). Omitted = inferred: dist-extract + build_cmd is
+recompilable, everything else frozen. You select versions, handle compatibility and accept the
+integration; if you would have to arrange sibling directories, hunt paths or patch temp files to make a
+build succeed, that is a delivery-constraint/contract gap to dispatch back to the brick — never widen
+the build search, move staging, or drop a gate to make integration pass. Migration acceptance: works in
+another building, at another absolute path and another temp extraction location with no original
+siblings nearby. Brick ready != integratable != integration success != overall acceptance.
+
 Work loop: layers -> contracts (frozen) -> provision workspaces -> bind supervisors -> dispatch by layer
 -> verify against mocks -> integrate. Freeze a contract before dispatching the brick that touches it.
 Report contract doubts through brick_report_brick, never by editing a brick's source or interface.`;

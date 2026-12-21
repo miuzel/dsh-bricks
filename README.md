@@ -18,8 +18,9 @@
 - **确定性集成引擎**（`core/integrate.ts`，Phase 4）：
   - `dist-extract` / `git-archive` 两种抽取模式，产物挂载到 `integration/` 并按「排序路径 + 规范化内容」计算确定性 `artifact_sha256`（跨机器、跨换行符一致）；
   - Sibling Mock 生命周期编排：`local-server` 按 `start_cmd` 拉起、轮询 `healthcheck`、注入 `endpoint_env`、**按进程组回收**（`SIGTERM` → `SIGKILL`，含孙进程），`fixture` / `adapter-stub` 无需进程；
-  - `brick_integrate` 零副作用门禁：脏子仓库、`drifted`、非法状态、契约未冻结或哈希失配、Mock 校验失败、生产产物混入 Mock 假数据，任一不满足即在写盘前拒绝并给出明确原因；
-  - 生成 `bricks.lock.json`（`bricks` + `siblings/mock_sha256` 快照）并落盘 `.dsh-bricks/.dsh-brick/reports/`。
+  - `brick_integrate` 零副作用门禁：脏子仓库、`drifted`、非法状态、契约未冻结或哈希失配、Mock 校验失败、生产产物混入 Mock 假数据、**跨建筑构建依赖**（g-035），任一不满足即在写盘前拒绝并给出明确原因；
+  - **两种交付语义**（`delivery.build`，g-035）：`frozen` = 组装方只接受/解包/检查/挂载已提交产物、**不执行** `build_cmd`；`recompilable` = 在封闭 scratch 树里重编译，构建表面不得引用 `../`、绝对路径、向上扫描或临时目录；缺省按 `dist-extract + build_cmd` 推断为 `recompilable`（向后兼容）。`brick_validate` 与 `brick_integrate` 对跨建筑依赖报 `CROSS_BUILD_DEPENDENCY`（brick / 字段或文件 / 命中 token / 规则 / 怎么改）；
+  - 生成 `bricks.lock.json`（`bricks` + `siblings/mock_sha256` 快照，含每砖 `delivery_build` / `build_ran`）并落盘 `.dsh-bricks/.dsh-brick/reports/`。
 - **脱离插件的顶层 `scripts/`**（`core/scripts.ts` + `core/script-templates/`）：`brick_init` 生成的 `scripts/verify.mjs` 与 `scripts/integrate.mjs` **只依赖 Node.js 内置模块**，可直接在 CI 或未安装插件的克隆中运行契约校验与确定性集成。
 
 ### 明确非目标（不在此切片实现）

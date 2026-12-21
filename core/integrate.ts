@@ -47,6 +47,11 @@ import { defaultBrickPath } from './layout.ts';
 import { appendNextEvents, type Actor } from './events.ts';
 import { diagnoseBrickRepo, readBricksLock, resolveSpecPath, computeSpecHash, normalizeHash } from './sync.ts';
 import {
+  formatBuildFindings,
+  inspectDeliveryBuildCommandFor,
+  scanBrickBuildSurface,
+} from './delivery.ts';
+import {
   BRICKS_PATHS,
   atomicWriteFileSync,
   pathIn,
@@ -54,7 +59,8 @@ import {
   readConfig,
   type BricksConfig,
 } from './storage.ts';
-import type { Blueprint, Brick, Contract, Sibling, SiblingMockStrategy } from './model.ts';
+import type { Blueprint, Brick, Contract, Sibling, SiblingMockStrategy, CrossBuildFinding } from './model.ts';
+import { deliveryAllowsBuild, effectiveDeliveryBuild, type DeliveryBuildPolicy } from './model.ts';
 
 // ---------------------------------------------------------------------------
 // Deterministic directory hashing
@@ -405,6 +411,11 @@ export interface ExtractResult {
   readonly sourceDir: string;
   readonly targetDir: string;
   readonly buildResult: CommandResult | null;
+  /**
+   * Whether the source build actually ran (g-035). `false` for a frozen delivery (the integrator
+   * never builds it), for a `dist-extract` brick without `build_cmd`, and for `git-archive`.
+   */
+  readonly buildRan: boolean;
 }
 
 /**
@@ -419,8 +430,18 @@ export function extractDist(input: DistExtractInput): ExtractResult {
   if (!delivery) {
     throw new BricksError('INVALID_INPUT', `Brick "${input.brick.id}" has no delivery block.`, { brickId: input.brick.id });
   }
+  // g-035: a frozen delivery is accepted, extracted, checked and mounted — never built. The
+  // integrator does not run the brick's source build even if `build_cmd` is still declared
+  // (validation reports the policy conflict; at integration time `build: 'frozen'` wins and the
+  // committed artifact is what gets mounted).
+  const policy = effectiveDeliveryBuild(delivery);
+  const shouldBuild =
+    policy === 'recompilable' &&
+    input.build !== false &&
+    typeof delivery.build_cmd === 'string' &&
+    delivery.build_cmd.length > 0;
   const buildResult =
-    input.build !== false && typeof delivery.build_cmd === 'string' && delivery.build_cmd.length > 0
+    shouldBuild
       ? runCommand(delivery.build_cmd, { cwd: input.sourceDir, env: input.env, ...(input.now ? { now: input.now } : {}) })
       : null;
 
@@ -467,6 +488,7 @@ export function extractDist(input: DistExtractInput): ExtractResult {
     sourceDir: input.sourceDir,
     targetDir: input.targetDir,
     buildResult,
+    buildRan: buildResult !== null,
   };
 }
 
@@ -591,6 +613,7 @@ export function extractGitArchive(input: GitArchiveInput): ExtractResult {
     sourceDir: input.sourceDir,
     targetDir: input.targetDir,
     buildResult: null,
+    buildRan: false,
   };
 }
 
@@ -1378,12 +1401,18 @@ export type IntegrationGateCode =
   | 'MOCK_LEAK'
   | 'BUILD_FAILED'
   | 'EXTRACT_FAILED'
+  /** g-035: a recompilable brick's build surface reaches into the parent building. */
+  | 'CROSS_BUILD_DEPENDENCY'
   | 'INTEGRATION_VERIFY_FAILED';
 
 export interface IntegrationGateFailure {
   readonly code: IntegrationGateCode;
   readonly subject: string;
   readonly message: string;
+  /** Structured form of a cross-building diagnostic (code CROSS_BUILD_DEPENDENCY only). */
+  readonly findings?: readonly CrossBuildFinding[];
+  /** The brick field/command the failure is about. */
+  readonly field?: string;
 }
 
 export interface BrickLockEntry {
@@ -1391,6 +1420,10 @@ export interface BrickLockEntry {
   readonly version: string;
   readonly commit: string | null;
   readonly delivery_mode: string;
+  /** g-035: the delivery semantics applied (`frozen` = mounted as delivered, never rebuilt). */
+  readonly delivery_build: DeliveryBuildPolicy;
+  /** g-035: whether the brick's own source build ran during integration. */
+  readonly build_ran: boolean;
   readonly mount_to: string;
   readonly artifact_sha256: string;
   readonly contracts: Readonly<
@@ -1465,6 +1498,10 @@ export interface BrickIntegrationOutcome {
   readonly artifactSha256: string;
   readonly fileCount: number;
   readonly commit: string | null;
+  /** g-035: the delivery semantics actually applied (`frozen` = the integrator never built it). */
+  readonly deliveryBuild: DeliveryBuildPolicy;
+  /** g-035: whether the brick's own source build ran during this integration. */
+  readonly buildRan: boolean;
 }
 
 export interface IntegrateResult {
@@ -1756,6 +1793,52 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
     readonly repoDir: string;
   }[] = [];
 
+  // ---- gate 2b (g-035): the build surface must not reach into the parent building ----------
+  // Checked before any build runs and before anything is written: a build script that scans
+  // `../` or an absolute path cannot be "fixed" by changing where integration stages its tree.
+  // A frozen delivery is scanned too — a build script that reaches into a sibling is a defect of
+  // the delivered brick even though the integrator never runs it.
+  const crossBuildFailures: IntegrationGateFailure[] = [];
+  for (const brick of extractable) {
+    if (brick.kind !== 'local') continue;
+    const delivery = brick.delivery!;
+    const sourceDir = resolveInside(rootDir, brick.path ?? defaultBrickPath(brick.id), `brick "${brick.id}".path`);
+    if (effectiveDeliveryBuild(delivery) === 'recompilable') {
+      const cmdFindings = inspectDeliveryBuildCommandFor(delivery);
+      if (cmdFindings.length > 0) {
+        crossBuildFailures.push({
+          code: 'CROSS_BUILD_DEPENDENCY',
+          subject: brick.id,
+          field: 'delivery.build_cmd',
+          message: formatBuildFindings(brick.id, cmdFindings),
+          findings: cmdFindings,
+        });
+      }
+    }
+    const surfaceFindings = scanBrickBuildSurface(sourceDir);
+    if (surfaceFindings.length > 0) {
+      crossBuildFailures.push({
+        code: 'CROSS_BUILD_DEPENDENCY',
+        subject: brick.id,
+        field: surfaceFindings[0]!.where,
+        message: formatBuildFindings(brick.id, surfaceFindings),
+        findings: surfaceFindings,
+      });
+    }
+  }
+  if (crossBuildFailures.length > 0) {
+    return {
+      ...base,
+      verify,
+      ok: false,
+      bricks: [],
+      failures: crossBuildFailures,
+      summary:
+        `integration refused: ${crossBuildFailures.length} cross-building build dependency finding(s) — ` +
+        crossBuildFailures.map((f) => f.subject).join(', '),
+    };
+  }
+
   try {
     rmSync(stagingRoot, { recursive: true, force: true });
     mkdirSync(stagingRoot, { recursive: true });
@@ -1787,14 +1870,18 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
             sourceDir: finalAbs,
             targetDir: finalAbs,
             buildResult: null,
+            buildRan: false,
           };
         } else if (delivery.mode === 'git-archive') {
           result = extractGitArchive({ brick, sourceDir, targetDir: staged });
         } else {
-          // Build in a pristine copy of the clean HEAD, never in the audited sub-repo itself:
-          // otherwise `dist/` would appear as an untracked change and the next run would refuse.
+          // g-035: only a `recompilable` delivery may build, and only in a pristine copy of the
+          // clean HEAD (never in the audited sub-repo itself: otherwise `dist/` would appear as
+          // an untracked change and the next run would refuse with SUBREPO_DIRTY). A `frozen`
+          // delivery is extracted as committed — the integrator never runs the brick's source
+          // build.
           let buildSource = sourceDir;
-          if (delivery.build_cmd !== undefined && options.build !== false) {
+          if (deliveryAllowsBuild(delivery) && options.build !== false) {
             const scratch = join(stagingRoot, `${brick.id}.build`);
             const prepared = materializeScratchTree({ sourceDir, targetDir: scratch });
             if (!prepared.ok) {
@@ -1820,13 +1907,34 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
         // Distinguish "the build died" from "the build produced nothing to mount": both are
         // extraction failures, but only the first is fixed by looking at the brick's build log.
         const buildFailed = message.startsWith('build_cmd failed');
+        if (buildFailed) {
+          // g-035: a recompilable build that fails inside the scratch tree is almost always a
+          // cross-building dependency (it expected the sibling checkouts of the original layout).
+          // The actionable message is the refactor, not "retry with a deeper search".
+          return {
+            ...base,
+            verify,
+            ok: false,
+            bricks: outcomes,
+            failures: [
+              fail(
+                'BUILD_FAILED',
+                brick.id,
+                `${message} (build ran in an isolated scratch tree; if the command references another ` +
+                  'brick via ../, an absolute path or an upward scan it cannot succeed here — make the ' +
+                  'build self-contained or ship the artifact with delivery.build: "frozen")',
+              ),
+            ],
+            summary: `integration refused: build failed for brick "${brick.id}"`,
+          };
+        }
         return {
           ...base,
           verify,
           ok: false,
           bricks: outcomes,
-          failures: [fail(buildFailed ? 'BUILD_FAILED' : 'EXTRACT_FAILED', brick.id, message)],
-          summary: `integration refused: ${buildFailed ? 'build' : 'extraction'} failed for brick "${brick.id}"`,
+          failures: [fail('EXTRACT_FAILED', brick.id, message)],
+          summary: `integration refused: extraction failed for brick "${brick.id}"`,
         };
       }
       plan.push({ brick, staged, finalAbs, result, repoDir: sourceDir });
@@ -1870,6 +1978,8 @@ export async function integrate(options: IntegrateOptions): Promise<IntegrateRes
         artifactSha256: entry.result.artifactSha256,
         fileCount: entry.result.files.length,
         commit: head,
+        deliveryBuild: effectiveDeliveryBuild(entry.brick.delivery),
+        buildRan: entry.result.buildRan,
       });
     }
   } finally {
@@ -2141,6 +2251,8 @@ function buildLockSnapshot(input: {
       version: brick.version,
       commit: outcome.commit,
       delivery_mode: outcome.mode,
+      delivery_build: outcome.deliveryBuild,
+      build_ran: outcome.buildRan,
       mount_to: outcome.mountTo,
       artifact_sha256: outcome.artifactSha256,
       contracts,

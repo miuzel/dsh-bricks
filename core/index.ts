@@ -3,6 +3,9 @@ export {
   BRICK_KINDS,
   BRICK_STATUSES,
   DELIVERY_MODES,
+  DELIVERY_BUILD_POLICIES,
+  effectiveDeliveryBuild,
+  deliveryAllowsBuild,
   BRICK_SOURCE_REGISTRIES,
   SIBLING_KINDS,
   SIBLING_PROTOCOLS,
@@ -14,6 +17,8 @@ export {
   type BrickKind,
   type BrickStatus,
   type DeliveryMode,
+  type DeliveryBuildPolicy,
+  type CrossBuildFinding,
   type BrickSourceRegistry,
   type SiblingKind,
   type SiblingProtocol,
@@ -39,6 +44,15 @@ export {
   type IndexedEntity,
   type ParsedBlueprintModel,
 } from './model.ts';
+
+export {
+  inspectDeliveryBuildCommand,
+  inspectDeliveryBuildCommandFor,
+  scanBrickBuildSurface,
+  formatBuildFinding,
+  formatBuildFindings,
+  isBuildSurfacePath,
+} from './delivery.ts';
 
 export {
   validateBlueprint,
