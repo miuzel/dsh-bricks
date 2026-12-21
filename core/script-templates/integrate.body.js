@@ -137,6 +137,9 @@ try {
     const staged = join(staging, b.id);
     const repo = join(ROOT, b.path ?? join('bricks', b.id));
 
+    // g-035: only a `recompilable` delivery may be rebuilt; `frozen` mounts the committed
+    // artifact. Omitted `build` is inferred: dist-extract + build_cmd = recompilable.
+    const policy = b.delivery.build ?? (b.delivery.build_cmd ? 'recompilable' : 'frozen');
     if (mode === 'git-archive') {
       const archived = archiveHead(repo, staged);
       if (!archived.ok) {
@@ -152,10 +155,15 @@ try {
         failures.push('brick "' + b.id + '": ' + archived.reason);
         continue;
       }
-      if (build && b.delivery.build_cmd) {
+      if (build && policy === 'recompilable' && b.delivery.build_cmd) {
         const built = run(b.delivery.build_cmd, scratch);
         if (built.code !== 0) {
-          failures.push('brick "' + b.id + '": build_cmd exited ' + built.code + ': ' + (built.stderr ?? ''));
+          failures.push(
+            'brick "' + b.id + '": build_cmd exited ' + built.code + ': ' + (built.stderr ?? '') +
+              ' (build ran in an isolated scratch tree; a command that references another brick via ../, an absolute ' +
+              'path or an upward scan cannot succeed here — make the build self-contained or ship the artifact with ' +
+              'delivery.build: "frozen")',
+          );
           continue;
         }
       }
@@ -193,7 +201,7 @@ try {
     // Staged and audited — but **not mounted yet**. Every brick must survive staging + the leak
     // audit before the first mount happens, otherwise a leak in the last brick would leave the
     // earlier ones already swapped into `integration/`: a refusal with side effects.
-    plan.push({ b, mode, mountRel, target, staged });
+    plan.push({ b, mode, mountRel, target, staged, policy, built: build && policy === 'recompilable' && !!b.delivery.build_cmd });
   }
 
   // ---- commit: swap every staged tree into place (only reached when all of them passed) -------
@@ -213,6 +221,8 @@ try {
         version: entry.b.version,
         commit: headByBrick[entry.b.id] ?? null,
         delivery_mode: entry.mode,
+        delivery_build: entry.policy,
+        build_ran: entry.built,
         mount_to: entry.mountRel.split('\\').join('/'),
         artifact_sha256: artifactSha,
         contracts: {},

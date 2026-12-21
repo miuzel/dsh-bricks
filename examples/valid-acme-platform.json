@@ -48,6 +48,7 @@
       "status": "published",
       "delivery": {
         "mode": "dist-extract",
+        "build": "frozen",
         "mount_to": "integration/vendor/audit-logger"
       }
     },
@@ -63,6 +64,7 @@
       "status": "ready",
       "delivery": {
         "mode": "dist-extract",
+        "build": "recompilable",
         "build_cmd": "pnpm build",
         "extract_from": "dist/**",
         "mount_to": "integration/vendor/auth-core"
@@ -79,7 +81,7 @@
       "status": "active",
       "delivery": {
         "mode": "dist-extract",
-        "build_cmd": "pnpm build",
+        "build": "frozen",
         "extract_from": "dist/**",
         "mount_to": "integration/vendor/billing-engine"
       }
@@ -95,6 +97,7 @@
       "status": "scaffolded",
       "delivery": {
         "mode": "dist-extract",
+        "build": "recompilable",
         "build_cmd": "pnpm build",
         "extract_from": "dist/**",
         "mount_to": "integration/vendor/api-gateway"

@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import type {
   Blueprint,
   Brick,
+  BrickDelivery,
   Contract,
   Edge,
   Layer,
@@ -514,6 +515,8 @@ export interface SupervisorContractContext {
   readonly masterGraphSignal: MasterGraphSignal;
   /** g-033: does the brick's own workspace carry a `.dsh-graph/` directory? */
   readonly brickGraphDirPresent: boolean;
+  /** g-035: the brick's delivery declaration (semantics + build policy), for the prompt template. */
+  readonly delivery?: BrickDelivery | undefined;
 }
 
 /** Options accepted by the orchestrator-facing mutators (never by the raw engine). */
@@ -1868,6 +1871,7 @@ export class BricksService {
       upstreamBrickIds,
       masterGraphSignal: masterGraph.signal,
       brickGraphDirPresent,
+      ...(brick.delivery !== undefined ? { delivery: brick.delivery } : {}),
     };
   }
 

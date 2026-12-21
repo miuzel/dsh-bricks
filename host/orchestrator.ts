@@ -50,7 +50,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import type { Blueprint, Brick } from '../core/model.ts';
+import type { Blueprint, Brick, BrickDelivery } from '../core/model.ts';
+import { effectiveDeliveryBuild } from '../core/model.ts';
 import type { Actor } from '../core/events.ts';
 import { assertContractsFrozenForDispatch } from '../core/machine.ts';
 import { BRICKS_PATHS, pathIn } from '../core/storage.ts';
@@ -1361,8 +1362,55 @@ export function renderBrickManifest(brick: Brick, blueprint: Blueprint): string 
   ];
   if (brick.delivery !== undefined) {
     lines.push(`delivery: ${brick.delivery.mode}`);
+    lines.push(`delivery_build: ${effectiveDeliveryBuild(brick.delivery)}`);
   }
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * The delivery semantics block shared by the directive template and the supervisor context
+ * (g-035). It states the two contracts and the migration expectation, so a supervisor knows
+ * whether it ships a built artifact (`frozen`) or may be rebuilt from source (`recompilable`),
+ * and — in both cases — that the artifact has to work in another building.
+ */
+function renderDeliverySection(delivery: BrickDelivery | undefined): string[] {
+  if (delivery === undefined) {
+    return [
+      '- [ ] Delivery semantics: your brick declares no `delivery` block — the integrator will not mount',
+      '      anything. Ask the Master which delivery mode applies before reporting `ready`.',
+    ];
+  }
+  const policy = effectiveDeliveryBuild(delivery);
+  const lines: string[] = [];
+  const semantics = policy === 'frozen'
+    ? [
+        '**Delivery: `frozen`** — the integrator accepts, extracts, checks and mounts the artifact you',
+        'deliver; it does **not** run your source build during integration.',
+        '  - Commit the built artifact (matching `delivery.extract_from`, e.g. `dist/**`) together with the',
+        '    entry point, dependency manifest, runtime resources and a verifiable source/provenance record.',
+        '  - Your `build_cmd` is not executed at integration time (if one is declared, the blueprint is',
+        '    inconsistent — remove it or switch to `recompilable`).',
+      ]
+    : [
+        '**Delivery: `recompilable`** — the integrator may rebuild your brick from its committed sources in',
+        'a **closed build tree** (a clean `git archive` of HEAD at a different, temporary path).',
+        `  - The build command (\`${delivery.build_cmd ?? 'build_cmd'}\`) and every script it runs must read only`,
+        '    files inside this brick, plus declared dependencies (lockfile / declared package versions /',
+        '    explicitly provided upstream artifacts).',
+        '  - Never reference `../`, an absolute path, a parent-directory scan or a temporary path: the',
+        '    other buildings / sibling checkouts / plugin staging directory will not exist there.',
+        '  - Do not "fix" a build by searching wider (deeper `../` globs, `find ..`, another temp dir).',
+        '    If the input belongs to the brick, commit it or declare it as a dependency.',
+      ];
+  lines.push(...semantics);
+  lines.push(
+    '  - **Migration acceptance**: the artifact/build must work after moving to another building, another',
+    '    absolute path and another temporary extraction path, with no original sibling checkout nearby.',
+    '    Passing only where the original siblings happen to exist is not evidence.',
+    '  - Your `ready` means "this brick\'s own scope passes" — it is not integration success or full',
+    '    acceptance; integration and the overall acceptance are separate gates run by the Master.',
+  );
+  return lines;
 }
 
 export function renderDirective(input: {
@@ -1411,6 +1459,9 @@ export function renderDirective(input: {
     '- [ ] Implementation stays inside this brick workspace; contracts are never edited here.',
     '- [ ] Contract verification commands pass (see the specs above).',
     '- [ ] Commit the work in this sub-repository and report `ready` via `brick_report_brick` with the commit sha.',
+    '- [ ] The artifact / build is portable: it works in another building, at another absolute path and from',
+    '      another temporary extraction location, with no original sibling checkout present.',
+    ...renderDeliverySection(brick.delivery),
     '',
     '> If any contract is unclear or needs a change, report `contract-question` via `brick_report_brick`',
     '> instead of editing the interface locally.',
@@ -1441,6 +1492,11 @@ export function renderSupervisorContext(context: SupervisorContractContext): str
     '- Never change a contract interface locally. If a contract is unclear or must change,',
     '  report `contract-question` via `brick_report_brick` and wait for the Master.',
     '- Report progress / blocked / ready via `brick_report_brick` (with the commit sha when ready).',
+    '- You own the artifact you deliver: its build inputs, content, entry point and runtime',
+    '  dependencies. Never make "a sibling checkout exists" (or a parent directory scan) a runtime',
+    '  or build prerequisite — the consumer integrates your brick in another building.',
+    '- Delivery semantics and migration acceptance (g-035):',
+    ...renderDeliverySection(context.delivery).map((l) => `  ${l.trimStart()}`),
     '',
     '**Contracts you provide**',
     '',

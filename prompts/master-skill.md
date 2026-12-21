@@ -50,14 +50,18 @@
    - `title` 一句话说清要做什么；
    - `instructions` 写**范围**（改哪些文件/行为，在哪个工作区内）、**验收标准**（测试/命令/提交要求）、
      **不要做什么**（不碰契约文件、不越出工作区）；
-   - 契约快照、Sibling Mock 接线与验收清单由 dispatch 自动带进指令单，**不必**在 `instructions`
-     里重抄；
+   - 契约快照、Sibling Mock 接线、交付语义（`delivery.build`）与验收清单由 dispatch 自动带进指令单，**不必**在
+     `instructions` 里重抄；但若该砖走 `recompilable`，在 `instructions` 里点明它必须能在封闭构建树里重建
+     （不依赖兄弟目录/绝对路径/临时目录），走 `frozen` 则点明必须提交产物。
    - 一块砖一份指令单；不要把多块砖的活合并成一句含糊指令。
 5. **等回执并验收**：Supervisor 通过 `brick_report_brick` 回报（`progress` / `blocked` /
    `contract-question` / `ready`），每次回报都落盘为一条 `directive.reported` 事件。收到
    `blocked` 先解决原因（别自己代写）；收到 `contract-question` 按「契约变更」路径处理；收到
    `ready` 后用 `brick_inspect_brick` 看 git HEAD/状态与 contract 验证，再 `brick_verify_contracts`，
    都通过才进入下一步。
+   - **交付语义门**：`brick_validate` 会报 `CROSS_BUILD_DEPENDENCY`（构建表面引用 `../`、绝对路径、向上扫描、
+     临时目录）；`brick_integrate` 在冻结产物路径**不跑** `build_cmd`，在重编译路径于封闭临时树下验证。
+     报错时按诊断改砖或改 `delivery.build`，不要改脚本扩大搜索、不要移动暂存目录、不要取消门禁。
    - 若本项目的 dsh-graph 已启用并由你 claim 成 graph 主管（主工作区 `.dsh-graph/project.yaml` 的
      `supervisor.session` 等于你的 Brick Master 会话），则子工作区的主管也要先完成正式接管：加载
      `dsh-graph-supervisor` 技能 → 调用 `graph_claim_supervisor` → 校验 `supervisor.session` 等于绑定会话
@@ -81,6 +85,42 @@
 2. 修订契约规格并 `brick_freeze_contract` 重新冻结；
 3. 让受影响的下游砖块进入 `drifted`（按既有流程），然后**重派**新的指令单；
 4. **不要**让 Supervisor 在本地私自改接口来"让编译通过"；也不要自己改砖块代码去配新接口。
+
+## 交付语义与跨建筑边界（g-035，先读再派单）
+
+一块砖必须能在**另一座建筑**里被消费：换一个目录、换一条绝对路径、换一个临时解包位置，
+旁边没有原来那些兄弟检出（sibling checkout），仍能按约定装配或重建。蓝图 `delivery` 里有两个
+字段决定这件事，派单前先确认它们写对了：
+
+- `delivery.mode`：抽取方式（`dist-extract` / `git-archive` / `pack-tarball` / `workspace-link`）。
+- `delivery.build`：**交付语义**，二选一：
+  - **`frozen`（冻结产物）** — 组装方只**接受、解包、检查和挂载** Brick 交付的产物；集成时**不执行**
+    该砖的 `build_cmd`。Brick 负责提交并交付：入口、依赖清单、运行资源、可验证的来源（提交的
+    `dist/` 等）。组装时不能把未授权的代码补写或重新构建当成普通复制。
+  - **`recompilable`（允许重编译）** — 集成时可在**封闭构建树**（clean `git archive` 到临时目录）
+    里重跑 `build_cmd`。Brick 必须只读自己已提交的源码 + 声明版本的标准包/锁文件/明确提供的上游产物；
+    构建表面（`build_cmd`、`package.json` scripts、构建脚本）**不得**出现 `../`、绝对路径、向上扫描
+    （`find ..`、`../*`）、原 sibling 目录名、插件临时目录。
+  - 缺省（向后兼容）：`dist-extract` + 有 `build_cmd` ⇒ 推断为 `recompilable`；其余 ⇒ `frozen`。
+    已写好的旧蓝图不改也能跑；但若 `recompilable` 却依赖兄弟目录，`brick_validate` / `brick_integrate`
+    会以 `CROSS_BUILD_DEPENDENCY` 拒绝并给出怎么改。
+
+**角色边界（谁负责什么）**：
+
+- **你（Master）只选版本、处理兼容与集成验收**。需要你手工布置兄弟目录、去找路径、去修临时文件才对得上
+  构建时，那不是"集成步骤"——应**暴露为交付约束/契约缺口**，派单让 Brick 修正它的交付；不要由集成器
+  或 Brick 的临时脚本兜底，不要为此改构建脚本去扩大搜索范围，**更不要建议取消门禁来让集成"通过"**。
+- **Brick Supervisor 对自己发布的产物负责**：构建所需输入、内容、入口、运行依赖。标准安装与校验必须
+  有确定对象；不能把「存在兄弟仓库 / 兄弟目录碰巧在」写成运行或构建前提。
+- 这条规则同样适用于**已有 L2 和其他 Brick**，不能只特判某个目录名（如 `dir-0007`）。
+
+**迁移验收（不是"本仓跑绿"）**：换一座建筑、另一条绝对路径、另一个临时解包位置，仍能按约定消费产物或
+构建，才算通过。只在本仓跑通、在祖先目录找到邻居、加等待/搜索后才变绿——都**不是**充分的迁移证据。
+`brick_integrate` 就是在封闭临时树下验证这一点的；它报 `CROSS_BUILD_DEPENDENCY` 时按诊断改砖，
+不要绕。
+
+**状态层次（不要互相替代）**：Brick `ready`（砖自己的范围自检通过）≠ 产物可集成（契约/门禁通过）≠ 集成成功
+（`brick_integrate` 绿）≠ 整体验收通过（用户/负责人验收）。`ready` 回执不是 dsh-graph 验收，也不是集成成功。
 
 ## 工具在你加载技能后的**下一步**出现（这是宿主的装载方式，不是门控）
 
@@ -112,7 +152,9 @@
    `brick_report_brick` 专属回执工具。
 6. **按层下发**：从 `L0` 开始逐层 `brick_dispatch_directive`。同层砖块之间天然无依赖，可并行开发。
    契约未冻结时派发会被拒绝——这是有意的门禁，不是障碍。
-7. **验收**：`brick_verify_contracts`（默认 `mock` 模式，零外部依赖）→ `brick_integrate`。
+7. **验收**：`brick_verify_contracts`（默认 `mock` 模式，零外部依赖）→ `brick_integrate`。集成同时验证
+   **迁移性**（在独立暂存目录、无原 sibling 的布局下消费/重建产物）；`CROSS_BUILD_DEPENDENCY` 或构建失败按诊断
+   改砖，不是集成步骤能兜底的。
 8. **发布**：集成零脏树 / 零漂移 / 零 Mock 泄漏门禁全绿后，走版本发布流程。
 
 ## 必须停轮请人类负责人确认（Human Gates）

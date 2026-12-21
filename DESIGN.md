@@ -213,7 +213,8 @@ bricks:
     status: ready                      # 闭集状态（见 3.1）
     delivery:
       mode: dist-extract               # dist-extract | git-archive | pack-tarball | workspace-link
-      build_cmd: "pnpm build"
+      build: recompilable              # 交付语义（g-035）：frozen | recompilable；缺省按 mode/build_cmd 推断
+      build_cmd: "pnpm build"          # 仅 recompilable 会在集成期执行；只读本砖已提交源码与声明依赖
       extract_from: "dist/**"
       mount_to: "integration/vendor/auth-core"
 
@@ -227,7 +228,7 @@ bricks:
     status: active
     delivery:
       mode: dist-extract
-      build_cmd: "pnpm build"
+      build: frozen                    # 冻结产物：集成只接受/解包/检查/挂载，不执行 build_cmd
       extract_from: "dist/**"
       mount_to: "integration/vendor/billing-engine"
 
@@ -307,6 +308,8 @@ integration:
       "version": "0.3.1",
       "commit": "a1b2c3d4e5f6...",
       "delivery_mode": "dist-extract",
+      "delivery_build": "recompilable",
+      "build_ran": true,
       "mount_to": "integration/vendor/auth-core",
       "artifact_sha256": "sha256:...",
       "contracts": {
@@ -786,12 +789,38 @@ sequenceDiagram
 
 | 模式 | 首期支持 | 适用场景 | 抽取行为与锁文件记录 |
 | :--- | :--- | :--- | :--- |
-| **`dist-extract`**（默认） | **Phase 4 首期实装** | 编译型 / 前端 / 多语言构建产物 | 在子目录运行 `build_cmd`（可选），清空目标 `mount_to` 并按 `extract_from` 复制文件，计算目录内容确定性 `artifact_sha256` 写入 `bricks.lock.json` |
+| **`dist-extract`**（默认） | **Phase 4 首期实装** | 编译型 / 前端 / 多语言构建产物 | 清空目标 `mount_to` 并按 `extract_from` 复制文件，计算目录内容确定性 `artifact_sha256` 写入 `bricks.lock.json`；是否先跑 `build_cmd` 由 `delivery.build` 决定（见下） |
 | **`git-archive`** | **Phase 4 首期实装** | 纯源码复用（脚本、配置、无编译语言） | 从子仓库洁净 `HEAD` 执行 `git archive` 展开至 `mount_to`（彻底剥离 `.git`），记录 `commit` 与 `artifact_sha256` |
 | **`pack-tarball`** | 预留扩展点（后续迭代） | Node `.tgz` / Python `.whl` 等标准包生态 | 调用包管理器产出 tarball 放入 `integration/vendor/` 或指定目录，锁文件记录包哈希 |
 | **`workspace-link`** | 预留扩展点（后续迭代） | 本地高频联调加速 | 建立本地符号链接/workspace 挂载；**正式 Release 门禁默认拒绝 `workspace-link`**，要求先切回确定性快照模式 |
 
 > **脱离插件独立构建保障**：`brick_init` 同时在 Master Repo 顶层 `scripts/` 生成轻量可独立运行的校验与集成脚本（读取 `blueprint.yaml` 与 `bricks.lock.json`），CI 与脱离 DSH 的开发者可直接执行。
+
+#### 8.1.1 两种交付语义：冻结产物 vs 允许重编译（g-035）
+
+一块 Brick 必须能在**另一座建筑**里被消费：换一个目录、换一条绝对路径、换一个临时解包位置，旁边没有原来那些
+兄弟检出（sibling checkout），仍能按约定装配或重建。`delivery.build` 把这件事表达成二选一：
+
+| `delivery.build` | 谁构建 | 组装方（`brick_integrate`）做什么 | Brick 必须交付 |
+| :--- | :--- | :--- | :--- |
+| **`frozen`**（冻结产物） | Brick 自己（提交产物） | 只**接受、解包、检查、挂载**；**不执行**该砖的 `build_cmd`，不能在组装时把未授权代码补写或构建当普通复制 | 入口、依赖清单、运行资源与可验证来源（按 `extract_from` 提交的 `dist/` 等） |
+| **`recompilable`**（允许重编译） | 组装方在**封闭构建树**（clean `git archive` 到临时目录）里重跑 `build_cmd` | 先做构建表面扫描，再在隔离临时树里重建；只允许读取本砖已提交源码 + 锁文件 / 声明版本的标准包 / 明确提供的上游产物 | 自包含的构建输入与脚本（无 `../`、无绝对路径、无向上扫描、无原 sibling 目录、无插件临时目录） |
+
+- **缺省推断（向后兼容）**：`delivery.build` 省略时按既有字段推断 —— `dist-extract` + 非空 `build_cmd` ⇒
+  `recompilable`；其余 ⇒ `frozen`。既有蓝图不改也能跑，且含义与历史行为一致。
+- **字段冲突**：`build: frozen` 却声明 `build_cmd`，或 `build: recompilable` 却没有 `build_cmd`，蓝图校验报
+  `DELIVERY_POLICY_CONFLICT`。
+- **跨建筑依赖诊断**：`recompilable` 的 `build_cmd` 或构建表面（`package.json` scripts、构建脚本）出现
+  `../`、绝对路径、向上扫描（`find ..`、`../*`）、临时目录时，蓝图校验报 `CROSS_BUILD_DEPENDENCY`（命令级，
+  纯函数无 I/O）；`brick_integrate` 在抽取前扫描已提交构建表面，命中即 `CROSS_BUILD_DEPENDENCY` 拒绝，
+  诊断写明 brick / 字段或文件 / 命中 token / 违反规则 / 怎么改。`brick_validate` 把同类引用作为 warning 报告。
+- **禁止的"修复"**：不要指导 Brick 改脚本去扩大搜索范围、移动临时目录，更不要建议取消门禁来伪装集成通过。
+- **迁移验收**：`brick_integrate` 在独立暂存目录（无原 sibling 的布局）下消费/重建产物；只在本仓跑通、
+  在祖先目录找到邻居、加等待/搜索后才变绿，都不是充分的迁移证据。
+- **状态层次**：Brick `ready` ≠ 产物可集成 ≠ 集成成功 ≠ 整体验收通过；`bricks.lock.json` 记录
+  `delivery_build` 与 `build_ran`，能看出该砖这次是挂载产物还是被重建。
+- **职责边界**：Master 只选版本、处理兼容与集成验收；需要手工布置兄弟目录/找路径/修临时文件才对得上构建时，
+  应暴露为交付约束或契约缺口，不由集成器或 Brick 临时脚本兜底。
 
 ### 8.2 标准化 `.brick.tgz` 制品包与跨项目复用
 

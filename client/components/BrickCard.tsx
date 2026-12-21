@@ -58,6 +58,15 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
   // A neighbour of the hovered brick gets a coloured ring; the hovered brick itself gets the selection
   // ring. `out`/`in` differ so the direction is readable without a single line being drawn.
   const relationColor = relation === 'self' ? TOKENS.business : relation === 'other' ? null : TOKENS.link;
+  // g-035: delivery semantics for the chip — explicit `delivery.build` wins; omitted ⇒ inferred
+  // (dist-extract + build_cmd = recompilable, everything else frozen), same rule as core/model.
+  const deliveryBuild: 'frozen' | 'recompilable' | null =
+    brick.delivery === undefined
+      ? null
+      : brick.delivery.build ??
+        (brick.delivery.mode === 'dist-extract' && brick.delivery.build_cmd !== undefined && brick.delivery.build_cmd.length > 0
+          ? 'recompilable'
+          : 'frozen');
   const borderColor = props.selected || relation === 'self'
     ? TOKENS.business
     : relationColor !== null
@@ -154,6 +163,20 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
         t(brick.kind === 'local' ? 'brick.kind.local' : 'brick.kind.externalPublished')),
       React.createElement(Chip, { tone: 'accent', testId: `brick-status-${brick.id}` }, t(`status.${brick.status}`)),
       React.createElement(Chip, { tone: 'neutral' }, `v${brick.version}`),
+      // g-035: the delivery semantics are visible at a glance — `frozen` (integrator only mounts the
+      // committed artifact, never builds) vs `recompilable` (integrator may rebuild in a closed
+      // scratch tree). Backward compatible: a brick without `delivery` shows no chip.
+      deliveryBuild !== null
+        ? React.createElement(
+            Chip,
+            {
+              tone: deliveryBuild === 'frozen' ? 'neutral' : 'accent',
+              testId: `brick-delivery-${brick.id}`,
+              title: `${t('brick.deliveryBuild')}: ${t('brick.deliveryBuild.frozen')} / ${t('brick.deliveryBuild.recompilable')}`,
+            },
+            t(`brick.deliveryBuild.${deliveryBuild}`),
+          )
+        : null,
       // g-033: a brick whose dsh-graph handoff is required but missing (or names another session)
       // carries a visible warning — a Brick `ready` must not read as Graph delivery.
       props.graphState === 'unclaimed' || props.graphState === 'binding-inconsistent'

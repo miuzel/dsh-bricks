@@ -1,3 +1,4 @@
+import { inspectDeliveryBuildCommandFor } from './delivery.ts';
 import { isValidSemver, isValidSemverRange } from './semver.ts';
 
 export const SUPPORTED_SCHEMA_VERSION = 1 as const;
@@ -26,6 +27,25 @@ export const DELIVERY_MODES = [
   'workspace-link',
 ] as const;
 export type DeliveryMode = (typeof DELIVERY_MODES)[number];
+
+/**
+ * How the integrator is allowed to treat a brick's artifact (g-035, DESIGN.md §8.1).
+ *
+ * - `frozen`: the integrator ONLY accepts, extracts, checks and mounts the artifact the brick
+ *   delivered (entry point, dependency manifest, runtime resources, verifiable provenance). It
+ *   never runs the brick's source build — a brick that ships a committed `dist/` is consumed
+ *   as-is.
+ * - `recompilable`: the integrator may rebuild the brick from its own committed sources in a
+ *   closed build tree (lockfile / declared-version packages / explicitly provided upstream
+ *   artifacts). The build must not reach outside the brick (no `../`, no absolute path, no
+ *   upward scan, no sibling checkout).
+ *
+ * Back-compat: when `delivery.build` is omitted the effective policy is inferred from the
+ * existing fields — a `dist-extract` brick with a `build_cmd` is `recompilable` (the historical
+ * behaviour), everything else is `frozen`.
+ */
+export const DELIVERY_BUILD_POLICIES = ['frozen', 'recompilable'] as const;
+export type DeliveryBuildPolicy = (typeof DELIVERY_BUILD_POLICIES)[number];
 
 export const BRICK_SOURCE_REGISTRIES = [
   'local-registry',
@@ -102,7 +122,9 @@ export type DiagnosticCode =
   | 'DEPRECATED_CONTRACT_REFERENCE'
   | 'CONTRACT_PROVIDER_MISMATCH'
   | 'CONTRACT_VERSION_MISMATCH'
-  | 'DEPENDENCY_CYCLE';
+  | 'DEPENDENCY_CYCLE'
+  | 'CROSS_BUILD_DEPENDENCY'
+  | 'DELIVERY_POLICY_CONFLICT';
 
 export interface ValidationDiagnostic {
   readonly code: DiagnosticCode;
@@ -140,11 +162,61 @@ export interface BrickSource {
   readonly payload_sha256?: string;
 }
 
+/**
+ * One suspicious token found in a delivery's build surface (g-035).
+ *
+ * `rule` names which cross-building rule the token breaks; `where` is the field or the file inside
+ * the brick (relative, POSIX) it was found in, so the diagnostic can point at a concrete fix.
+ */
+export interface CrossBuildFinding {
+  /** Rule id: `parent-traversal`, `absolute-path`, `upward-scan`, `home-tmp-path`, `command-substitution`. */
+  readonly rule: string;
+  /** Field or brick-relative file the token was found in (`delivery.build_cmd`, `build.mjs` …). */
+  readonly where: string;
+  /** The offending token, trimmed for display. */
+  readonly token: string;
+  /** One-line explanation of why this makes the build non-portable. */
+  readonly why: string;
+  /** Actionable fix for the brick author. */
+  readonly fix: string;
+}
+
 export interface BrickDelivery {
   readonly mode: DeliveryMode;
   readonly build_cmd?: string;
   readonly extract_from?: string;
   readonly mount_to?: string;
+  /**
+   * 交付语义（g-035）: `frozen` = 组装方只接受/解包/检查/挂载，不执行 Brick 源码构建；
+   * `recompilable` = 允许在封闭构建环境里重编译（`build_cmd` 只能读本砖已提交的源码与
+   * 声明依赖）。缺省时按 backward-compatible 推断（见 {@link effectiveDeliveryBuild}）。
+   */
+  readonly build?: DeliveryBuildPolicy;
+}
+
+/**
+ * Effective delivery semantics of a brick. Backward compatible: a hand-written blueprint that only
+ * has `delivery.mode` + `delivery.build_cmd` keeps its historical meaning — `dist-extract` with a
+ * `build_cmd` is `recompilable`; everything else is `frozen` (consumer never runs a build).
+ */
+export function effectiveDeliveryBuild(
+  delivery: BrickDelivery | undefined,
+): DeliveryBuildPolicy {
+  if (delivery === undefined) return 'frozen';
+  if (delivery.build !== undefined) return delivery.build;
+  return delivery.mode === 'dist-extract' && delivery.build_cmd !== undefined && delivery.build_cmd.length > 0
+    ? 'recompilable'
+    : 'frozen';
+}
+
+/** Whether the integrator is allowed to run this brick's source build during integration. */
+export function deliveryAllowsBuild(delivery: BrickDelivery | undefined): boolean {
+  return (
+    delivery !== undefined &&
+    effectiveDeliveryBuild(delivery) === 'recompilable' &&
+    delivery.build_cmd !== undefined &&
+    delivery.build_cmd.length > 0
+  );
 }
 
 export interface Brick {
@@ -244,6 +316,7 @@ export interface ParsedBlueprintModel {
 const BRICK_KIND_SET: ReadonlySet<string> = new Set(BRICK_KINDS);
 const BRICK_STATUS_SET: ReadonlySet<string> = new Set(BRICK_STATUSES);
 const DELIVERY_MODE_SET: ReadonlySet<string> = new Set(DELIVERY_MODES);
+const DELIVERY_BUILD_POLICY_SET: ReadonlySet<string> = new Set(DELIVERY_BUILD_POLICIES);
 const BRICK_SOURCE_REGISTRY_SET: ReadonlySet<string> = new Set(BRICK_SOURCE_REGISTRIES);
 const SIBLING_KIND_SET: ReadonlySet<string> = new Set(SIBLING_KINDS);
 const SIBLING_PROTOCOL_SET: ReadonlySet<string> = new Set(SIBLING_PROTOCOLS);
@@ -1005,13 +1078,78 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
               diagnostics,
             );
           }
+          // g-035: `delivery.build` names the delivery semantics explicitly. Omitted ⇒ inferred from
+          // `mode`/`build_cmd` (backward compatible; see `effectiveDeliveryBuild`).
+          let buildPolicy: DeliveryBuildPolicy | undefined;
+          const rawBuild = rawDelivery['build'];
+          if (rawBuild !== undefined) {
+            if (typeof rawBuild !== 'string') {
+              addError(
+                diagnostics,
+                'INVALID_FIELD_TYPE',
+                `${itemPath}.delivery.build`,
+                'Field "build" must be a string ("frozen" or "recompilable").',
+              );
+            } else if (!DELIVERY_BUILD_POLICY_SET.has(rawBuild)) {
+              addError(
+                diagnostics,
+                'INVALID_ENUM_VALUE',
+                `${itemPath}.delivery.build`,
+                `Invalid delivery.build "${rawBuild}"; expected one of: ${DELIVERY_BUILD_POLICIES.join(', ')}.`,
+                { actual: rawBuild, allowed: DELIVERY_BUILD_POLICIES },
+              );
+            } else {
+              buildPolicy = rawBuild as DeliveryBuildPolicy;
+            }
+          }
+          if (mode && buildPolicy === 'recompilable' && (build_cmd === undefined || build_cmd.length === 0)) {
+            addError(
+              diagnostics,
+              'DELIVERY_POLICY_CONFLICT',
+              `${itemPath}.delivery.build`,
+              `delivery.build is "recompilable" but no build_cmd is declared; the integrator has nothing ` +
+                'to rebuild with. Declare build_cmd, or switch to "frozen" and commit the built artifact.',
+              { brickId: id, build: 'recompilable' },
+            );
+          }
+          if (mode && buildPolicy === 'frozen' && build_cmd !== undefined && build_cmd.length > 0) {
+            addError(
+              diagnostics,
+              'DELIVERY_POLICY_CONFLICT',
+              `${itemPath}.delivery.build_cmd`,
+              `delivery.build is "frozen" but a build_cmd is declared: the integrator would never run it, ` +
+                'so the artifact it points at may not exist. Remove build_cmd (commit the artifact) or ' +
+                'switch to delivery.build: "recompilable".',
+              { brickId: id, build: 'frozen', build_cmd },
+            );
+          }
           if (mode) {
             delivery = {
               mode,
               ...(build_cmd !== undefined ? { build_cmd } : {}),
               ...(extract_from !== undefined ? { extract_from } : {}),
               ...(mount_to !== undefined ? { mount_to } : {}),
+              ...(buildPolicy !== undefined ? { build: buildPolicy } : {}),
             };
+            // g-035: a recompilable delivery must not reach into the parent building. Reported as a
+            // WARNING here (pure validation, no filesystem access): the blueprint stays loadable so
+            // `brick_integrate` can refuse with a structured CROSS_BUILD_DEPENDENCY (and
+            // `brick_validate` surfaces the same finding through its warnings). The build scripts
+            // themselves are inspected by the integration gate, where the brick tree exists.
+            if (effectiveDeliveryBuild(delivery) === 'recompilable') {
+              const findings = inspectDeliveryBuildCommandFor(delivery);
+              for (const finding of findings) {
+                diagnostics.push({
+                  code: 'CROSS_BUILD_DEPENDENCY',
+                  severity: 'warning',
+                  path: `${itemPath}.delivery.build_cmd`,
+                  message:
+                    `brick "${id ?? itemPath}": delivery.build_cmd contains "${finding.token}" (${finding.rule}) — ${finding.why} ` +
+                    `Fix: ${finding.fix}`,
+                  details: { brickId: id, rule: finding.rule, where: finding.where, token: finding.token, fix: finding.fix },
+                });
+              }
+            }
           }
         }
       }
@@ -1458,8 +1596,12 @@ export function parseAndValidateModel(input: unknown): ParsedBlueprintModel {
     }
   }
 
+  // g-035: an advisory warning (e.g. a recompilable build_cmd that reaches into the parent
+  // building) must not block the model: the blueprint is still built so `brick_integrate` can
+  // refuse with a structured CROSS_BUILD_DEPENDENCY and `brick_validate` can surface warnings.
+  const errorCount = diagnostics.reduce((n, d) => n + (d.severity === 'error' ? 1 : 0), 0);
   const blueprint: Blueprint | undefined =
-    diagnostics.length === 0 && structure !== null && revision !== null
+    errorCount === 0 && structure !== null && revision !== null
       ? {
           schema_version: SUPPORTED_SCHEMA_VERSION,
           revision,
