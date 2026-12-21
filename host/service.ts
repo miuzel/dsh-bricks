@@ -179,6 +179,265 @@ export interface InspectedReport {
   readonly consumed_by_seq: number | null;
 }
 
+/**
+ * The explicit, testable signal that this brick project **has dsh-graph enabled and the Brick
+ * Master has claimed itself as supervisor** (g-033; 负责人裁决 2026-12-21):
+ *
+ * > 简单起见，先设计成 brick master 如启用了 dsh-graph 并 claim 成主管，则让子工作区内主管都
+ * > claim 主管。
+ *
+ * So the signal is the **main workspace's** Graph supervision claim, never the
+ * `auto_init_dsh_graph` config knob (a stale, unused flag) and never "a `.dsh-graph/` directory
+ * exists" (any tool may have created one):
+ *
+ * - `claimed`: `project.yaml → supervisor.session` equals the repo's bound `master_session_id`
+ *   (bindings.json) — the Master claimed Graph supervision;
+ * - `unclaimed`: Graph is enabled there (`.dsh-graph/` with `events.jsonl` or `project.yaml`, i.e. an
+ *   initialised graph project) but the Master has not claimed it;
+ * - `absent`: no graph project at the master repo root (`events.jsonl`/`project.yaml` absent).
+ *
+ * Children follow the parent: only `claimed` turns the fixed start-up sequence on.
+ */
+export type MasterGraphSignal = 'claimed' | 'unclaimed' | 'absent';
+
+/** The Master-side (main repo root) dsh-graph state (g-033). */
+export interface MasterGraphStatus {
+  /** `.dsh-graph/` exists at the brick master repo root. */
+  readonly graph_dir_present: boolean;
+  /** An initialised graph project is present (`events.jsonl` or `project.yaml` under `.dsh-graph/`). */
+  readonly graph_project_present: boolean;
+  /** `project.yaml → supervisor.session` in the main workspace's graph, or `null`. */
+  readonly supervisor_session: string | null;
+  /** The repo's bound Brick Master session (`bindings.json`), or `null`. */
+  readonly master_session: string | null;
+  /** The signal children follow. */
+  readonly signal: MasterGraphSignal;
+  /**
+   * Has a `supervisor.claimed` event been recorded for the current supervisor session? Informational
+   * only (the state file is the truth); dsh-graph emits `{ details: { supervisor_session } }`.
+   */
+  readonly supervisor_claimed_event: boolean;
+  /** A short human-readable reason for the signal (diagnostics / prompts). */
+  readonly reason: string;
+}
+
+/** One brick's dsh-graph supervision status (g-033). */
+export interface GraphSupervisionStatus {
+  readonly brickId: string;
+  /**
+   * Does this brick require dsh-graph supervision? True iff the **Master** has claimed Graph
+   * supervision in the main workspace (`MasterGraphStatus.signal === 'claimed'`).
+   */
+  readonly required: boolean;
+  /** The main workspace's graph signal at the moment of reading. */
+  readonly master_signal: MasterGraphSignal;
+  /** Does the brick workspace carry a `.dsh-graph/` directory? (Informational, never authorising.) */
+  readonly graph_dir_present: boolean;
+  /** `project.yaml → supervisor.session` in the brick workspace's graph, or `null`. */
+  readonly supervisor_session: string | null;
+  /** The session dsh-bricks bound to this brick, or `null` before bind. */
+  readonly bound_session: string | null;
+  /**
+   * `not-required` | `claimed` (brick's supervisor.session === bound session) |
+   * `binding-inconsistent` (supervisor.session names another session; dsh-bricks never writes
+   * project.yaml itself) | `unclaimed` (required by the master signal, but no claim yet).
+   */
+  readonly state: 'not-required' | 'claimed' | 'unclaimed' | 'binding-inconsistent';
+  /**
+   * A visible warning when a brick requires Graph but the formal handoff is incomplete: unclaimed,
+   * an inconsistent session identity, or a ready report that must not be read as Graph delivery.
+   */
+  readonly warning: string | null;
+  /**
+   * True when the brick's blueprint status is `ready` while Graph supervision is required and not
+   * (yet) formally claimed — a Brick `ready` receipt is **not** Graph acceptance/delivery.
+   */
+  readonly ready_without_claim: boolean;
+}
+
+/**
+ * Fold the dsh-graph handoff facts for one brick into a projection (g-033).
+ *
+ * Pure on purpose: the same judgement is rendered in the Master's situation prompt, returned by
+ * `brick_inspect_brick`, and attached to `brick_report_brick` receipts — one implementation, no
+ * second softer opinion.
+ *
+ * The requirement comes from the **master signal** (`masterSignal === 'claimed'`), confirming the
+ * direction: "如启用了 dsh-graph 并 claim 成主管，则让子工作区内主管都 claim 主管". When the master
+ * has not claimed, the status is informational (`state: 'not-required'`) and a child
+ * `supervisor.session` that names another session is still reported as `binding-inconsistent`:
+ * dsh-bricks never writes `project.yaml` itself, and a foreign supervisor is worth seeing.
+ */
+export function computeGraphSupervisionStatus(input: {
+  readonly brickId: string;
+  readonly masterSignal: MasterGraphSignal;
+  readonly graphDiscovered: boolean;
+  readonly graphDirPresent: boolean;
+  readonly supervisorSession: string | null;
+  readonly boundSession: string | null;
+  readonly brickStatus: string;
+}): GraphSupervisionStatus {
+  const { brickId, masterSignal, graphDiscovered, graphDirPresent, supervisorSession, boundSession, brickStatus } = input;
+  const required = masterSignal === 'claimed';
+  const ready = brickStatus === 'ready';
+  // A Brick `ready` that coincides with Graph supervision required but not claimed **by the bound
+  // session**: no supervisor.session at all, or one naming another session (both are "not claimed
+  // by the bound supervisor" — the handoff is incomplete either way).
+  const ready_without_claim = required && ready && supervisorSession !== boundSession;
+
+  let state: GraphSupervisionStatus['state'];
+  let warning: string | null = null;
+  if (supervisorSession !== null && supervisorSession === boundSession) {
+    state = 'claimed';
+  } else if (supervisorSession !== null) {
+    state = 'binding-inconsistent';
+  } else if (!required) {
+    state = 'not-required';
+  } else {
+    state = 'unclaimed';
+  }
+
+  if (state === 'binding-inconsistent') {
+    warning =
+      `dsh-graph supervisor.session=「${supervisorSession}」与 dsh-bricks 绑定会话「${boundSession ?? '(无)'}」不一致` +
+      `：正式 Graph 主管身份未建立（Brick ${ready ? 'ready' : brickStatus} 不代表 Graph 交付/验收完成）。`;
+  } else if (state === 'unclaimed') {
+    warning =
+      '主工作区 Brick Master 已启用 dsh-graph 并 claim 为主管，但本砖块尚未完成正式接管：' +
+      `未发现 supervisor.session（绑定会话「${boundSession ?? '(无)'}」）。` +
+      '请由该绑定会话加载 dsh-graph-supervisor 技能并调用 graph_claim_supervisor' +
+      (graphDiscovered ? '；Brick ready 不代表 Graph 交付/验收完成。' : '（本砖块尚无 .dsh-graph/ 目录，须先在砖块工作区初始化 graph 项目）；Brick ready 不代表 Graph 交付/验收完成。');
+  } else if (state === 'claimed' && !graphDiscovered) {
+    warning = 'supervisor.session 已指向绑定会话，但未发现 .dsh-graph/ 目录：请确认 Graph 已初始化。';
+  }
+
+  return {
+    brickId,
+    required,
+    master_signal: masterSignal,
+    graph_dir_present: graphDirPresent,
+    supervisor_session: supervisorSession,
+    bound_session: boundSession,
+    state,
+    warning,
+    ready_without_claim,
+  };
+}
+
+/**
+ * Compute the **Master-side** dsh-graph state of one brick master repo (g-033).
+ *
+ * The graph project lives at the repo root's `.dsh-graph/` (dsh-graph's `DEFAULT_GRAPH_DIR_NAME`,
+ * `events.jsonl` + `project.yaml`); the Master's own graph root is that directory — the same
+ * convention `host/workspaces.ts` already notes ("aligned with `.dsh-graph/`").
+ *
+ * The claim facts are dsh-graph's own on-disk truth: `supervisor.session` in `project.yaml` is the
+ * latest-wins state, and `supervisor.claimed` in `events.jsonl` is the audit record (`claimSupervisor`
+ * appends it with `{ details: { supervisor_session } }`). The state file decides; the event is
+ * informational.
+ */
+export function readMasterGraphStatus(input: {
+  readonly rootDir: string;
+  readonly masterSession: string | null;
+  /** Optional override for the graph directory name (dsh-graph allows a per-workspace name). */
+  readonly graphDirName?: string | undefined;
+}): MasterGraphStatus {
+  const graphDir = join(input.rootDir, input.graphDirName ?? '.dsh-graph');
+  const graphDirPresent = existsSync(graphDir);
+  const projectFile = join(graphDir, 'project.yaml');
+  const eventsFile = join(graphDir, 'events.jsonl');
+  const graphProjectPresent = graphDirPresent && (existsSync(projectFile) || existsSync(eventsFile));
+  const supervisorSession = readGraphSupervisorSession(graphDir);
+  const masterSession = input.masterSession;
+  const claimedEvent = findSupervisorClaimedEvent(eventsFile, supervisorSession);
+
+  let signal: MasterGraphSignal;
+  let reason: string;
+  if (supervisorSession !== null && masterSession !== null && supervisorSession === masterSession) {
+    signal = 'claimed';
+    reason = `master session ${masterSession} is supervisor.session of ${graphDir}/project.yaml`;
+  } else if (graphProjectPresent) {
+    signal = 'unclaimed';
+    reason =
+      supervisorSession === null
+        ? `${graphDir} is a graph project but no supervisor.session is set`
+        : `${graphDir} supervisor.session=${supervisorSession} is not the master session ${masterSession ?? '(none)'}`;
+  } else if (supervisorSession !== null) {
+    // A project.yaml naming a supervisor but no events.jsonl: still not the master's claim.
+    signal = 'unclaimed';
+    reason = `${graphDir} supervisor.session=${supervisorSession} is not the master session ${masterSession ?? '(none)'}`;
+  } else {
+    signal = 'absent';
+    reason = `no dsh-graph project at ${graphDir}`;
+  }
+
+  return {
+    graph_dir_present: graphDirPresent,
+    graph_project_present: graphProjectPresent,
+    supervisor_session: supervisorSession,
+    master_session: masterSession,
+    signal,
+    supervisor_claimed_event: claimedEvent,
+    reason,
+  };
+}
+
+/**
+ * Does `events.jsonl` record a `supervisor.claimed` for the given session (dsh-graph
+ * `writeSupervisorSession` → `{ event: "supervisor.claimed", details: { supervisor_session } }`)?
+ *
+ * Line-wise scan: the event log belongs to dsh-graph, may be large, and one boolean is all that is
+ * needed. A malformed line is skipped (never throws); a missing file answers `false`.
+ */
+export function findSupervisorClaimedEvent(eventsFile: string, sessionId: string | null): boolean {
+  if (sessionId === null) return false;
+  try {
+    if (!existsSync(eventsFile)) return false;
+    const lines = readFileSync(eventsFile, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      if (!line.includes('supervisor.claimed')) continue;
+      try {
+        const parsed = JSON.parse(line) as { event?: unknown; details?: { supervisor_session?: unknown } };
+        if (parsed.event === 'supervisor.claimed' && parsed.details?.supervisor_session === sessionId) return true;
+      } catch {
+        // A corrupt line cannot prove a claim.
+      }
+    }
+  } catch {
+    // An unreadable event log is "no claim evidence", never a crash.
+  }
+  return false;
+}
+
+/**
+ * Read `project.yaml → supervisor.session` the way dsh-graph defines it (`readSupervisorSession`:
+ * a top-level `supervisor:` block with an indented `session:` scalar).
+ *
+ * Deliberately a narrow line-reading parser (not a general YAML parse): the file belongs to
+ * dsh-graph and may carry comments and keys this plugin has no business understanding; all that is
+ * needed is the one scalar. Returns `null` for missing/unreadable/unconfigured.
+ */
+export function readGraphSupervisorSession(graphDir: string): string | null {
+  try {
+    const file = join(graphDir, 'project.yaml');
+    if (!existsSync(file)) return null;
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    const start = lines.findIndex((line) => /^supervisor:\s*(#.*)?$/.test(line));
+    if (start < 0) return null;
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (!/^[ \t]/.test(line)) break;
+      const match = /^[ \t]+session:\s*(.*?)\s*(#.*)?$/.exec(line);
+      if (match === null) continue;
+      const value = (match[1] ?? '').trim().replace(/^["']|["']$/g, '');
+      return value.length > 0 && value !== 'null' && value !== '~' ? value : null;
+    }
+  } catch {
+    // An unreadable graph directory is reported as "no supervisor session", never a crash.
+  }
+  return null;
+}
+
 /** Structural snapshot handed to the Master's dynamic situational prompt (DESIGN.md §4.2.1). */
 export interface BlueprintSituation {
   readonly initialized: boolean;
@@ -186,6 +445,10 @@ export interface BlueprintSituation {
   readonly revision: number;
   readonly editMode: string;
   readonly writeGuardEnabled: boolean;
+  /** g-033: is dsh-graph supervision required for this project (Master claimed Graph)? */
+  readonly graphRequired: boolean;
+  /** g-033: the main workspace's dsh-graph claim signal (`MasterGraphStatus`). */
+  readonly masterGraph: MasterGraphStatus;
   readonly layers: readonly { readonly id: string; readonly level: number; readonly title: string }[];
   readonly bricks: readonly {
     readonly id: string;
@@ -195,6 +458,8 @@ export interface BlueprintSituation {
     readonly supervisorSessionId: string | null;
     readonly workspaceId: string | null;
     readonly activity: SupervisorActivity['state'] | null;
+    /** g-033: dsh-graph supervision status (per brick). */
+    readonly graph: GraphSupervisionStatus;
   }[];
   readonly siblings: readonly { readonly id: string; readonly title: string; readonly mock: string | null }[];
   readonly contracts: readonly {
@@ -241,6 +506,14 @@ export interface SupervisorContractContext {
   }[];
   /** Internal upstream brick ids this brick consumes contracts from (for "who owns the interface"). */
   readonly upstreamBrickIds: readonly string[];
+  /**
+   * g-033: the main workspace's dsh-graph claim signal. `claimed` (the Brick Master claimed Graph
+   * supervision) turns the fixed start-up sequence on in the supervisor prompt and directive; any
+   * other value keeps Graph optional.
+   */
+  readonly masterGraphSignal: MasterGraphSignal;
+  /** g-033: does the brick's own workspace carry a `.dsh-graph/` directory? */
+  readonly brickGraphDirPresent: boolean;
 }
 
 /** Options accepted by the orchestrator-facing mutators (never by the raw engine). */
@@ -484,8 +757,18 @@ export class BricksService {
      * `null` for a project in the new layout (`.dsh-bricks/`), so the UI can prompt the human.
      */
     readonly legacyLayout: LegacyMigrationPlan | null;
+    /**
+     * g-033: dsh-graph handoff projection for the view — the Master-side signal and each brick's
+     * supervision status (with a visible warning when a required handoff is missing). Read-only and
+     * additive; the UI shows "not claimed" instead of presenting Brick `ready` as Graph delivery.
+     */
+    readonly graph: {
+      readonly master: MasterGraphStatus;
+      readonly bricks: Readonly<Record<string, GraphSupervisionStatus>>;
+    };
   } {
     if (!this.initialized) {
+      const master = readMasterGraphStatus({ rootDir: this.rootDir, masterSession: null });
       return {
         initialized: false,
         rootDir: this.rootDir,
@@ -498,15 +781,18 @@ export class BricksService {
         activity: [],
         contractDrift: {},
         legacyLayout: this.legacyLayoutPlan(),
+        graph: { master, bricks: {} },
       };
     }
     const blueprint = this.readBlueprint();
+    const masterGraph = this.getMasterGraphStatus();
+    const bindings = this.readBindings();
     return {
       initialized: true,
       rootDir: this.rootDir,
       blueprint,
       config: this.readConfig(),
-      bindings: this.readBindings(),
+      bindings,
       proposals: listProposals(this.rootDir),
       pendingApprovals: [...this.pendingApprovals.values()],
       pendingQuestions: [...this.pendingQuestions.values()],
@@ -515,12 +801,19 @@ export class BricksService {
         blueprint.contracts.map((contract) => [contract.id, specDrifted(this.rootDir, contract)]),
       ),
       legacyLayout: null,
+      graph: {
+        master: masterGraph,
+        bricks: Object.fromEntries(
+          blueprint.bricks.map((brick) => [brick.id, this.graphStatusFor(brick, masterGraph, bindings)] as const),
+        ),
+      },
     };
   }
 
   /** Compact situational summary for the Master's per-step system-prompt injection. */
   getSituation(): BlueprintSituation {
     if (!this.initialized) {
+      const masterGraph = readMasterGraphStatus({ rootDir: this.rootDir, masterSession: null });
       return {
         initialized: false,
         structureId: null,
@@ -528,6 +821,8 @@ export class BricksService {
         editMode: 'unknown',
         // g-032: an uninitialized repo has no config file yet; a new project's default is `off`.
         writeGuardEnabled: false,
+        graphRequired: false,
+        masterGraph,
         layers: [],
         bricks: [],
         siblings: [],
@@ -541,6 +836,8 @@ export class BricksService {
     const config = this.readConfig();
     const bindings = this.readBindings();
     const proposals = listProposals(this.rootDir);
+    const masterGraph = this.getMasterGraphStatus();
+    const graphRequired = masterGraph.signal === 'claimed';
 
     const contracts = blueprint.contracts.map((contract) => ({
       id: contract.id,
@@ -555,6 +852,8 @@ export class BricksService {
       revision: blueprint.revision,
       editMode: config.edit_mode,
       writeGuardEnabled: config.write_guard.enabled,
+      graphRequired,
+      masterGraph,
       layers: blueprint.layers.map((l) => ({ id: l.id, level: l.level, title: l.title })),
       bricks: blueprint.bricks.map((brick) => ({
         id: brick.id,
@@ -564,6 +863,7 @@ export class BricksService {
         supervisorSessionId: bindings.bricks[brick.id]?.supervisor_session_id ?? null,
         workspaceId: bindings.bricks[brick.id]?.workspace_id ?? null,
         activity: this.activity.get(bindings.bricks[brick.id]?.supervisor_session_id ?? '')?.state ?? null,
+        graph: this.graphStatusFor(brick, masterGraph, bindings),
       })),
       siblings: blueprint.siblings.map((s) => ({ id: s.id, title: s.title, mock: s.mock?.path ?? null })),
       contracts,
@@ -571,6 +871,63 @@ export class BricksService {
       pendingApprovals: [...this.pendingApprovals.values()],
       pendingQuestions: [...this.pendingQuestions.values()],
     };
+  }
+
+  /**
+   * The **Master-side** dsh-graph status of this repo (g-033): is `.dsh-graph/` a graph project at
+   * the repo root, who does its `project.yaml` name as `supervisor.session`, and does that equal
+   * this repo's bound Brick Master session (`bindings.json → master_session_id`)?
+   *
+   * This is the signal children follow: `claimed` ⇒ brick supervisors must claim too.
+   */
+  getMasterGraphStatus(): MasterGraphStatus {
+    let masterSession: string | null = null;
+    try {
+      masterSession = this.readBindings().master_session_id;
+    } catch {
+      masterSession = null;
+    }
+    return readMasterGraphStatus({ rootDir: this.rootDir, masterSession });
+  }
+
+  /**
+   * dsh-graph supervision status for one brick (g-033): pure read over the brick's workspace.
+   *
+   * The Graph directory is the brick's **canonical** workspace (`brickDirectoryOf`, honouring
+   * `brick.path`) — the same workspace the supervisor session's cwd is. `project.yaml` is read, never
+   * written: dsh-bricks is a read-only neighbour of dsh-graph (DESIGN.md §3 #6).
+   */
+  private graphStatusFor(
+    brick: Brick,
+    masterGraph: MasterGraphStatus,
+    bindings: BindingsFile = this.readBindings(),
+  ): GraphSupervisionStatus {
+    const brickDir = brickDirectoryOf(this.rootDir, brick);
+    const graphDir = join(brickDir, '.dsh-graph');
+    const graphDirPresent = existsSync(graphDir);
+    const graphDiscovered = graphDirPresent || existsSync(join(graphDir, 'project.yaml'));
+    const supervisorSession = readGraphSupervisorSession(graphDir);
+    const boundSession = bindings.bricks[brick.id]?.supervisor_session_id ?? null;
+    return computeGraphSupervisionStatus({
+      brickId: brick.id,
+      masterSignal: masterGraph.signal,
+      graphDiscovered,
+      graphDirPresent,
+      supervisorSession,
+      boundSession,
+      brickStatus: brick.status,
+    });
+  }
+
+  /**
+   * Public facade of {@link graphStatusFor} for callers that already hold the brick (the orchestrator
+   * renders the start-up sequence and the report tool's handoff note from the same judgement).
+   */
+  getGraphSupervisionStatus(brickId: string): GraphSupervisionStatus {
+    const blueprint = this.readBlueprint();
+    const brick = blueprint.bricks.find((b) => b.id === brickId);
+    if (!brick) throw new BricksError('INVALID_INPUT', `Unknown brick "${brickId}".`, { brickId });
+    return this.graphStatusFor(brick, this.getMasterGraphStatus());
   }
 
   // -- initialization -------------------------------------------------------
@@ -922,11 +1279,18 @@ export class BricksService {
     readonly unconsumed_reports: readonly InspectedReport[];
     /** g-029: seqs of the unconsumed reports this call marked consumed (empty unless consuming). */
     readonly consumed_reports: readonly number[];
+    /**
+     * g-033: dsh-graph supervision status — whether the project requires Graph, whether the formal
+     * handoff (`supervisor.session === bound session`) is in place, and a visible warning when a
+     * required handoff is missing. A Brick `ready` receipt is **not** Graph acceptance.
+     */
+    readonly graph: GraphSupervisionStatus;
   } {
     const blueprint = this.readBlueprint();
     const brick = blueprint.bricks.find((b) => b.id === brickId);
     if (!brick) throw new BricksError('INVALID_INPUT', `Unknown brick "${brickId}".`, { brickId });
     const binding = this.readBinding(brickId);
+    const graph = this.graphStatusFor(brick, this.getMasterGraphStatus());
     let git: unknown = null;
     try {
       git = diagnoseBrickRepo(this.rootDir, brick);
@@ -980,6 +1344,7 @@ export class BricksService {
       // After a consuming call they are marked consumed in `reports` (and listed in `consumed_reports`).
       unconsumed_reports: unconsumedBefore.map(toInspectedReport),
       consumed_reports: consumedReports,
+      graph,
     };
   }
 
@@ -1270,7 +1635,7 @@ export class BricksService {
     readonly selfCheck: string | null;
     readonly sessionId: string | null;
     readonly directiveId?: string | null;
-  }): { readonly seq: number; readonly event: ReportedReceipt } {
+  }): { readonly seq: number; readonly event: ReportedReceipt; readonly graph?: GraphSupervisionStatus } {
     const actor: Actor = input.sessionId !== null ? { kind: 'supervisor', session_id: input.sessionId } : { kind: 'supervisor' };
     const payload: Record<string, unknown> = {
       brick_id: input.brickId,
@@ -1297,7 +1662,15 @@ export class BricksService {
       consumedBySeq: null,
     };
     this.emit('report/received', { ...payload, seq }, input.brickId);
-    return { seq, event: reported };
+    // g-033: attach the dsh-graph handoff projection so a receipt reader sees whether the formal
+    // claim exists — and never mistakes a Brick `ready` for Graph acceptance.
+    let graph: GraphSupervisionStatus | undefined;
+    try {
+      graph = this.getGraphSupervisionStatus(input.brickId);
+    } catch {
+      graph = undefined;
+    }
+    return { seq, event: reported, ...(graph !== undefined ? { graph } : {}) };
   }
 
   /**
@@ -1479,6 +1852,9 @@ export class BricksService {
           .map((e) => e.to),
       ),
     ];
+    const workspacePath = brickDirectoryOf(this.rootDir, brick);
+    const masterGraph = this.getMasterGraphStatus();
+    const brickGraphDirPresent = existsSync(join(workspacePath, '.dsh-graph'));
 
     return {
       brickId,
@@ -1486,10 +1862,12 @@ export class BricksService {
       structureId: blueprint.structure.id,
       layer: brick.layer,
       // The brick's own directory, as recorded in `brick.path` (g-013 problem 3).
-      workspacePath: brickDirectoryOf(this.rootDir, brick),
+      workspacePath,
       providedContracts: provided,
       consumedContracts: consumed,
       upstreamBrickIds,
+      masterGraphSignal: masterGraph.signal,
+      brickGraphDirPresent,
     };
   }
 

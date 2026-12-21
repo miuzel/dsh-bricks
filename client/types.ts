@@ -190,6 +190,37 @@ export interface BricksState {
    * "no drift information" rather than "no drift".
    */
   readonly contractDrift?: Readonly<Record<string, boolean>> | undefined;
+  /**
+   * g-033: dsh-graph handoff projection. Optional so an older host that does not send it still
+   * type-checks; absence means "no Graph information", never "Graph is fine".
+   */
+  readonly graph?: {
+    readonly master: {
+      readonly graph_dir_present: boolean;
+      readonly graph_project_present: boolean;
+      readonly supervisor_session: string | null;
+      readonly master_session: string | null;
+      readonly signal: 'claimed' | 'unclaimed' | 'absent';
+      readonly supervisor_claimed_event: boolean;
+      readonly reason: string;
+    };
+    readonly bricks: Readonly<
+      Record<
+        string,
+        {
+          readonly brickId: string;
+          readonly required: boolean;
+          readonly master_signal: 'claimed' | 'unclaimed' | 'absent';
+          readonly graph_dir_present: boolean;
+          readonly supervisor_session: string | null;
+          readonly bound_session: string | null;
+          readonly state: 'not-required' | 'claimed' | 'unclaimed' | 'binding-inconsistent';
+          readonly warning: string | null;
+          readonly ready_without_claim: boolean;
+        }
+      >
+    >;
+  } | undefined;
 }
 
 /** The error body every failed route returns (`host/errors.ts`). */

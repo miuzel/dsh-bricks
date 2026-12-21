@@ -34,3 +34,16 @@
 
 `ready` 不是"我觉得写完了"，而是：本砖块范围内的实现完成、本仓库已提交（给出 commit sha）、
 契约验证命令通过、且自检摘要说明你实际跑了什么。
+
+**`ready` 只说明砖块范围自检通过——它不是 dsh-graph 验收/交付完成。** 两者是两套状态：
+蓝图里的 Brick `ready` 不能证明、也不替代 dsh-graph 的目标验收/交付。
+
+## dsh-graph 主管接管（仅当主工作区 Brick Master 已启用 dsh-graph 并 claim 为 graph 主管）
+
+此时你的砖块工作区也要走**正式**接管流程：加载 `dsh-graph-supervisor` 技能 → 调用
+`graph_claim_supervisor` → 校验 `.dsh-graph/project.yaml` 的 `supervisor.session` 等于你的绑定会话 id
+→ 再用 `graph_*` 正式工具创建目标和判据。接管失败就以 `blocked` 回报并说明原因。
+
+**禁止替代路径**：不得用直接 import `dsh-graph/core/ops.js`、手写 `.dsh-graph/project.yaml`、
+伪造 `supervisor.claimed` 等事件、或改用 Timeline/其他任务树来替代上述正式流程；这些做法绕过了
+正式工具面的身份与可见性约束，使 Graph 事件与绑定会话无法互证。

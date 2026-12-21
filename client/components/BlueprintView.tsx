@@ -474,6 +474,7 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
               activity: data.activity,
               approvals: data.pendingApprovals,
               questions: data.pendingQuestions,
+              ...(data.graph === undefined ? {} : { graphBricks: data.graph.bricks }),
               order,
               selected: (selection === null ? null : { kind: selection.kind, id: selection.id }) as NodeRef | null,
               t,

@@ -223,6 +223,7 @@ export function renderSituation(
     '### Bricks (bottom-up)',
     '',
   ];
+  const graphWarnings: { brickId: string; warning: string }[] = [];
 
   const layers = [...situation.layers].sort((a, b) => a.level - b.level);
   for (const layer of layers) {
@@ -235,10 +236,40 @@ export function renderSituation(
       if (brick.status === 'blocked') tags.push('**blocked**');
       if (brick.supervisorSessionId === null) tags.push('no supervisor');
       else tags.push(brick.activity === 'working' ? 'supervisor working' : 'supervisor idle');
+      if (brick.graph.state === 'claimed') tags.push('graph supervisor claimed');
+      else if (brick.graph.state === 'unclaimed') tags.push('**graph NOT claimed**');
+      else if (brick.graph.state === 'binding-inconsistent') tags.push('**graph supervisor.session mismatch**');
+      if (brick.graph.ready_without_claim) tags.push('ready ≠ graph delivery');
+      if (brick.graph.warning !== null) graphWarnings.push({ brickId: brick.id, warning: brick.graph.warning });
       lines.push(`  - \`${brick.id}\` — ${brick.title} [${brick.status}]${tags.length > 0 ? ` (${tags.join(', ')})` : ''}`);
     }
   }
   if (situation.bricks.length === 0) lines.push('- (no bricks yet)');
+
+  if (situation.graphRequired) {
+    lines.push('', '### dsh-graph supervision (Master claimed Graph supervision)', '');
+    lines.push(
+      `Master session \`${situation.masterGraph.master_session ?? '?'}\` is \`supervisor.session\` of the main workspace's ` +
+        '.dsh-graph/project.yaml' +
+        (situation.masterGraph.supervisor_claimed_event ? ' (`supervisor.claimed` recorded).' : '.') +
+        ' Children follow the parent: each brick supervisor must ' +
+        'complete the formal handoff in its own brick workspace — load skill `dsh-graph-supervisor` → call ' +
+        '`graph_claim_supervisor` → verify `.dsh-graph/project.yaml` `supervisor.session` equals the bound session → ' +
+        'then create goals and criteria with `graph_*` tools. If the brick workspace has no `.dsh-graph/` yet, initialise ' +
+        'its graph project first (per dsh-graph). Never substitute direct imports of `dsh-graph/core/ops.js`, ' +
+        'hand-written `project.yaml`, or fabricated events. A Brick `ready` receipt is NOT Graph acceptance/delivery.',
+    );
+  } else if (situation.masterGraph.graph_project_present) {
+    lines.push('', '### dsh-graph supervision (master has not claimed)', '');
+    lines.push(
+      'A dsh-graph project exists at the main workspace but the Brick Master has not claimed Graph supervision ' +
+        '(`supervisor.session` is not the master session). Claiming is optional; children are not required to claim.',
+    );
+  }
+  if (graphWarnings.length > 0) {
+    lines.push('', '### ⚠ dsh-graph handoff warnings', '');
+    for (const item of graphWarnings) lines.push(`- \`${item.brickId}\`: ${item.warning}`);
+  }
 
   lines.push('', '### Siblings', '');
   if (situation.siblings.length === 0) lines.push('- (none — this structure has no neighbouring buildings)');

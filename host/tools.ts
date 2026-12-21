@@ -1186,6 +1186,11 @@ export function makeReportTool(
         // g-029: the durable record of this report. `report_seq` is the event's seq in
         // `events.jsonl` — the identity the Master consumes and the scanner notifies about.
         report_seq: null as number | null,
+        // g-033: a Brick `ready` receipt is NOT dsh-graph acceptance/delivery. The handoff state is
+        // attached so a reader cannot mistake the two when Graph supervision is required.
+        graph_active: false as boolean,
+        graph_warning: null as string | null,
+        handoff_note: null as string | null,
       };
       if (service !== null) {
         // One call, one `directive.reported` event. A finished project (no blueprint) cannot hold
@@ -1193,11 +1198,23 @@ export function makeReportTool(
         try {
           const recorded = service.recordReport({ brickId, kind, message, commit, selfCheck, sessionId });
           receipt.report_seq = recorded.seq;
+          // `recordReport` fills in the dsh-graph handoff projection when the brick's project
+          // requires Graph; absent (or an older stubbed service) leaves the neutral defaults.
+          const graph = recorded.graph;
+          if (graph !== undefined) {
+            receipt.graph_active = graph.state === 'claimed';
+            receipt.graph_warning = graph.warning;
+          }
         } catch (error) {
           if (error instanceof HostError && error.code === 'NOT_INITIALIZED') return receipt;
           // A corrupt log must not make the report look delivered: surface the diagnosable refusal.
           return toHostErrorBody(error);
         }
+      }
+      if (kind === 'ready') {
+        // A ready report never claims dsh-graph delivery — whatever the handoff state. The original
+        // message is left untouched; the note is a separate fact on the receipt.
+        receipt.handoff_note = 'Brick ready 只表示砖块范围自检通过，不代表 dsh-graph 验收/交付完成。';
       }
       return receipt;
     },

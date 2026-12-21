@@ -52,6 +52,10 @@ export interface LayeredCanvasProps {
   readonly activity: readonly SupervisorActivity[];
   readonly approvals: readonly PendingApproval[];
   readonly questions: readonly PendingQuestion[];
+  /** g-033: per-brick dsh-graph supervision status (optional — older hosts send none). */
+  readonly graphBricks?: Readonly<
+    Record<string, { readonly state: string; readonly warning: string | null }>
+  > | undefined;
   /** `layout.json`-shaped view order (local only). */
   readonly order?: readonly { readonly layerId: string; readonly brickIds: readonly string[] }[];
   readonly selected: NodeRef | null;
@@ -271,6 +275,7 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
             const questions = props.questions.filter((item) => item.brickId === brick.id);
             const binding = props.bindings[brick.id] ?? null;
             const activity = props.activity.find((item) => item.brickId === brick.id) ?? null;
+            const graph = props.graphBricks?.[brick.id];
             return React.createElement(BrickCard, {
               key: brick.id,
               brick,
@@ -278,6 +283,9 @@ export function LayeredCanvas(props: LayeredCanvasProps): React.ReactElement {
               activity,
               approvals,
               questions,
+              ...(graph === undefined
+                ? {}
+                : { graphState: graph.state as 'not-required' | 'claimed' | 'unclaimed' | 'binding-inconsistent', graphWarning: graph.warning }),
               selected: props.selected?.kind === 'brick' && props.selected.id === brick.id,
               dimmed: isDimmed(focus, brick.id),
               // g-021 option B: the in/out degree is on the card so connectivity survives the default
