@@ -72,8 +72,15 @@ export function HeaderBadge(props: HeaderBadgeProps): React.ReactElement | null 
         }, React.createElement(Chip, { tone: 'accent' }, t('header.proposals', { count: counts.proposals })))
       : null,
     counts.drifted > 0
-      ? React.createElement('span', { 'data-testid': 'header-drifted' },
-          React.createElement(Chip, { tone: 'warn' }, t('header.drifted', { count: counts.drifted })))
+      ? React.createElement('span', {
+          'data-testid': 'header-drifted',
+          title: t('header.driftedTooltip', { count: counts.drifted }),
+          'aria-label': t('header.driftedTooltip', { count: counts.drifted }),
+        },
+          React.createElement(Chip, {
+            tone: 'warn',
+            title: t('header.driftedTooltip', { count: counts.drifted }),
+          }, t('header.drifted', { count: counts.drifted })))
       : null,
   );
 }
