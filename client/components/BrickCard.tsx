@@ -29,6 +29,9 @@ export interface BrickCardProps {
   readonly activity: SupervisorActivity | null;
   readonly approvals: readonly PendingApproval[];
   readonly questions: readonly PendingQuestion[];
+  /** g-033: dsh-graph supervision state for this brick (optional — older hosts send none). */
+  readonly graphWarning?: string | null | undefined;
+  readonly graphState?: 'not-required' | 'claimed' | 'unclaimed' | 'binding-inconsistent' | undefined;
   readonly selected: boolean;
   readonly dimmed: boolean;
   /** In/out degree, shown on the card so connectivity survives the default "no lines" state. */
@@ -151,6 +154,19 @@ export function BrickCard(props: BrickCardProps): React.ReactElement {
         t(brick.kind === 'local' ? 'brick.kind.local' : 'brick.kind.externalPublished')),
       React.createElement(Chip, { tone: 'accent', testId: `brick-status-${brick.id}` }, t(`status.${brick.status}`)),
       React.createElement(Chip, { tone: 'neutral' }, `v${brick.version}`),
+      // g-033: a brick whose dsh-graph handoff is required but missing (or names another session)
+      // carries a visible warning — a Brick `ready` must not read as Graph delivery.
+      props.graphState === 'unclaimed' || props.graphState === 'binding-inconsistent'
+        ? React.createElement(
+            Chip,
+            {
+              tone: 'warn',
+              testId: `brick-graph-warning-${brick.id}`,
+              title: props.graphWarning ?? undefined,
+            },
+            t('brick.graphNotClaimed'),
+          )
+        : null,
     ),
     React.createElement(
       'div',

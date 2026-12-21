@@ -66,7 +66,9 @@ import type {
   AgentRegistry,
   AgentSetup,
   Context,
+  Session,
   SessionId,
+  SessionTitleService,
   ToolDefinition,
   ToolsService,
   UserMessage,
@@ -111,6 +113,15 @@ export interface BindResult {
   readonly created: boolean;
   /** The Agent preset composed into the session (resolved before creation, g-018). */
   readonly agentPreset: string;
+  /**
+   * g-033: the deterministic supervisor session title applied through the host's session-title
+   * service (`<brick title or id> · Supervisor`), and what happened to it.
+   */
+  readonly sessionTitle: {
+    readonly title: string;
+    readonly status: 'applied' | 'kept-existing' | 'unavailable' | 'failed';
+    readonly reason: string | null;
+  };
 }
 
 export interface DispatchResult {
@@ -119,6 +130,8 @@ export interface DispatchResult {
   readonly directivePath: string;
   readonly woken: boolean;
   readonly mockReminders: number;
+  /** g-033: did the directive carry the fixed dsh-graph start-up sequence? */
+  readonly graphSequence: boolean;
 }
 
 /** Dependencies the orchestrator needs; all optional except the service. */
@@ -181,6 +194,10 @@ export class Orchestrator {
   /** Live handles we created, keyed by session id (kept so a rebind can dispose the old one). */
   private readonly handles = new Map<string, AgentHandle>();
   private questionSeq = 0;
+  /** g-033: the titles this plugin has seen the host accept for supervisor sessions (one entry per
+   * session we ever named, so it cannot grow with unrelated sessions). Used to tell our own
+   * previously applied title from a human/provider title on the next bind/resume. */
+  private readonly knownTitles = new Map<string, string>();
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -501,7 +518,107 @@ export class Orchestrator {
     );
     this.service.emit('supervisor/bound', { brickId: brick.id, sessionId: String(sessionId), created }, brick.id);
 
-    return { brickId: brick.id, sessionId: String(sessionId), workspaceId, attached, created, agentPreset: preset.id };
+    // g-033: a deterministic name for a supervisor session created by a machine path (the directive
+    // message's source is `dsh-bricks-directive`, not human input, so the host's automatic titling
+    // never runs). Applied through the host's formal session-title service, after the session
+    // exists; a profile without that service degrades to `unavailable` instead of failing the bind.
+    const sessionTitle = this.applySupervisorTitle(brick.id, brick.title, sessionId);
+
+    return {
+      brickId: brick.id,
+      sessionId: String(sessionId),
+      workspaceId,
+      attached,
+      created,
+      agentPreset: preset.id,
+      sessionTitle,
+    };
+  }
+
+  /**
+   * Give a supervisor session its deterministic title through `ctx.sessionTitle.rename`, without
+   * ever stomping a title a human set (g-033).
+   *
+   * **Policy.** The planned title is `<brick title or brick id> · Supervisor`. It is applied only
+   * when the session's current title is:
+   *
+   * - absent (`get()` returns nothing) — a fresh machine-path session that the host never titled;
+   * - blank / a placeholder such as "Untitled" / "未命名" — a machine-path session the host shows as
+   *   untitled;
+   * - already exactly the planned title — an idempotent re-bind, nothing to change;
+   * - a title this plugin previously applied for this session — its own name, refreshed after a
+   *   brick retitle.
+   *
+   * Anything else is a human (or provider) title and is **kept**: an existing live session renamed by
+   * the user, a resumed session with a pinned `user` title canary, a provider-generated title with
+   * its own text. A title whose `source.kind === 'user'` is never overwritten unless it is blank,
+   * untitled-looking, or exactly the name this plugin set (the host marks BOTH a human rename and
+   * this plugin's `rename()` call as `user`, so the text and our own record are what tell them
+   * apart).
+   *
+   * The planned title is a pure function of the brick, so a resumed session re-checks it after the
+   * host restores the Agent (`agent/created`): a session with no title gets one; a session with a
+   * human title keeps it.
+   */
+  private applySupervisorTitle(brickId: string, brickTitle: string, sessionId: SessionId): BindResult['sessionTitle'] {
+    const title = plannedSupervisorTitle(brickId, brickTitle);
+    const service = this.sessionTitleService();
+    if (service === null) {
+      this.deps.log?.(
+        `supervisor title not applied for ${String(sessionId)}: this DSH profile exposes no sessionTitle service`,
+      );
+      return { title, status: 'unavailable', reason: 'session_title_service_missing' };
+    }
+    const session = this.sessionOf(sessionId);
+    if (session === null) {
+      this.deps.log?.(`supervisor title not applied for ${String(sessionId)}: no live Session object reachable`);
+      return { title, status: 'unavailable', reason: 'live_session_unavailable' };
+    }
+    let current: { readonly title: string; readonly source?: { readonly kind: string } } | undefined;
+    try {
+      current = typeof service.get === 'function' ? service.get(session) : undefined;
+    } catch {
+      // A `get` failure must not prevent the rename attempt; the rename itself is the guarded step.
+      current = undefined;
+    }
+    const existingTitle = current?.title ?? null;
+    const key = String(sessionId);
+    const recorded = this.knownTitles.get(key) ?? null;
+    // `recorded` is the title the host accepted from this plugin for this session. A title that is
+    // neither recorded nor missing/placeholder is a human/provider title and is never replaced.
+    if (existingTitle !== null && !shouldReplaceSupervisorTitle(existingTitle, current?.source?.kind, recorded, title)) {
+      return { title, status: 'kept-existing', reason: existingTitle === title ? 'already_named' : 'user_title_kept' };
+    }
+    if (existingTitle === title) {
+      this.knownTitles.set(key, existingTitle);
+      return { title, status: 'kept-existing', reason: 'already_named' };
+    }
+    try {
+      service.rename(session, title);
+      this.knownTitles.set(key, title);
+      return { title, status: 'applied', reason: null };
+    } catch (error) {
+      // A title is never worth failing a bind: the session exists, the binding is written.
+      this.deps.log?.(
+        `supervisor title rename failed for ${String(sessionId)}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { title, status: 'failed', reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** `ctx.sessionTitle` (read live through `ctx.get`, like every optional host service). */
+  private sessionTitleService(): SessionTitleService | null {
+    const service = this.deps.ctx.get('sessionTitle') as SessionTitleService | undefined;
+    return service !== undefined && service !== null && typeof service.rename === 'function' ? service : null;
+  }
+
+  /** The live `Session` object for a supervisor session, or `null` when none is reachable. */
+  private sessionOf(sessionId: SessionId): Session | null {
+    const live = this.resolveAgent(String(sessionId));
+    const session = live?.session ?? null;
+    if (session !== null && session !== undefined) return session;
+    const handle = this.handles.get(String(sessionId));
+    return handle?.agent.session ?? null;
   }
 
   /**
@@ -549,6 +666,32 @@ export class Orchestrator {
         `supervisor surface restore failed for session ${identity}: ${error instanceof Error ? error.message : String(error)}`,
       );
       return false;
+    }
+  }
+
+  /**
+   * g-033: ensure a restored supervisor session shows its deterministic title — without ever
+   * overriding a title a human set.
+   *
+   * The host restores Agents through its own setup (`agent/created`), which does not know about the
+   * plugin's title. A session restored from before naming existed gets the deterministic name now;
+   * a session with a human title (or a provider title) keeps it. Same policy as {@link bindSupervisor}.
+   */
+  ensureSupervisorTitle(agent: AgentLike, brickId?: string, sessionId?: string): BindResult['sessionTitle'] | null {
+    try {
+      const identity = sessionId ?? String(agent.session?.id ?? agent.id ?? '');
+      if (identity.length === 0) return null;
+      let resolved = brickId ?? null;
+      if (resolved === null) resolved = this.service.brickForSupervisorSession(identity);
+      if (resolved === null) return null;
+      const brick = this.service.readBlueprint().bricks.find((b) => b.id === resolved);
+      if (brick === undefined) return null;
+      return this.applySupervisorTitle(brick.id, brick.title, identity as SessionId);
+    } catch (error) {
+      this.deps.log?.(
+        `supervisor title restore failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
     }
   }
 
@@ -953,6 +1096,7 @@ export class Orchestrator {
     });
 
     const context = this.service.getSupervisorContext(brick.id);
+    const graphSequence = context.masterGraphSignal === 'claimed';
     const markdown = renderDirective({ brick, context, blueprint, directive });
 
     // A cold supervisor will have to be resumed to be woken, and a resume composes a preset (g-018).
@@ -974,7 +1118,7 @@ export class Orchestrator {
         // g-023: a live supervisor restored by the host (UI open after restart) has no plugin setup;
         // heal the session-scoped injections before waking it, so its first tool call can report.
         this.ensureSupervisorSurface(live, brick.id, sessionId, context);
-        live.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
+        live.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId, graphSequence));
         woken = true;
       } else {
         // Same ordering as bind: the preset is resolved and refused on **before** the resume, so
@@ -984,7 +1128,7 @@ export class Orchestrator {
         const handle = await this.agents.resume({ resumeSessionId: sessionId as SessionId, agentOptions, setup });
         this.handles.set(sessionId, handle);
         this.sessionIndex.set(sessionId, brick.id);
-        handle.agent.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId));
+        handle.agent.followup(this.makeDispatchMessage(directive, artifact, brick.id, sessionId, graphSequence));
         woken = true;
       }
     }
@@ -997,6 +1141,7 @@ export class Orchestrator {
         path: artifact.relativePath,
         woken,
         mock_reminders: report.mockReminders.length,
+        graph_sequence: graphSequence,
       },
       actor,
     );
@@ -1012,6 +1157,7 @@ export class Orchestrator {
       directivePath: artifact.relativePath,
       woken,
       mockReminders: report.mockReminders.length,
+      graphSequence,
     };
   }
 
@@ -1027,8 +1173,9 @@ export class Orchestrator {
     artifact: { readonly id: string; readonly relativePath: string },
     brickId: string,
     sessionId: string,
+    graphSequence: boolean,
   ): UserMessage {
-    return makeFollowup(directive, artifact.relativePath, { brickId, directiveId: artifact.id, sessionId });
+    return makeFollowup(directive, artifact.relativePath, { brickId, directiveId: artifact.id, sessionId, graphSequence });
   }
 
   /** `ctx.agents.get`, falling back to an explicit resume so a cold session can still be woken. */
@@ -1100,6 +1247,107 @@ export class Orchestrator {
 // Rendering helpers (pure; unit-testable without a host)
 // ---------------------------------------------------------------------------
 
+/**
+ * The deterministic supervisor session title (g-033): `<brick title or brick id> · Supervisor`.
+ * A pure function of the brick so the same name is re-derived on every bind/resume/restore.
+ */
+export function plannedSupervisorTitle(brickId: string, brickTitle: string | undefined | null): string {
+  const label = typeof brickTitle === 'string' && brickTitle.trim().length > 0 ? brickTitle.trim() : brickId;
+  return `${label} · Supervisor`;
+}
+
+/**
+ * May the plugin's deterministic title replace what the session currently shows? (g-033)
+ *
+ * `NO` for anything a human set or a provider generated — the host pins a title on explicit rename
+ * (`source.kind === 'user'`) and the plugin's own `rename()` produces the very same source, so
+ * the source kind alone cannot tell a human rename from ours: the **text** and our own
+ * `lastApplied` record decide. `YES` only for "no title", a blank title, an untitled placeholder,
+ * the exact planned title, or the exact title this plugin previously applied for this session.
+ */
+export function shouldReplaceSupervisorTitle(
+  currentTitle: string | null | undefined,
+  sourceKind: string | null | undefined,
+  lastApplied: string | null | undefined,
+  planned: string,
+): boolean {
+  if (currentTitle === null || currentTitle === undefined) return true;
+  const trimmed = currentTitle.trim();
+  if (trimmed.length === 0) return true;
+  if (isUntitledPlaceholder(trimmed)) return true;
+  if (trimmed === planned) return true;
+  if (lastApplied !== null && lastApplied !== undefined && trimmed === lastApplied) return true;
+  // Everything else is a title someone (human or provider) chose: keep it.
+  // (`sourceKind` is not consulted: the host marks both a human rename and this plugin's own
+  //  rename() with the `user` source, so the text and the plugin's own record are what decide.)
+  void sourceKind;
+  return false;
+}
+
+/** Titles the host/UI shows for a session that has not been named yet. */
+const UNTITLED_PLACEHOLDERS: readonly string[] = [
+  'untitled',
+  '未命名',
+  'new session',
+  '新会话',
+  '未命名会话',
+  '(untitled)',
+  'session',
+];
+
+function isUntitledPlaceholder(title: string): boolean {
+  const lowered = title.toLowerCase();
+  return UNTITLED_PLACEHOLDERS.includes(lowered);
+}
+
+/**
+ * The fixed dsh-graph start-up sequence (g-033), rendered into the supervisor prompt, the directive
+ * and the dispatch wake-up message whenever the Brick Master has claimed dsh-graph supervision.
+ *
+ * The parent→child direction is the 负责人's ruling: "如启用了 dsh-graph 并 claim 成主管，则让子工作区
+ * 内主管都 claim 主管". When the master has not claimed, none of this is forced.
+ */
+export const GRAPH_STARTUP_SEQUENCE = [
+  '1. 加载 `dsh-graph-supervisor` 技能（显式调用 skill `dsh-graph-supervisor`）。',
+  '2. 调用 `graph_claim_supervisor` 把本砖块工作区的 `.dsh-graph/project.yaml` 的 `supervisor.session` 设为本会话 id。',
+  '3. 校验 `supervisor.session` 等于绑定会话 id（`graph_claim_supervisor` 成功后 `graph_*` 日常管理工具才对本会话可见）。',
+  '4. 之后再用正式 `graph_*` 工具创建目标与判据。',
+].join('\n');
+
+/** One-paragraph variant for the wake-up followup (the message the model reads first). */
+export const GRAPH_WAKEUP_LINE =
+  '本砖块启用 dsh-graph 主管接管（主工作区 Brick Master 已 claim）：先加载 skill `dsh-graph-supervisor` → ' +
+  '调用 `graph_claim_supervisor` → 校验 `.dsh-graph/project.yaml` 的 `supervisor.session` 等于本会话 id → ' +
+  '再创建目标和判据；不要用直接 import `core/ops.js`、手写 `project.yaml` 或伪造事件替代正式工具。';
+
+/** The dsh-graph section shared by the supervisor context and the directive (null when optional). */
+function renderGraphSection(context: SupervisorContractContext): string[] {
+  if (context.masterGraphSignal !== 'claimed') return [];
+  const lines = [
+    '## dsh-graph 主管接管（主工作区 Brick Master 已启用并 claim 为主管）',
+    '',
+    '本建筑的主工作区已启用 dsh-graph 且 Brick Master 已 claim 为 graph 主管；因此本砖块也必须在**本砖块工作区**完成正式接管。固定启动序列：',
+    '',
+    GRAPH_STARTUP_SEQUENCE,
+    '',
+  ];
+  if (context.brickGraphDirPresent) {
+    lines.push('本砖块工作区已有 `.dsh-graph/` 目录，直接按上述顺序执行。');
+  } else {
+    lines.push(
+      '本砖块工作区**尚无 `.dsh-graph/` 目录**：上述步骤需要本砖块自己的 dsh-graph 项目（`.dsh-graph/project.yaml` 与 `events.jsonl`）。',
+      'dsh-graph 会在本砖块工作区（即你的会话 cwd）首次调用 `graph_*` 工具时惰性初始化 `.dsh-graph/`（`graph_claim_supervisor` 属于 `graph_*`，会顺带建出骨架），',
+      '因此直接从上面的第 1 步开始：加载技能后调用 `graph_claim_supervisor` 即可；不得手写 `project.yaml`、伪造 `supervisor.claimed` 事件，或直接 import `dsh-graph/core/ops.js` 绕过正式工具。',
+    );
+  }
+  lines.push(
+    '',
+    '**禁止替代路径**：不要用直接 import `dsh-graph/core/ops.js`、手写配置、伪造事件、Timeline 或其他任务树来替代上述正式流程；',
+    '接管失败就以 `blocked` 回报并说明原因。**Brick `ready` 回执不等于 dsh-graph 验收/交付完成。**',
+  );
+  return lines;
+}
+
 export function renderBrickManifest(brick: Brick, blueprint: Blueprint): string {
   const lines = [
     `# Brick manifest — managed by dsh-bricks (brick_provision_workspace).`,
@@ -1167,6 +1415,8 @@ export function renderDirective(input: {
     '> If any contract is unclear or needs a change, report `contract-question` via `brick_report_brick`',
     '> instead of editing the interface locally.',
     '',
+    ...renderGraphSection(context),
+    '',
   ].join('\n');
 }
 
@@ -1203,6 +1453,8 @@ export function renderSupervisorContext(context: SupervisorContractContext): str
   if (context.upstreamBrickIds.length > 0) {
     lines.push('', `**Upstream bricks**: ${context.upstreamBrickIds.map((id) => `\`${id}\``).join(', ')}`);
   }
+  const graphSection = renderGraphSection(context);
+  if (graphSection.length > 0) lines.push('', ...graphSection);
   return `${lines.join('\n')}\n`;
 }
 
@@ -1230,7 +1482,12 @@ export function renderSupervisorContext(context: SupervisorContractContext): str
 function makeFollowup(
   directive: { readonly title: string },
   relativePath: string,
-  identity: { readonly brickId: string; readonly directiveId: string; readonly sessionId: string },
+  identity: {
+    readonly brickId: string;
+    readonly directiveId: string;
+    readonly sessionId: string;
+    readonly graphSequence?: boolean;
+  },
 ): UserMessage {
   return {
     id: makeMessageId('dsh-bricks-directive', identity.sessionId, identity.directiveId),
@@ -1241,6 +1498,7 @@ function makeFollowup(
         text:
           `新指令单：${directive.title}\n\n` +
           `完整指令单见 \`${relativePath}\`（请先读取后再开始工作）。\n` +
+          (identity.graphSequence === true ? `${GRAPH_WAKEUP_LINE}\n` : '') +
           `完成后请用 brick_report_brick 回报 ready 并附上 commit。`,
       },
     ],

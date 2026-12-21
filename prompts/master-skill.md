@@ -58,6 +58,12 @@
    `blocked` 先解决原因（别自己代写）；收到 `contract-question` 按「契约变更」路径处理；收到
    `ready` 后用 `brick_inspect_brick` 看 git HEAD/状态与 contract 验证，再 `brick_verify_contracts`，
    都通过才进入下一步。
+   - 若本项目的 dsh-graph 已启用并由你 claim 成 graph 主管（主工作区 `.dsh-graph/project.yaml` 的
+     `supervisor.session` 等于你的 Brick Master 会话），则子工作区的主管也要先完成正式接管：加载
+     `dsh-graph-supervisor` 技能 → 调用 `graph_claim_supervisor` → 校验 `supervisor.session` 等于绑定会话
+     → 再创建目标和判据。`brick_inspect_brick` 的 `graph` 字段会显示是否已接管；未接管或身份不一致会有
+     告警，**Brick `ready` 不代表 dsh-graph 验收/交付完成**。禁止以直接 import `core/ops.js`、手写配置、
+     伪造事件或 Timeline 替代正式 `graph_*` 工具。
    - 你休眠（无 turn 在跑）时，插件每 60 秒扫描一次未消费的回执，并只在**你闲置**时用一条
      `dsh-bricks-report-notice` 消息唤醒你（正在跑 turn 时不会打断）。无未消费回执时不会通知。
    - 读取回执用 `brick_inspect_brick`：返回 `reports` / `unconsumed_reports`；以绑定 Master

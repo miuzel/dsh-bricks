@@ -587,6 +587,12 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
         sessionId,
       );
       if (restored) log(`restored supervisor session setup for ${sessionId} (brick ${target.brickId})`);
+      // g-033: a restored supervisor session that was never named gets its deterministic title; a
+      // human-set title is kept (the applySupervisorTitle policy decides).
+      const titled = orchestratorFor(target.service).ensureSupervisorTitle(agent, target.brickId, sessionId);
+      if (titled !== null && titled.status === 'applied') {
+        log(`restored supervisor session title for ${sessionId} (brick ${target.brickId}): ${titled.title}`);
+      }
     } catch (error) {
       // A recovery failure must never reject the host's agent creation; the session simply stays
       // without the injection until the next bind/created edge, which retries.

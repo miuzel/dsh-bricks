@@ -22,6 +22,7 @@ import {
   MockTools,
   MockAgentDefaultModel,
   MockAgentPresets,
+  MockSessionTitle,
   MockWebServer,
   MockWorkspaceRegistry,
   makeContext,
@@ -49,6 +50,8 @@ export interface Harness {
   readonly systemPrompt: MockSystemPrompt;
   readonly skills: MockSkills;
   readonly webServer: MockWebServer;
+  /** g-033: `ctx.sessionTitle` stand-in; `null` when the simulated profile exposes none. */
+  readonly sessionTitle: MockSessionTitle | null;
   readonly registry: MockAgentToolRegistry;
   readonly handle: BricksPluginHandle;
   /**
@@ -157,6 +160,11 @@ export interface HarnessOptions {
     readonly clearTimeout?: (handle: unknown) => void;
     readonly intervalMs?: number;
   };
+  /**
+   * g-033: the profile's session-title service. Defaults to a mock (a normal profile composes
+   * `@deepseek-ai/dsh-session-title`); pass `null` to model a profile without it (graceful degrade).
+   */
+  readonly sessionTitle?: MockSessionTitle | null;
 }
 
 /**
@@ -325,6 +333,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const systemPrompt = new MockSystemPrompt();
   const skills = new MockSkills();
   const webServer = new MockWebServer();
+  const sessionTitle = options.sessionTitle === undefined ? new MockSessionTitle() : options.sessionTitle;
 
   // Agent-scoped contexts share the same tool registry object; the *scope label* is what differs,
   // and the harness records registrations per scope (see MockTools.register).
@@ -335,6 +344,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   agents.sharedFor = () => ({
     systemPrompt,
     skills,
+    ...(sessionTitle === null ? {} : { sessionTitle }),
     // `withheldFromAgentCtx` models a host that publishes the registry on the plugin context but not on
     // the child agent context — the only way to reach the setup's own fail-loud branch.
     ...(agentPresets === null || options.withholdAgentPresetsFromAgentCtx === true ? {} : { agentPresets }),
@@ -359,6 +369,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     workspaceRegistry: workspaces,
     systemPrompt,
     skills,
+    ...(sessionTitle === null ? {} : { sessionTitle }),
     // `deferWebServer`: the web-app row is still activating, so `apply` must not see the service.
     ...(options.headless === true || options.deferWebServer === true ? {} : { webServer }),
     services: {
@@ -503,6 +514,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     workspaces,
     systemPrompt,
     skills,
+    sessionTitle,
     webServer,
     handle,
     ctx,

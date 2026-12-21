@@ -149,6 +149,7 @@ export const zh: Readonly<Record<string, string>> = {
   'brick.approvalBadge': '待审批 {count}',
   'brick.questionBadge': '待回答 {count}',
   'brick.graphProgress': '子图进度',
+  'brick.graphNotClaimed': 'Graph 未接管',
 
   'status.proposed': '待提案',
   'status.scaffolded': '已脚手架',
@@ -420,6 +421,7 @@ export const en: Readonly<Record<string, string>> = {
   'brick.approvalBadge': '{count} approval',
   'brick.questionBadge': '{count} question',
   'brick.graphProgress': 'Sub-graph progress',
+  'brick.graphNotClaimed': 'Graph not claimed',
 
   'status.proposed': 'Proposed',
   'status.scaffolded': 'Scaffolded',

@@ -40,7 +40,10 @@ import type {
   PromptContext,
   PromptSection,
   ResumeAgentOptions,
+  Session,
   SessionId,
+  SessionTitleService,
+  SessionTitleSnapshot,
   SkillRegistration,
   SystemPromptService,
   ToolDefinition,
@@ -826,6 +829,83 @@ export class MockSkills {
 }
 
 // ---------------------------------------------------------------------------
+// Session titles (`@deepseek-ai/dsh-session-title`)
+// ---------------------------------------------------------------------------
+
+/**
+ * In-memory `ctx.sessionTitle` stand-in (g-033).
+ *
+ * Mirrors the parts of the real service the plugin depends on:
+ * - `get(session)` returns the latest folded snapshot, or `undefined` before any title;
+ * - `rename(session, title)` appends a `session/title` event with the `user` source (which pins the
+ *   title and suppresses automatic generation), normalizes the title (trim + collapse whitespace),
+ *   and throws for an empty title or a session that is not live (the real service's
+ *   `SessionTitleInvalidError` / "not live" rejection).
+ *
+ * A `setHumanTitle(sessionId, title)` helper models a human rename through the host UI so a test
+ * can assert the plugin's next bind/resume keeps it. `liveSessions` is optional: when absent any
+ * Session object passed to rename is treated as live (the harness usually has no Session registry).
+ */
+export class MockSessionTitle implements SessionTitleService {
+  /** session id -> latest accepted title snapshot. */
+  readonly titles = new Map<string, SessionTitleSnapshot>();
+  /** Every accepted rename, in order — so a test can count them. */
+  readonly renames: { sessionId: string; title: string }[] = [];
+  /** Live session ids; `null` means "any Session object counts as live". */
+  liveSessionIds: Set<string> | null = null;
+  /** Throw on the next rename (negative control: the bind must still succeed). */
+  failNextRename: Error | null = null;
+
+  private keyOf(session: Session): string {
+    return String(session.id ?? '');
+  }
+
+  get(session: Session): SessionTitleSnapshot | undefined {
+    return this.titles.get(this.keyOf(session));
+  }
+
+  rename(session: Session, title: string): SessionTitleSnapshot {
+    const failure = this.failNextRename;
+    this.failNextRename = null;
+    if (failure !== null) throw failure;
+    const id = this.keyOf(session);
+    if (this.liveSessionIds !== null && !this.liveSessionIds.has(id)) {
+      throw new Error(`session "${id}" is not live`);
+    }
+    const normalized = title.replace(/\s+/g, ' ').trim();
+    if (normalized.length === 0) {
+      throw Object.assign(new Error('Session title must not be empty'), { code: 'session-title/invalid' });
+    }
+    const snapshot: SessionTitleSnapshot = {
+      title: normalized,
+      messageSeqs: [],
+      source: { kind: 'user' },
+      eventSeq: (this.titles.get(id)?.eventSeq ?? 0) + 1,
+      updatedAt: Date.now(),
+    };
+    this.titles.set(id, snapshot);
+    this.renames.push({ sessionId: id, title: normalized });
+    return snapshot;
+  }
+
+  /** Model a human rename made in the host UI (pins the title with the `user` source). */
+  renameHuman(session: Session, title: string): SessionTitleSnapshot {
+    return this.rename(session, title);
+  }
+
+  /** Model a provider-generated automatic title (source `provider`, not pinned). */
+  setProviderTitle(sessionId: string, title: string): void {
+    this.titles.set(sessionId, {
+      title,
+      messageSeqs: [],
+      source: { kind: 'provider' },
+      eventSeq: (this.titles.get(sessionId)?.eventSeq ?? 0) + 1,
+      updatedAt: Date.now(),
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Web server (real request dispatch against fake messages)
 // ---------------------------------------------------------------------------
 
@@ -923,6 +1003,8 @@ export interface ContextParts {
   readonly scope?: string;
   /** cordis' loader include root (the profile `cordis.yml` URL); read by the g-012 resolver. */
   readonly baseUrl?: unknown;
+  /** `ctx.sessionTitle` stand-in; omitted to model a profile with no session-title service (g-033). */
+  readonly sessionTitle?: SessionTitleService;
 }
 
 /**
@@ -1099,6 +1181,9 @@ export function makeContext(
     get skills() {
       return read().skills as Context['skills'];
     },
+    get sessionTitle() {
+      return read().sessionTitle;
+    },
     get baseUrl() {
       return read().baseUrl;
     },
@@ -1119,6 +1204,8 @@ export function makeContext(
           return scoped(current.systemPrompt);
         case 'skills':
           return current.skills;
+        case 'sessionTitle':
+          return current.sessionTitle;
         case 'webServer':
           return current.webServer;
         default:

@@ -374,6 +374,55 @@ export interface SkillsService {
 }
 
 // ---------------------------------------------------------------------------
+// Session titles (`@deepseek-ai/dsh-session-title`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Durable ownership record for an accepted session title (`docs/subsystems/session-title.md`,
+ * `SessionTitleSource`). `user` is the pinning kind — an explicit rename stops automatic
+ * generation; `provider`/`fallback` are the automatic sources.
+ *
+ * Declared structurally (loose `kind: string`) on purpose: the host module graph is not on this
+ * package's resolution path, so the plugin matches on the kind text rather than on a host enum.
+ */
+export interface SessionTitleSource {
+  readonly kind: string;
+}
+
+/** Latest folded title plus the durable envelope facts returned by `ctx.sessionTitle.get()`. */
+export interface SessionTitleSnapshot {
+  /** Normalized non-empty title text. */
+  readonly title: string;
+  /** Exact human `user/message` seqs the title was derived from (empty for an explicit rename). */
+  readonly messageSeqs?: readonly number[];
+  readonly source?: SessionTitleSource;
+  /** Seq of the latest `session/title` event. */
+  readonly eventSeq?: number;
+  readonly updatedAt?: number;
+}
+
+/**
+ * `ctx.sessionTitle` subset (`@deepseek-ai/dsh-session-title`).
+ *
+ * `rename(session, title)` appends a `session/title` event with the `user` source, which **pins**
+ * the title: in-flight automatic generation is superseded and later user messages schedule none.
+ * It needs the exact **live** `Session` object (reachable as `agent.session`), throws
+ * `SessionTitleInvalidError` when the title normalizes to empty, and throws when the session is
+ * not live. `get(session)` reads the latest folded snapshot from one live or replayed session.
+ *
+ * **Why the plugin uses this at all (g-033).** A supervisor session is woken by a directive whose
+ * `source.kind` is `dsh-bricks-directive`, not a human message, so the host's automatic titling
+ * never runs and the session shows as "untitled". A deterministic name is applied through this
+ * official surface after bind; the directive message source is deliberately **not** disguised as
+ * `user`.
+ */
+export interface SessionTitleService {
+  get?(session: Session): SessionTitleSnapshot | undefined;
+  rename(session: Session, title: string): SessionTitleSnapshot;
+  refresh?(session: Session, signal?: AbortSignal): Promise<SessionTitleSnapshot | undefined>;
+}
+
+// ---------------------------------------------------------------------------
 // Context (the cordis service bag the plugin receives in `apply`)
 // ---------------------------------------------------------------------------
 
@@ -401,6 +450,11 @@ export interface Context {
   readonly workspaceRegistry?: WorkspaceRegistry | undefined;
   readonly systemPrompt?: SystemPromptService | undefined;
   readonly skills?: SkillsService | undefined;
+  /**
+   * Session titles; absent in a profile that composes no `@deepseek-ai/dsh-session-title`.
+   * Optional: the bind path degrades (reports `sessionTitle.status: 'unavailable'`) when it is absent.
+   */
+  readonly sessionTitle?: SessionTitleService | undefined;
   /**
    * The Loader's include root — the URL of the profile `cordis.yml` this composition was loaded
    * from. Used as the *first* anchor when locating the host's own packages (g-012): it is the one
