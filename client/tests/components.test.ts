@@ -468,6 +468,64 @@ describe('criterion 2/3 — header and session-row badges', () => {
   });
 });
 
+describe('criterion g-030 — drifted badge tooltip', () => {
+  it('shows a hover/focus-visible tooltip carrying the actual count (zh)', () => {
+    const markup = render(
+      React.createElement(HeaderBadge, {
+        counts: { approvals: 0, questions: 0, proposals: 0, drifted: 3 },
+        role: null,
+        t: translations.zh,
+      }),
+    );
+    const title = attrOf(markup, 'header-drifted', 'title');
+    assert.ok(title !== null, 'the drifted badge must carry a visible title tooltip');
+    assert.match(title, /3 个砖块/);
+    assert.match(title, /契约漂移/);
+    assert.match(title, /spec 文件/);
+    assert.match(title, /重新对齐/);
+    assert.match(markup, /title="[^"]*3 个砖块[^"]*契约漂移[^"]*"/);
+    assert.match(markup, /漂移 3/);
+  });
+
+  it('shows the tooltip in English too, with the count substituted', () => {
+    const markup = render(
+      React.createElement(HeaderBadge, {
+        counts: { approvals: 0, questions: 0, proposals: 0, drifted: 2 },
+        role: null,
+        t: translations.en,
+      }),
+    );
+    const title = attrOf(markup, 'header-drifted', 'title');
+    assert.ok(title !== null, 'the drifted badge must carry a visible title tooltip in en');
+    assert.match(title, /2 brick\(s\)/);
+    assert.match(title, /contract drift/);
+    assert.match(title, /active/);
+    assert.doesNotMatch(markup, /\{count\}/, 'the placeholder must be substituted');
+  });
+
+  it('renders no drifted badge (and thus no tooltip) when the count is zero', () => {
+    const markup = render(
+      React.createElement(HeaderBadge, {
+        counts: { approvals: 0, questions: 0, proposals: 0, drifted: 0 },
+        role: null,
+        t: translations.zh,
+      }),
+    );
+    assert.equal(markup, '');
+    assert.equal(attrOf(markup, 'header-drifted', 'title'), null);
+  });
+
+  it('has the driftedTooltip key in both zh and en, with {count}', async () => {
+    const { DICTIONARIES } = await import('../i18n.ts');
+    for (const key of ['header.driftedTooltip']) {
+      assert.ok(key in DICTIONARIES.zh, `zh is missing ${key}`);
+      assert.ok(key in DICTIONARIES.en, `en is missing ${key}`);
+    }
+    assert.match(DICTIONARIES.zh['header.driftedTooltip']!, /\{count\}/);
+    assert.match(DICTIONARIES.en['header.driftedTooltip']!, /\{count\}/);
+  });
+});
+
 describe('mock health probe component', () => {
   it('emits the health it computed (regression guard for a "failed" false alarm)', () => {
     const markup = render(

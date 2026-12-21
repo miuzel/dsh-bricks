@@ -275,6 +275,7 @@ export const zh: Readonly<Record<string, string>> = {
   'header.approvals': '审批 {count}',
   'header.proposals': '提案 {count}',
   'header.drifted': '漂移 {count}',
+  'header.driftedTooltip': '有 {count} 个砖块处于「契约漂移」状态：它们所消费的已冻结契约发生了破坏性变更，或其 spec 文件的 hash 与冻结记录不一致（被改动或缺失）。需要重新对齐并验证，砖块才会从 drifted 回到 active。',
   'header.master': 'Master',
   'header.brick': 'Brick',
   // 目标 §B：bricks-master 会话标题栏徽标（与 dsh-graph「GRAPH主管」同机制、同位置）。
@@ -500,6 +501,7 @@ export const en: Readonly<Record<string, string>> = {
   'header.approvals': '{count} approvals',
   'header.proposals': '{count} proposals',
   'header.drifted': '{count} drifted',
+  'header.driftedTooltip': '{count} brick(s) are in contract drift: a frozen contract they consume had a breaking change, or their spec file hash no longer matches the frozen record (edited or missing). Re-align and verify them to move back from drifted to active.',
   'header.master': 'Master',
   'header.brick': 'Brick',
   'header.master.badge': 'BRICKS BUILDER',
