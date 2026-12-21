@@ -197,6 +197,25 @@ function allFollowups(h: Harness): { readonly sessionId: string; readonly messag
 }
 
 /**
+ * Every message that goes through the inbox, whatever its channel (g-034): a next-step `inject` /
+ * `steer` is persisted as `agent/inbox/spliced` exactly like a follow-up and is re-validated on
+ * replay, so the activation notice must satisfy the same `messageValue` contract wherever it lands.
+ */
+function allInboxMessages(h: Harness): { readonly sessionId: string; readonly message: UserMessage }[] {
+  const out: { sessionId: string; message: UserMessage }[] = [];
+  for (const [sessionId, agent] of h.agents.lives.entries()) {
+    for (const message of [
+      ...(agent.followups as readonly UserMessage[]),
+      ...(agent.injections as readonly UserMessage[]),
+      ...(agent.steers as readonly UserMessage[]),
+    ]) {
+      out.push({ sessionId, message });
+    }
+  }
+  return out;
+}
+
+/**
  * Provisioned + bound brick, with the Master **live** in the mock host.
  *
  * The notifier is late-bound through `ctx.agents.get(masterSession)`; a session that is not a real
@@ -321,11 +340,19 @@ describe('g-015 — every producer emits messages the host can replay', () => {
       //    its brick_* tools arrive next step.
       h.activate(MASTER);
 
-      const messages = allFollowups(h);
-      assert.ok(messages.length >= 3, `expected directive + notice + notification follow-ups, got ${messages.length}`);
-      const kinds = new Set(messages.map(({ message }) => (message.source as { kind?: string } | undefined)?.kind));
+      const followups = allFollowups(h);
+      // g-034: the activation notice is next-step context, not a queued next-turn message. The
+      // directive wake-up and the user-decision notice remain follow-ups; the activation notice is
+      // validated on its own channel (injected/steered), not required to appear among follow-ups.
+      assert.ok(followups.length >= 2, `expected directive + notification follow-ups, got ${followups.length}`);
+      const followupKinds = new Set(followups.map(({ message }) => (message.source as { kind?: string } | undefined)?.kind));
+      for (const kind of ['dsh-bricks-directive', 'dsh-bricks-user-decision']) {
+        assert.ok(followupKinds.has(kind), `the ${kind} producer never delivered a follow-up; this test would be vacuous for it`);
+      }
+      const messages = allInboxMessages(h);
+      const kinds = new Set(messages.map(({ message }) => (message.source as { kind?: unknown } | undefined)?.kind));
       for (const kind of ['dsh-bricks-directive', 'dsh-bricks-activation-notice', 'dsh-bricks-user-decision']) {
-        assert.ok(kinds.has(kind), `the ${kind} producer never delivered a follow-up; this test would be vacuous for it`);
+        assert.ok(kinds.has(kind), `the ${kind} producer never delivered an inbox message; this test would be vacuous for it`);
       }
 
       for (const { sessionId, message } of messages) {
@@ -343,7 +370,7 @@ describe('g-015 — every producer emits messages the host can replay', () => {
       // Session-unique ids: `Inbox.locate/remove` address a message by id, so duplicates would let a
       // removal retire the wrong one.
       const ids = messages.map(({ message }) => message.id);
-      assert.equal(new Set(ids).size, ids.length, `follow-up ids must be unique per session, got ${ids.join(', ')}`);
+      assert.equal(new Set(ids).size, ids.length, `inbox message ids must be unique per session, got ${ids.join(', ')}`);
     } finally {
       h.dispose();
     }
