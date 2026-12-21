@@ -1382,14 +1382,28 @@ export class BricksService {
   async integrate(options: {
     readonly siblingMode?: VerifyMode | undefined;
     readonly release?: boolean | undefined;
+    /** g-036: run each `recompilable` brick's `build_cmd` in the scratch tree (default `true`). */
+    readonly build?: boolean | undefined;
+    /** g-036: accept a sub-repo HEAD that differs from the locked commit and rebase the lock. */
+    readonly acceptHead?: boolean | undefined;
   }): Promise<IntegrateResult> {
     this.assertInitialized();
     const result = await integrate({
       rootDir: this.rootDir,
       ...(options.siblingMode !== undefined ? { siblingMode: options.siblingMode } : {}),
       ...(options.release === true ? { release: true } : {}),
+      ...(options.build !== undefined ? { build: options.build } : {}),
+      ...(options.acceptHead === true ? { acceptHead: true } : {}),
     });
-    this.emit('state/changed', { op: 'integrate', ok: result.ok });
+    this.emit('state/changed', {
+      op: 'integrate',
+      ok: result.ok,
+      ...(options.build !== undefined ? { build: options.build } : {}),
+      ...(options.acceptHead === true ? { acceptHead: true } : {}),
+      ...(result.lockRebased.length > 0
+        ? { lockRebased: result.lockRebased.map((r) => ({ brickId: r.brickId, from: r.from, to: r.to })) }
+        : {}),
+    });
     return result;
   }
 

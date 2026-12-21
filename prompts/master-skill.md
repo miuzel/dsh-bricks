@@ -155,6 +155,13 @@
 7. **验收**：`brick_verify_contracts`（默认 `mock` 模式，零外部依赖）→ `brick_integrate`。集成同时验证
    **迁移性**（在独立暂存目录、无原 sibling 的布局下消费/重建产物）；`CROSS_BUILD_DEPENDENCY` 或构建失败按诊断
    改砖，不是集成步骤能兜底的。
+   **成员交付新 commit 后升级锁**：成员砖块提交了新 commit 时，`bricks.lock.json` 里还是旧 commit，
+   默认的 `brick_integrate` 会以 `SUBREPO_HEAD_MISMATCH` 拒绝。正确做法是带 `accept_head: true` 重新调用
+   `brick_integrate` 做**锁重基**——其余门禁（零脏树、契约冻结、verify、cross-build、Mock 泄漏、集成校验）
+   照样全部执行，成功后新 `bricks.lock.json` 记录新 commit，结果与事件里给出 `lockRebased`（brick / from / to）。
+   **禁止手改 `bricks.lock.json`**：锁是门禁输入，手改等同绕过门禁。`accept_head` 默认不传仍是拒绝，不要把它当
+   常规参数一直开着；只有确认成员确实交付了新 commit、且工作树干净时才用。`build: false` 可跳过 `recompilable`
+   砖的 `build_cmd`（直接挂载已提交产物），`frozen` 砖永远不跑构建。
 8. **发布**：集成零脏树 / 零漂移 / 零 Mock 泄漏门禁全绿后，走版本发布流程。
 
 ## 必须停轮请人类负责人确认（Human Gates）

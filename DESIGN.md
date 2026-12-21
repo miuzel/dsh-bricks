@@ -559,7 +559,7 @@ stateDiagram-v2
 | | `brick_dispatch_directive` | Master | 生成 `.dsh-bricks/.dsh-brick/directives/dir-XXXX.md`（附契约快照、Sibling Mock 接入说明与验收清单），通过 `agent.followup()` 唤醒子 Supervisor |
 | | `brick_inspect_brick` | Master | 只读检查某 Brick 的 Git 状态/最新提交、契约验证状态、指令回执历史、子会话状态及 `.dsh-graph` 进度 |
 | **校验、集成与复用** | `brick_verify_contracts` | Master | 执行指定或全部 Brick 契约与 Sibling 契约/Mock 验证命令（支持 `mode: 'mock' | 'live'`，默认 `mock` 自包含模式；对 `local-server` 策略自动拉起与回收 Mock 服务），落盘 `.dsh-bricks/.dsh-brick/reports/` 并更新状态 |
-| | `brick_integrate` | Master | 通过零脏树/零漂移/Sibling 自包含门禁后，按各 Brick 的 `delivery.mode` 确定性抽取挂载到 `integration/`、在 `sibling_mode: 'mock'`（或显式 `'live'`）下运行集成测试、更新 `bricks.lock.json` 并审计生产产物零 Mock 泄漏 |
+| | `brick_integrate` | Master | 通过零脏树/零漂移/Sibling 自包含门禁后，按各 Brick 的 `delivery.mode` 确定性抽取挂载到 `integration/`、在 `sibling_mode: 'mock'`（或显式 `'live'`）下运行集成测试、更新 `bricks.lock.json` 并审计生产产物零 Mock 泄漏。参数：`release`（正式发布门禁）、`accept_head`（升级锁：成员交付新 commit 后把锁重基到当前 HEAD，见 §8.1.2）、`build`（`false` 时不跑 `recompilable` 砖的 `build_cmd`，`frozen` 永不跑） |
 | | `brick_pack` | Master | 将单个 ready Brick 打包为标准 `.brick.tgz`（含 `brick.yaml`、`contracts/`、`payload/`、`BRICK_GUIDE.md`、`SHA256SUMS`） |
 | | `brick_publish` | Master | 发起 Brick 发布请求（首期支持 `local-registry`，预留 `git-release`/`npm`；受 User-Only Gate 确认后正式推送） |
 | | `brick_import_brick` | Master | 从已发布源导入外部 Brick，校验哈希与契约并在蓝图中创建 `kind: external-published` 只读节点 |
@@ -821,6 +821,34 @@ sequenceDiagram
   `delivery_build` 与 `build_ran`，能看出该砖这次是挂载产物还是被重建。
 - **职责边界**：Master 只选版本、处理兼容与集成验收；需要手工布置兄弟目录/找路径/修临时文件才对得上构建时，
   应暴露为交付约束或契约缺口，不由集成器或 Brick 临时脚本兜底。
+
+#### 8.1.2 升级锁（重基 `bricks.lock.json`）与 `build` 开关（g-036）
+
+**背景**：成员 Brick（L2 等）交付新 commit 后，`bricks.lock.json` 里登记的还是旧 commit，
+`brick_integrate` 的 `SUBREPO_HEAD_MISMATCH` 门禁会把锁的 declared commit 与子仓库 HEAD 比较，不一致即拒绝。
+重新生成锁本身是**正式版本推进流程**，必须经正式工具完成，**禁止手改 `bricks.lock.json`**——锁是门禁输入，
+手改等于绕过门禁。
+
+**升级锁流程**（正式路径）：
+1. 成员交付新 commit（子仓库工作树干净）。
+2. Master 调用 `brick_integrate`，带 `accept_head: true`（CLI/工具参数名 `accept_head`，core API 为 `IntegrateOptions.acceptHead`）。
+3. 门禁语义：`SUBREPO_HEAD_MISMATCH` 不再拒绝，改为「按当前 HEAD 重基锁」；**其余门禁全部照跑**
+   （零脏树、契约冻结 / `spec_hash`、`verify`、`CROSS_BUILD_DEPENDENCY`、Mock 泄漏、`integration.verify_cmd` 等），
+   任一失败即零副作用拒绝，锁文件保持原字节不变（不会写入新 commit）。
+4. 成功时：新 `bricks.lock.json` 记录新 HEAD；`IntegrateResult.lockRebased` 列出重基条目
+   `[{ brickId, from, to }]`（`from` = 锁里原来的 commit，`to` = 新 HEAD）；摘要注明 `N lock commit(s) rebased`；
+   `integration.executed` 事件记录 `accept_head`、`build` 与 `lock_rebased`。
+5. 不传 `accept_head`（默认 `false`）时行为不变：`SUBREPO_HEAD_MISMATCH` 仍零副作用拒绝；
+   诊断信息提示用 `accept_head: true` 升级锁。
+
+**`build` 开关**：`brick_integrate` 的 `build`（core `IntegrateOptions.build`，默认 `true`）透传到工具层。
+`build: false` 时 `recompilable` 砖不跑 `build_cmd`，直接挂载其已提交产物；`frozen` 砖**永远**不跑 `build_cmd`
+（与 `build` 取值无关）。锁文件 `build_ran` 如实记录是否真的跑过构建。
+
+**「按旧锁集成」评估**：用旧 commit 快照（而非当前 HEAD）复现 / 对比集成的需求，当前判断**不值得**做成正式参数：
+升级锁路径 + 锁记录的 `commit` 已足以追溯与复现（可按锁 commit 检出子仓库再集成），而新增 `from_lock` 类参数会
+引入「同一工作区两套源码视图切换」的复杂度与门禁歧义（门禁比较的是子仓库 HEAD，按旧快照集成必须临时改写子仓库或
+旁路门禁，反而制造绕过门禁的口子）。如后续确有复现需求，优先由测试夹具按锁 commit 检出后走默认集成路径。
 
 ### 8.2 标准化 `.brick.tgz` 制品包与跨项目复用
 
