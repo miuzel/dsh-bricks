@@ -25,7 +25,7 @@
  * @module client/proposal-diff
  */
 
-import type { BlueprintDiff, BlueprintDiffChange } from './types.ts';
+import type { BlueprintDiff, BlueprintDiffChange, Proposal } from './types.ts';
 
 /** A pending translation: the caller resolves it against the live locale. */
 export interface LabelRef {
@@ -285,4 +285,113 @@ export function fieldsLabel(row: ProposalChangeRow): LabelRef {
   return row.fields.length === 0
     ? { key: 'proposal.diff.noFields' }
     : { key: 'proposal.diff.fields', params: { fields: row.fields.join(', ') } };
+}
+
+// ---------------------------------------------------------------------------
+// g-031 — "why this revision" (the human sentence at the top of the approve panel)
+// ---------------------------------------------------------------------------
+
+/**
+ * Where the human "why" sentence came from:
+ * - `note` — the Master's own `brick_propose_changes(note=…)` text, shown verbatim;
+ * - `derived` — no note, so the sentence is assembled from the proposal's own facts (title + change
+ *   facts + impact counts);
+ * - `missing` — neither exists; the panel says so explicitly instead of going blank.
+ */
+export type ProposalWhySource = 'note' | 'derived' | 'missing';
+
+/** The result of {@link describeProposalWhy}: one sentence plus its provenance. */
+export interface ProposalWhy {
+  readonly source: ProposalWhySource;
+  /** The human text for the top of the approve panel. Never empty. */
+  readonly text: LabelRef;
+  /**
+   * Structured counts carried alongside the sentence (derived branch only). The component renders
+   * them through the live translator so the sentence is not pre-baked in one language.
+   */
+  readonly counts?: {
+    readonly title: string;
+    readonly total: number;
+    readonly destructiveCount: number;
+    readonly facts: readonly DerivedFact[];
+  };
+}
+
+/** Trim a text field; non-strings and whitespace-only values read as absent. */
+function trimmed(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Turn a proposal into one human "why this revision" sentence for the approve panel (g-031).
+ *
+ * Priority:
+ * 1. the Master's `note` (verbatim — it is data being reviewed, never paraphrased);
+ * 2. a derived fact sentence: the proposal `title` plus what the diff touches and what it would
+ *    disturb;
+ * 3. an explicit `missing` marker when neither exists.
+ *
+ * Pure and React-free; the caller resolves every {@link LabelRef} with its live translator. Never
+ * throws on legacy payloads (missing `title`, `note`, `preview`, `diff`, `driftedBrickIds`, …).
+ */
+export function describeProposalWhy(proposal: Proposal): ProposalWhy {
+  const note = trimmed(proposal.note);
+  if (note !== '') return { source: 'note', text: { key: 'proposal.why.note', params: { note } } };
+
+  const title = trimmed(proposal.title);
+  const { summary } = describeProposalChanges(proposal.preview?.diff ?? null);
+  const drifted = (proposal.preview?.driftedBrickIds ?? []).filter((id) => typeof id === 'string' && id !== '');
+  const mocks = (proposal.preview?.invalidatedSiblingMocks ?? []).filter(
+    (item) => typeof item?.siblingId === 'string' && item.siblingId !== '',
+  );
+  const destructive = summary.destructive;
+  const changed = !summary.unavailable && !summary.empty;
+  if (title === '' && !changed && drifted.length === 0 && mocks.length === 0 && !destructive) {
+    return { source: 'missing', text: { key: 'proposal.why.missing' } };
+  }
+
+  const knownTallies = summary.tallies
+    .filter((tally) => tally.added + tally.removed + tally.modified > 0)
+    .sort((a, b) => (b.added + b.removed + b.modified) - (a.added + a.removed + a.modified))
+    .slice(0, 3);
+  const facts: readonly DerivedFact[] = knownTallies.map((tally) => ({
+    entity: tally.entity,
+    count: tally.added + tally.removed + tally.modified,
+  }));
+  return {
+    source: 'derived',
+    text: { key: 'proposal.why.derived' },
+    counts: {
+      title,
+      total: summary.totalChanges,
+      destructiveCount: summary.destructiveCount,
+      facts,
+    },
+  };
+}
+
+/** One entity tally inside the derived sentence's `facts` param. */
+export interface DerivedFact {
+  readonly entity: DiffEntity;
+  readonly count: number;
+}
+
+/**
+ * Decode the pipe-joined `entity:count` list that the derived sentence once packed into a string
+ * param. Kept for callers that still read the legacy `facts` param; unknown entities are dropped
+ * rather than rendered as a raw key.
+ */
+export function decodeDerivedFacts(facts: string | number | undefined): readonly DerivedFact[] {
+  if (typeof facts !== 'string' || facts === '') return [];
+  const out: DerivedFact[] = [];
+  for (const part of facts.split('|')) {
+    const separator = part.lastIndexOf(':');
+    if (separator <= 0) continue;
+    const entity = part.slice(0, separator) as DiffEntity;
+    if (!ENTITY_ORDER.includes(entity)) continue;
+    const count = Number.parseInt(part.slice(separator + 1), 10);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    out.push({ entity, count });
+  }
+  return out;
 }

@@ -19,17 +19,19 @@
  */
 
 import * as React from 'react';
-import type { PendingApproval, PendingQuestion, Proposal } from '../types.ts';
+import type { PendingApproval, PendingQuestion, Proposal, ProposalPreview } from '../types.ts';
 import type { TranslateFn } from '../i18n.ts';
 import { Button, Chip, Mono, Notice, Section } from '../ui.tsx';
 import { FONT, RADIUS, SPACE, TOKENS } from '../theme.ts';
 import {
   describeProposalChanges,
+  describeProposalWhy,
   fieldsLabel,
   tallyParts,
   type LabelRef,
   type ProposalChangeRow,
   type ProposalDiffSummary,
+  type ProposalWhy,
 } from '../proposal-diff.ts';
 
 export interface ProposalBannerProps {
@@ -306,6 +308,206 @@ export function ProposalDiffView(props: {
   );
 }
 
+/**
+ * Resolve a {@link ProposalWhy} into its human text (g-031). The derived branch is assembled here, not
+ * inside the pure helper, because each category name goes through the live translator — a sentence
+ * pre-baked in `proposal-diff.ts` would capture the locale at call time (the thing this module is
+ * designed to avoid).
+ */
+function whyText(why: ProposalWhy, t: TranslateFn): string {
+  if (why.source !== 'derived' || why.counts === undefined) {
+    return t(why.text.key, why.text.params ?? {});
+  }
+  const { title, total, destructiveCount, facts } = why.counts;
+  const factsText = facts
+    .map((fact) => t('proposal.why.fact', {
+      category: t(`proposal.diff.category.${fact.entity}`),
+      count: fact.count,
+    }))
+    .join(t('proposal.why.factsJoiner'));
+  const destructive = destructiveCount > 0
+    ? t(title === '' ? 'proposal.why.destructive' : 'proposal.why.destructiveWhenStated', { count: destructiveCount })
+    : '';
+  return t(title === '' ? 'proposal.why.derivedNoTitle' : 'proposal.why.derived', {
+    title,
+    total,
+    facts: factsText,
+    destructive,
+  });
+}
+
+/**
+ * The **always-visible** "why this revision" block (g-031). Sits at the top of the approve panel and
+ * is never folded: the human reason is the first thing the decision rests on, and it is a single
+ * sentence, so it costs almost no height. `data-why-source` keeps the provenance machine-checkable
+ * (`note` verbatim / `derived` fact sentence / `missing` explicit gap).
+ */
+function WhySection(props: {
+  readonly proposal: Proposal;
+  readonly t: TranslateFn;
+}): React.ReactElement {
+  const { proposal, t } = props;
+  const why = describeProposalWhy(proposal);
+  return React.createElement(
+    'div',
+    {
+      'data-testid': 'proposal-why',
+      'data-why-source': why.source,
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: SPACE.xs,
+        padding: `${SPACE.sm}px ${SPACE.md}px`,
+        borderRadius: RADIUS.sm,
+        border: `1px solid ${TOKENS.borderL2}`,
+        background: TOKENS.bgLayer2,
+      },
+    },
+    React.createElement('span', {
+      style: { fontSize: FONT.small, fontWeight: 600, color: TOKENS.labelTertiary, letterSpacing: '0.04em' },
+    }, t('proposal.why.title')),
+    React.createElement('span', {
+      'data-testid': 'proposal-why-text',
+      style: { fontSize: FONT.body, color: why.source === 'missing' ? TOKENS.labelTertiary : TOKENS.labelPrimary, lineHeight: 1.5 },
+    }, whyText(why, t)),
+  );
+}
+
+/** One head/tail sentence inside the impact section; the ids are named separately from the sentence. */
+function ImpactLine(props: {
+  readonly testId: string;
+  readonly heading: string;
+  readonly label: string;
+  readonly tone: 'warn' | 'error';
+}): React.ReactElement {
+  const { testId, heading, label, tone } = props;
+  const color = tone === 'error' ? TOKENS.error : TOKENS.warnLabel;
+  return React.createElement(
+    'div',
+    { 'data-testid': testId, style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: FONT.small } },
+    React.createElement('span', { style: { fontWeight: 600, color } }, heading),
+    React.createElement('span', { style: { color: TOKENS.labelSecondary, wordBreak: 'break-all' } }, label),
+  );
+}
+
+/**
+ * Build the readable impact lines from the proposal's preview fields (g-031). Returns `null` when the
+ * proposal has no preview at all, so the caller can say "impact cannot be judged" instead of painting
+ * an empty section.
+ */
+function impactContent(proposal: Proposal, summary: ProposalDiffSummary, t: TranslateFn): {
+  readonly lines: React.ReactElement[];
+  readonly none: boolean;
+  readonly unavailable: boolean;
+} {
+  const preview: ProposalPreview | undefined = proposal.preview;
+  if (preview === undefined) return { lines: [], none: true, unavailable: true };
+  const drifted = (preview.driftedBrickIds ?? []).filter((id) => typeof id === 'string' && id !== '');
+  const mocks = (preview.invalidatedSiblingMocks ?? []).filter((item) => typeof item?.siblingId === 'string' && item.siblingId !== '');
+  const breaking = summary.breakingContractIds.filter((id) => id !== '');
+  const unavailable = summary.unavailable && drifted.length === 0 && mocks.length === 0 && breaking.length === 0;
+  if (unavailable) return { lines: [], none: true, unavailable: true };
+  const lines: React.ReactElement[] = [];
+  if (drifted.length > 0) {
+    lines.push(React.createElement(ImpactLine, {
+      testId: 'proposal-impact-drifted',
+      heading: t('proposal.impact.driftedHeading'),
+      label: t('proposal.impact.drifted', { ids: drifted.join(', ') }),
+      tone: 'warn',
+    }));
+  }
+  if (mocks.length > 0) {
+    lines.push(React.createElement(ImpactLine, {
+      testId: 'proposal-impact-mocks',
+      heading: t('proposal.impact.mocksHeading'),
+      label: t('proposal.impact.mocks', { ids: mocks.map((item) => item.siblingId).join(', ') }),
+      tone: 'warn',
+    }));
+  }
+  if (breaking.length > 0) {
+    lines.push(React.createElement(ImpactLine, {
+      testId: 'proposal-impact-breaking',
+      heading: t('proposal.impact.breakingHeading'),
+      label: t('proposal.impact.breaking', { ids: breaking.join(', ') }),
+      tone: 'error',
+    }));
+  }
+  return { lines, none: lines.length === 0, unavailable: false };
+}
+
+/**
+ * The **on-demand** half of the approve panel (g-031): the revision content (`ProposalDiffView`) and the
+ * impact section, both inside one collapsed-by-default container.
+ *
+ * **Always collapsed by default**, including for a destructive proposal. The destructive signal itself
+ * is NOT inside this fold — {@link DangerZone} and the impact's breaking-contract line stay outside it
+ * (the structural N-1 / g-016 rule), so folding never hides a danger; the user expands to read the
+ * rows, not to learn that something is dangerous.
+ *
+ * Reset across proposals: the parent keys this component on the proposal identity, so switching from
+ * an expanded proposal to another one re-seats the default synchronously (see `PendingProposalSummary`).
+ */
+function ProposalDetailView(props: {
+  readonly proposal: Proposal;
+  readonly summary: ProposalDiffSummary;
+  readonly t: TranslateFn;
+  /** Test-only: force the initial open/collapsed state of the details fold. */
+  readonly initialOpen?: boolean;
+}): React.ReactElement {
+  const { proposal, summary, t, initialOpen } = props;
+  const [open, setOpen] = React.useState(initialOpen ?? false);
+  const impact = impactContent(proposal, summary, t);
+  const toggleText = summary.unavailable
+    ? open ? t('proposal.diff.toggle.exit') : t('proposal.diff.toggle.all')
+    : open
+      ? t('proposal.diff.toggle.hide.changeCount', { count: summary.totalChanges })
+      : t('proposal.diff.toggle.changeCount', { count: summary.totalChanges });
+  return React.createElement(
+    'div',
+    { 'data-testid': 'proposal-details', 'data-open': open ? 'true' : 'false', style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs } },
+    React.createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'proposal-details-toggle',
+        'aria-expanded': open,
+        onClick: () => setOpen((value) => !value),
+        style: {
+          font: 'inherit',
+          fontSize: FONT.small,
+          color: TOKENS.labelSecondary,
+          background: 'transparent',
+          border: 'none',
+          padding: `${SPACE.xs}px 0`,
+          cursor: 'pointer',
+          textAlign: 'left',
+        },
+      },
+      toggleText,
+    ),
+    open
+      ? React.createElement(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: SPACE.sm } },
+          React.createElement(ProposalDiffView, { proposal, t }),
+          React.createElement(
+            Section,
+            { title: t('proposal.diff.section.impact') },
+            React.createElement(
+              'div',
+              { 'data-testid': 'proposal-impact', style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs } },
+              ...impact.lines,
+              impact.none
+                ? React.createElement('span', { 'data-testid': 'proposal-impact-none', style: { fontSize: FONT.small, color: TOKENS.labelTertiary } },
+                    t(impact.unavailable ? 'proposal.impact.unavailable' : 'proposal.impact.none'))
+                : null,
+            ),
+          ),
+        )
+      : null,
+  );
+}
+
 export function PendingProposalSummary(props: {
   readonly proposal: Proposal;
   readonly t: TranslateFn;
@@ -315,10 +517,11 @@ export function PendingProposalSummary(props: {
    * the user must be told that *before* pressing approve, not surprised afterwards (g-019).
    */
   readonly currentRevision?: number;
+  /** Test-only: force the initial open/collapsed state of the details fold. */
+  readonly initialOpen?: boolean;
 }): React.ReactElement {
-  const { proposal, t, currentRevision } = props;
-  const drifted = proposal.preview?.driftedBrickIds ?? [];
-  const mocks = proposal.preview?.invalidatedSiblingMocks ?? [];
+  const { proposal, t, currentRevision, initialOpen } = props;
+  const { summary } = describeProposalChanges(proposal.preview?.diff ?? null);
   // `currentRevision === undefined` ⇒ the state has not loaded yet; claiming "up to date" would be
   // a lie, so the drift band is simply not rendered.
   const span = currentRevision === undefined ? 0 : currentRevision - proposal.base_revision;
@@ -332,9 +535,14 @@ export function PendingProposalSummary(props: {
    * a queryable `data-provable` keeps the distinction machine-checkable (g-019 ruling 2).
    */
   const unprovable = stale && proposal.base_snapshot === undefined;
+  // The detail fold resets per proposal identity (g-016's remount reset): switching proposals must
+  // re-seat the default (collapsed), or a user-opened fold would leak from one proposal to the next.
+  const detailKey = `${proposal.id}:${summary.destructive ? 'd' : 's'}:${summary.totalChanges}`;
   return React.createElement(
     'div',
     { style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs, fontSize: FONT.body } },
+    // g-031: the top of the panel is the human reason for this revision, before any detail.
+    React.createElement(WhySection, { proposal, t }),
     React.createElement('span', { style: { color: TOKENS.labelTertiary, fontSize: FONT.small } },
       t('proposal.baseRevision', { revision: proposal.base_revision })),
     stale
@@ -351,20 +559,15 @@ export function PendingProposalSummary(props: {
           t('proposal.stale.unprovable', staleParams),
         )
       : null,
-    // The change list comes first: it is what the decision is actually about (g-016).
-    React.createElement(ProposalDiffView, { proposal, t }),
-    proposal.note !== undefined && proposal.note !== ''
-      ? React.createElement('span', { style: { color: TOKENS.labelSecondary } },
-          `${t('proposal.note')}: ${proposal.note}`)
-      : null,
-    drifted.length > 0
-      ? React.createElement(Chip, { tone: 'warn', testId: 'proposal-drifted' },
-          `${t('proposal.drifted')}: ${drifted.join(', ')}`)
-      : null,
-    mocks.length > 0
-      ? React.createElement(Chip, { tone: 'warn', testId: 'proposal-mocks' },
-          `${t('proposal.mocks')}: ${mocks.map((item) => item.siblingId).join(', ')}`)
-      : null,
+    // g-016 + g-031: the always-visible verdict band (revision span, destructive count, affected
+    // destructive ids, breaking frozen contracts) stays OUTSIDE the fold, so a collapsed detail never
+    // hides that something is dangerous.
+    React.createElement(
+      'div',
+      { 'data-testid': 'proposal-diff', 'data-proposal': proposal.id, 'data-destructive': summary.destructive ? 'true' : 'false', style: { display: 'flex', flexDirection: 'column', gap: SPACE.xs } },
+      React.createElement(DiffSummaryBand, { summary, t }),
+      React.createElement(ProposalDetailView, { key: detailKey, proposal, summary, t, ...(initialOpen === undefined ? {} : { initialOpen }) }),
+    ),
   );
 }
 

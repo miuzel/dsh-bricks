@@ -21,8 +21,8 @@ import { describe, it } from 'node:test';
 import * as React from 'react';
 
 import { attrOf, blueprintFixture, clippingRegions, cobaltProposalDiff, cobaltProposalFixture, outsideClippingRegions, proposalFixture, render, translations } from './harness.ts';
-import { ProposalBanner, ProposalDiffView } from '../components/ProposalBanner.tsx';
-import { describeProposalChanges } from '../proposal-diff.ts';
+import { PendingProposalSummary, ProposalBanner, ProposalDiffView } from '../components/ProposalBanner.tsx';
+import { describeProposalChanges, describeProposalWhy } from '../proposal-diff.ts';
 import { dictionaryShape, en as enDict, zh as zhDict } from '../i18n.ts';
 import type { Proposal } from '../types.ts';
 
@@ -30,6 +30,26 @@ const noop = (): void => {};
 
 function renderDiff(proposal: Proposal, locale: 'zh' | 'en' = 'zh'): string {
   return render(React.createElement(ProposalDiffView, { proposal, t: translations[locale] }));
+}
+
+/**
+ * Render the whole approve-panel summary (g-031 layout: why section on top, always-visible verdict
+ * band, then the collapsed details). Most assertions below check what the *user* sees in the panel,
+ * so they render the summary rather than the diff in isolation.
+ */
+function renderPanel(proposal: Proposal, locale: 'zh' | 'en' = 'zh'): string {
+  return render(React.createElement(PendingProposalSummary, { proposal, t: translations[locale] }));
+}
+
+/**
+ * The panel markup *after* the user clicks 展开明细. The fold state is a `useState` inside the
+ * component and this suite has no DOM event loop, so the expanded initial state is injected via the
+ * component's `initialOpen` prop — the same fold with its initial value flipped, not a second render
+ * path. (`data-open="true"` is asserted on the real click semantics elsewhere: the button's
+ * `aria-expanded` and the `data-open` attribute are both driven by the same `open` value.)
+ */
+function renderPanelOpen(proposal: Proposal, locale: 'zh' | 'en' = 'zh'): string {
+  return render(React.createElement(PendingProposalSummary, { proposal, t: translations[locale], initialOpen: true }));
 }
 
 /** Text of every element carrying `data-testid="<id>"`, tag-stripped (inner markup included). */
@@ -55,19 +75,20 @@ function regions(markup: string, testId: string): string[] {
 
 describe('criterion 1 — the real prop-0001 diff becomes readable Chinese text', () => {
   it('renders revision span, change count and the destructive entry from the real payload', () => {
-    const markup = renderDiff(cobaltProposalFixture());
+    const markup = renderPanelOpen(cobaltProposalFixture());
     assert.match(markup, /data-testid="proposal-diff"/, 'the diff region must exist at all');
     // `proposal.diff.title` must label the region: a reserved key nobody renders is a key that rots.
     assert.match(markup, /变更内容/, 'the change region carries its section title');
     // fromRevision → toRevision (g-016 requirement 1, last bullet).
     assert.match(markup, /revision 30 → 31/);
     assert.match(markup, /1 项变更/);
-    // The destructive change is destructive, so the rows open by default — the entity is readable.
+    // The destructive change is destructive, so the rows are visible when the details are opened —
+    // the entity is readable there, while the verdict band outside the fold names it even when folded.
     assert.match(markup, /cobalt-telemetry/);
   });
 
   it('names the category and action in Chinese instead of the raw enum', () => {
-    const markup = renderDiff(cobaltProposalFixture());
+    const markup = renderPanelOpen(cobaltProposalFixture());
     const row = regions(markup, 'proposal-diff-change')[0] ?? '';
     assert.match(row, /砖块 · 修改/, `expected 「砖块 · 修改」 in the row, got: ${row}`);
     assert.match(row, /字段：layer/, 'the affected field must be spelled out');
@@ -77,7 +98,7 @@ describe('criterion 1 — the real prop-0001 diff becomes readable Chinese text'
   });
 
   it('renders every change category from a mixed diff (added/removed/modified across all entities)', () => {
-    const markup = renderDiff(proposalFixture({
+    const markup = renderPanelOpen(proposalFixture({
       preview: {
         diff: {
           fromRevision: 1,
@@ -130,23 +151,22 @@ describe('criterion 1 — the real prop-0001 diff becomes readable Chinese text'
 
 describe('criterion 2 — destructive changes are separately highlighted and explain themselves', () => {
   it('flags the region, shows a destructive badge and the Master’s reason verbatim', () => {
-    const markup = renderDiff(cobaltProposalFixture());
-    // Attribute-order independent: the region and the summary band each carry `data-destructive="true"`
-    // on *their own* opening tag. (Was an adjacency regex; the `proposal-diff` node is now a `Section`
-    // whose style attribute sits between the two, so adjacency became an accident of markup order — the
-    // claim being asserted, "this region is marked dangerous", is unchanged and still checked per tag.)
+    // The verdict band ("破坏性变更 1 项", "影响：cobalt-telemetry") is outside the fold and always
+    // visible; the per-row badge and the verbatim reason are read after opening the details.
+    const collapsed = renderPanel(cobaltProposalFixture());
+    const markup = renderPanelOpen(cobaltProposalFixture());
     for (const testId of ['proposal-diff', 'proposal-diff-summary', 'proposal-diff-verdict']) {
-      assert.equal(attrOf(markup, testId, 'data-destructive'), 'true', `${testId} must be marked destructive`);
+      assert.equal(attrOf(collapsed, testId, 'data-destructive'), 'true', `${testId} must be marked destructive`);
     }
-    assert.match(markup, /破坏性变更 1 项/);
-    assert.match(markup, /影响：cobalt-telemetry/);
+    assert.match(collapsed, /破坏性变更 1 项/);
+    assert.match(collapsed, /影响：cobalt-telemetry/);
     assert.match(markup, /破坏性/, 'the per-row destructive badge');
     // The reason is data from the Master: shown verbatim, never paraphrased or translated.
     assert.match(markup, /原因：architectural boundary changed \(layer\)/);
   });
 
   it('distinguishes a destructive row from a benign one inside the same list', () => {
-    const markup = renderDiff(proposalFixture({
+    const markup = renderPanelOpen(proposalFixture({
       preview: {
         diff: {
           fromRevision: 5,
@@ -184,7 +204,7 @@ describe('criterion 2 — destructive changes are separately highlighted and exp
   });
 
   it('says "no destructive change" for a purely additive diff', () => {
-    const markup = renderDiff(proposalFixture({
+    const markup = renderPanel(proposalFixture({
       preview: {
         diff: { fromRevision: 1, toRevision: 2, changes: [{ kind: 'brick_added', entityId: 'n', fields: [], destructive: false }], destructive: false },
         driftedBrickIds: [],
@@ -197,7 +217,7 @@ describe('criterion 2 — destructive changes are separately highlighted and exp
   });
 
   it('surfaces breaking frozen contracts in the always-visible band', () => {
-    const markup = renderDiff(proposalFixture({
+    const markup = renderPanel(proposalFixture({
       preview: {
         diff: { fromRevision: 1, toRevision: 2, changes: [], destructive: true, breakingContractIds: ['auth-api'] },
         driftedBrickIds: [],
@@ -214,7 +234,7 @@ describe('criterion 2 — destructive changes are separately highlighted and exp
 
 describe('criterion 2 — an unreadable or empty diff degrades to an explicit sentence', () => {
   it('renders the unavailable copy when preview.diff is missing entirely', () => {
-    const markup = renderDiff(proposalFixture({ preview: { driftedBrickIds: [], invalidatedSiblingMocks: [] } as never }));
+    const markup = renderPanel(proposalFixture({ preview: { driftedBrickIds: [], invalidatedSiblingMocks: [] } as never }));
     assert.match(markup, /data-testid="proposal-diff"/, 'the region still renders — silence is the bug');
     assert.match(markup, /该提案没有附带变更清单/, 'an explicit fallback sentence, not an empty box');
     assert.equal(regions(markup, 'proposal-diff-change').length, 0);
@@ -224,25 +244,25 @@ describe('criterion 2 — an unreadable or empty diff degrades to an explicit se
     // `null`/absent is distinct from "structurally empty": nothing was written, so the honest sentence is
     // "this proposal carries no change list", which also tells the user what to do about it.
     for (const diff of [null, undefined]) {
-      const markup = renderDiff(proposalFixture({ preview: { diff: diff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
+      const markup = renderPanel(proposalFixture({ preview: { diff: diff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
       assert.match(markup, /该提案没有附带变更清单/, `diff=${String(diff)} must explain the absence`);
       assert.match(markup, /data-testid="proposal-diff-unavailable"/);
     }
     // The whole `preview` object missing is the same case, not a crash.
-    const noPreview = renderDiff(proposalFixture({ preview: undefined as never }));
+    const noPreview = renderPanel(proposalFixture({ preview: undefined as never }));
     assert.match(noPreview, /该提案没有附带变更清单/);
   });
 
   it('treats a structurally empty diff as "no blueprint change"', () => {
     for (const diff of [{}, { changes: [] }, { fromRevision: 1, toRevision: 2, changes: [], destructive: false }]) {
-      const markup = renderDiff(proposalFixture({ preview: { diff: diff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
+      const markup = renderPanelOpen(proposalFixture({ preview: { diff: diff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
       assert.match(markup, /该提案未产生任何蓝图变更/, `diff=${JSON.stringify(diff)} must degrade to the empty sentence`);
       assert.match(markup, /data-testid="proposal-diff-empty"/);
     }
   });
 
   it('never throws on a malformed change entry (garbage in, sentence out)', () => {
-    const markup = renderDiff(proposalFixture({
+    const markup = renderPanelOpen(proposalFixture({
       preview: {
         diff: { fromRevision: 1, toRevision: 2, changes: [null, 42, { kind: 'brick_added' }, { entityId: 'x' }], destructive: false },
         driftedBrickIds: [],
@@ -275,10 +295,13 @@ describe('criterion 2 — the real proposal banner shows the diff next to approv
   };
 
   it('puts the destructive change in the approval panel itself', () => {
+    // g-031: the always-visible verdict band names the destructive entity in the panel; the reason
+    // (data from the Master) lives in the detail rows the user opens.
     const markup = render(React.createElement(ProposalBanner, bannerProps));
     assert.match(markup, /data-testid="proposal-panel"/);
     assert.match(markup, /cobalt-telemetry/);
-    assert.match(markup, /architectural boundary changed \(layer\)/);
+    assert.match(markup, /破坏性变更 1 项/);
+    assert.match(renderPanelOpen(cobaltProposalFixture()), /architectural boundary changed \(layer\)/);
     // The decision controls are still there — the diff complements them, it does not replace them.
     assert.match(markup, /data-testid="approve-proposal"/);
     assert.match(markup, /data-testid="reject-proposal"/);
@@ -289,20 +312,28 @@ describe('criterion 2 — the real proposal banner shows the diff next to approv
       ...bannerProps,
       proposals: [cobaltProposalFixture({ note: '把 telemetry 下沉到 L2' })],
     }));
-    assert.match(withNote, /说明: 把 telemetry 下沉到 L2/);
+    // g-031: the note is now the always-visible "why this revision" text at the top of the panel.
+    assert.match(withNote, /data-testid="proposal-why" data-why-source="note"/);
+    assert.match(withNote, /把 telemetry 下沉到 L2/);
 
     const withoutNote = render(React.createElement(ProposalBanner, bannerProps));
     assert.doesNotMatch(withoutNote, /说明:/, 'no dangling label when the Master sent no note');
+    // The why block is never blank: without a note it falls back to a derived sentence from the
+    // proposal's own facts (title + change facts) — the g-031 "missing" branch is covered below.
+    assert.match(withoutNote, /data-testid="proposal-why" data-why-source="derived"/);
+    assert.match(withoutNote, /Upsert brick cobalt-telemetry/);
   });
 
   it('keeps three pending proposals compact: only the selected one renders its rows', () => {
     const three = ['prop-0001', 'prop-0002', 'prop-0003'].map((id, index) =>
       cobaltProposalFixture({ id, title: `Upsert ${index}`, preview: { diff: cobaltProposalDiff, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
     const markup = render(React.createElement(ProposalBanner, { ...bannerProps, proposals: three }));
-    // Exactly one diff region, one summary band and one row — the unselected proposals stay as buttons.
+    // Exactly one diff region, one summary band and one WHY block — the unselected proposals stay as
+    // buttons; with details folded by default the change rows are not painted.
     assert.equal(regions(markup, 'proposal-diff').length, 1);
     assert.equal(regions(markup, 'proposal-diff-summary').length, 1);
-    assert.equal(regions(markup, 'proposal-diff-change').length, 1);
+    assert.equal(regions(markup, 'proposal-why').length, 1);
+    assert.equal(regions(markup, 'proposal-diff-change').length, 0, 'folded by default: rows wait for 展开明细');
     for (const id of ['prop-0001', 'prop-0002', 'prop-0003']) {
       assert.match(markup, new RegExp(`data-testid="select-proposal-${id}"`));
     }
@@ -347,7 +378,8 @@ describe('N-1 — a large diff cannot scroll the danger signal out of sight', ()
   }
 
   it('keeps the destructive ids and breaking contracts outside every clipping region', () => {
-    const markup = renderDiff(largeDiffWithEdgeRemoval());
+    // The top-level panel (details folded) is where the always-visible verdict band lives.
+    const markup = renderPanel(largeDiffWithEdgeRemoval());
     // Nothing decision-relevant is clipped: the ids and the frozen-contract warning are readable without
     // scrolling, however many changes the proposal carries.
     for (const testId of ['proposal-diff-verdict', 'proposal-diff-destructive', 'proposal-diff-destructive-ids', 'proposal-diff-breaking-contracts']) {
@@ -360,7 +392,7 @@ describe('N-1 — a large diff cannot scroll the danger signal out of sight', ()
   });
 
   it('still bounds the panel: the tally echo is the only clipped region, and it carries no danger', () => {
-    const markup = renderDiff(largeDiffWithEdgeRemoval(28));
+    const markup = renderPanel(largeDiffWithEdgeRemoval(28));
     const clipped = clippingRegions(markup);
     // Height must stay bounded somewhere (three pending proposals must not push the canvas off screen) —
     // but the bound is on the *echo*, not on the warning.
@@ -374,9 +406,9 @@ describe('N-1 — a large diff cannot scroll the danger signal out of sight', ()
 
   it('holds for every language and is independent of change count (a structural, not numeric, fix)', () => {
     for (const extra of [0, 1, 50, 400]) {
-      const markup = renderDiff(largeDiffWithEdgeRemoval(extra));
+      const markup = renderPanel(largeDiffWithEdgeRemoval(extra));
       assert.ok(outsideClippingRegions(markup, 'proposal-diff-destructive-ids'), `extra=${extra} clipped the ids`);
-      const enMarkup = renderDiff(largeDiffWithEdgeRemoval(extra), 'en');
+      const enMarkup = renderPanel(largeDiffWithEdgeRemoval(extra), 'en');
       assert.ok(outsideClippingRegions(enMarkup, 'proposal-diff-destructive-ids'), `extra=${extra} clipped the ids (en)`);
     }
   });
@@ -400,7 +432,7 @@ describe('question 3 — data-open states the default open/collapsed policy', ()
     destructiveChanges: [],
   };
 
-  it('a destructive proposal is expanded by default (data-open="true")', () => {
+  it('a destructive proposal is expanded by default (data-open="true") — the rows are on demand, the danger is outside the fold', () => {
     const markup = renderDiff(cobaltProposalFixture());
     assert.equal(attrOf(markup, 'proposal-diff-details', 'data-open'), 'true');
     assert.equal(attrOf(markup, 'proposal-diff-toggle', 'aria-expanded'), 'true', 'the button agrees with the state');
@@ -417,10 +449,32 @@ describe('question 3 — data-open states the default open/collapsed policy', ()
     assert.equal(regions(markup, 'proposal-diff-change').length, 0, 'nothing is rendered while folded');
   });
 
-  it('switching from a destructive proposal to a safe one folds again (the remount reset)', () => {
-    // Render the banner with the dangerous proposal selected, then with the safe one selected. The detail
-    // component is keyed on proposal identity, so the second render mounts fresh and the default is
-    // re-seated — an expanded danger must never leave the following safe proposal expanded.
+  it('the approve panel starts with its details folded, destructive or not', () => {
+    // g-031: the detail fold is one region (`proposal-details`) holding both the change list and the
+    // impact; its default is collapsed. The destructive verdict lives outside the fold, so a collapsed
+    // destructive proposal still names the danger.
+    const danger = renderPanel(cobaltProposalFixture());
+    assert.equal(attrOf(danger, 'proposal-details', 'data-open'), 'false');
+    assert.equal(attrOf(danger, 'proposal-details-toggle', 'aria-expanded'), 'false');
+    assert.match(regions(danger, 'proposal-diff-destructive')[0] ?? '', /破坏性变更 1 项/);
+    assert.match(regions(danger, 'proposal-why')[0] ?? '', /为什么做这次修订/);
+    const safe = renderPanel(proposalFixture({ preview: { diff: safeDiff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }));
+    assert.equal(attrOf(safe, 'proposal-details', 'data-open'), 'false');
+  });
+
+  it('opens the details on demand: the revision content and the impact section become visible', () => {
+    const opened = renderPanelOpen(cobaltProposalFixture());
+    assert.equal(attrOf(opened, 'proposal-details', 'data-open'), 'true');
+    assert.equal(attrOf(opened, 'proposal-details-toggle', 'aria-expanded'), 'true');
+    assert.match(opened, /变更内容/, 'the change list section is inside the fold');
+    assert.match(opened, /影响面/, 'the impact section is inside the fold');
+    assert.match(opened, /砖块 · 修改/);
+    assert.equal(regions(opened, 'proposal-diff-change').length, 1);
+  });
+
+  it('switching from a destructive proposal to a safe one resets the fold', () => {
+    // The fold is keyed on proposal identity, so the second render mounts fresh with the default
+    // (collapsed) — a stale expansion must never leak from one proposal to the next.
     const base = { approvals: [], questions: [], deciding: false, t: translations.zh, brickTitle: (id: string) => id,
       onSelectProposal: noop, onApprove: noop, onReject: noop, onJump: noop };
     const danger = cobaltProposalFixture();
@@ -428,15 +482,15 @@ describe('question 3 — data-open states the default open/collapsed policy', ()
     const proposals = [danger, safe];
 
     const onDanger = render(React.createElement(ProposalBanner, { ...base, proposals, pendingProposalId: 'prop-0001' }));
-    assert.equal(attrOf(onDanger, 'proposal-diff-details', 'data-open'), 'true');
+    assert.equal(attrOf(onDanger, 'proposal-details', 'data-open'), 'false');
     assert.equal(attrOf(onDanger, 'proposal-diff', 'data-proposal'), 'prop-0001');
 
     const onSafe = render(React.createElement(ProposalBanner, { ...base, proposals, pendingProposalId: 'prop-0002' }));
     assert.equal(attrOf(onSafe, 'proposal-diff', 'data-proposal'), 'prop-0002', 'the safe proposal is the one shown');
-    assert.equal(attrOf(onSafe, 'proposal-diff-details', 'data-open'), 'false', 'the danger expansion must not leak');
+    assert.equal(attrOf(onSafe, 'proposal-details', 'data-open'), 'false', 'the fold state must not leak');
   });
 
-  it('switching back to the dangerous proposal re-opens it', () => {
+  it('switching back to the dangerous proposal keeps the panel at its default (folded, danger named)', () => {
     const base = { approvals: [], questions: [], deciding: false, t: translations.zh, brickTitle: (id: string) => id,
       onSelectProposal: noop, onApprove: noop, onReject: noop, onJump: noop };
     const proposals = [
@@ -444,11 +498,12 @@ describe('question 3 — data-open states the default open/collapsed policy', ()
       proposalFixture({ id: 'prop-0002', title: 'safe one', preview: { diff: safeDiff as never, driftedBrickIds: [], invalidatedSiblingMocks: [] } }),
     ];
     const back = render(React.createElement(ProposalBanner, { ...base, proposals, pendingProposalId: 'prop-0001' }));
-    assert.equal(attrOf(back, 'proposal-diff-details', 'data-open'), 'true');
+    assert.equal(attrOf(back, 'proposal-details', 'data-open'), 'false');
+    assert.match(regions(back, 'proposal-diff-destructive')[0] ?? '', /破坏性变更 1 项/);
   });
 
-  it('the default follows the destructive flag, not the change count', () => {
-    // One dangerous change among many vs one clean change: only the flag may decide the default.
+  it('the default is not decided by the destructive flag or the change count', () => {
+    // One dangerous change among many vs one clean change: both start folded.
     const manySafe = proposalFixture({
       preview: {
         diff: {
@@ -463,6 +518,10 @@ describe('question 3 — data-open states the default open/collapsed policy', ()
     });
     assert.equal(attrOf(renderDiff(manySafe), 'proposal-diff-details', 'data-open'), 'false');
     assert.equal(attrOf(renderDiff(cobaltProposalFixture()), 'proposal-diff-details', 'data-open'), 'true');
+    // In the approve panel both are folded; the destructive verdict band stays visible.
+    assert.equal(attrOf(renderPanel(manySafe), 'proposal-details', 'data-open'), 'false');
+    assert.equal(attrOf(renderPanel(cobaltProposalFixture()), 'proposal-details', 'data-open'), 'false');
+    assert.match(renderPanel(cobaltProposalFixture()), /破坏性变更 1 项/);
   });
 });
 
@@ -476,11 +535,27 @@ describe('criterion 3 — zh/en dictionaries stay key-identical for the new keys
     assert.deepEqual(shape.missingInA, [], 'every en key must exist in zh');
     assert.deepEqual(shape.missingInB, [], 'every zh key must exist in en');
     const diffKeys = Object.keys(zhDict).filter((key) => key.startsWith('proposal.diff.'));
-    assert.ok(diffKeys.length >= 27, `expected the full proposal.diff.* family, got ${diffKeys.length}`);
+    assert.ok(diffKeys.length >= 36, `expected the full proposal.diff.* family, got ${diffKeys.length}`);
+    // g-031: the why/impact families must be symmetric too.
+    for (const prefix of ['proposal.why.', 'proposal.impact.']) {
+      const keys = Object.keys(zhDict).filter((key) => key.startsWith(prefix));
+      assert.ok(keys.length > 0, `${prefix}* keys must exist`);
+      for (const key of keys) {
+        assert.ok(enDict[key] !== undefined && enDict[key] !== '', `${key} must exist in en and not be blank`);
+      }
+    }
     // `revision` and the `tally.*` counters are deliberately language-neutral (`revision 30 → 31`, `+1`):
     // one string is correct for both locales, and forcing a "translation" would be noise. Every other key
     // must actually differ, which is what catches a copy-pasted zh string left in the en dictionary.
-    const neutral = new Set(['proposal.diff.revision', 'proposal.diff.tally.added', 'proposal.diff.tally.removed', 'proposal.diff.tally.modified']);
+    // g-031 adds two more deliberate neutral keys: the note template (`{note}`) and the list joiner.
+    const neutral = new Set([
+      'proposal.diff.revision',
+      'proposal.diff.tally.added',
+      'proposal.diff.tally.removed',
+      'proposal.diff.tally.modified',
+      'proposal.why.note',
+      'proposal.why.factsJoiner',
+    ]);
     for (const key of diffKeys) {
       assert.ok(enDict[key] !== undefined && enDict[key] !== '', `${key} must be translated, not blank`);
       if (!neutral.has(key)) assert.notEqual(enDict[key], zhDict[key], `${key} must not be a copy of the Chinese string`);
@@ -496,6 +571,13 @@ describe('criterion 3 — zh/en dictionaries stay key-identical for the new keys
     assert.match(en, /1 destructive change\(s\)/);
     assert.match(en, /Destructive/);
     assert.doesNotMatch(en, /[砖块层契约破坏原因字段影响]/, 'no Chinese UI copy may leak into the English render');
+    // g-031: the panel's why/detail/impact copy in English.
+    const panel = renderPanelOpen(cobaltProposalFixture(), 'en');
+    assert.match(panel, /Why this revision/);
+    assert.match(panel, /Show details|Hide details/);
+    assert.match(panel, /What changes/);
+    assert.match(panel, /Impact/);
+    assert.doesNotMatch(panel, /[为什么做这次修订展开明细收起修订内容影响面]/, 'no Chinese UI copy may leak into the English panel');
   });
 });
 
@@ -688,5 +770,114 @@ describe('g-019 — the banner shows how far a pending proposal has drifted', ()
   it('renders no verdict at all when the current revision is unknown (loading)', () => {
     const markup = render(React.createElement(ProposalBanner, bannerProps));
     assert.equal(regions(markup, 'proposal-stale').length, 0, 'absence of data must not read as "up to date"');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// g-031 — why this revision on top, details + impact folded underneath
+// ---------------------------------------------------------------------------
+
+describe('g-031 — the approve panel leads with why, folds the detail', () => {
+  it('leads with the always-visible why block, sourced from the note when present', () => {
+    const markup = renderPanel(cobaltProposalFixture({ note: '把 telemetry 下沉到 L2' }));
+    assert.match(markup, /data-testid="proposal-why" data-why-source="note"/);
+    // The note is shown verbatim, with no `说明:` prefix anymore.
+    assert.match(markup, /把 telemetry 下沉到 L2/);
+    assert.doesNotMatch(markup, /说明:/);
+    // The why block precedes the diff region (it is the top of the panel).
+    assert.ok(markup.indexOf('data-testid="proposal-why"') < markup.indexOf('data-testid="proposal-diff"'));
+    // It is rendered even while the details are folded.
+    assert.equal(attrOf(markup, 'proposal-details', 'data-open'), 'false');
+  });
+
+  it('falls back to a derived sentence when the note is absent (never blank, never throws)', () => {
+    const markup = renderPanel(cobaltProposalFixture());
+    assert.match(markup, /data-testid="proposal-why" data-why-source="derived"/);
+    const text = regions(markup, 'proposal-why')[0] ?? '';
+    assert.ok(text.trim().length > 0, 'the why block must never be empty');
+    // Derived from the title and the change facts: the title is quoted and the count is named.
+    assert.match(text, /Upsert brick cobalt-telemetry/);
+    assert.match(text, /1 项变更/);
+    assert.match(text, /破坏性/);
+  });
+
+  it('states missing when neither a note nor any facts exist', () => {
+    const bare = proposalFixture({
+      title: '',
+      note: undefined,
+      preview: { diff: { changes: [] }, driftedBrickIds: [], invalidatedSiblingMocks: [] },
+    });
+    const markup = renderPanel(bare);
+    assert.match(markup, /data-testid="proposal-why" data-why-source="missing"/);
+    assert.match(markup, /没有附带修订理由/);
+  });
+
+  it('makes a destructive proposal the same: danger stays outside the fold, details wait for the click', () => {
+    const collapsed = renderPanel(cobaltProposalFixture());
+    assert.equal(attrOf(collapsed, 'proposal-details', 'data-open'), 'false');
+    // Danger is still named in the always-visible band while the details are folded.
+    assert.match(regions(collapsed, 'proposal-diff-destructive')[0] ?? '', /破坏性变更 1 项/);
+    assert.match(regions(collapsed, 'proposal-diff-destructive-ids')[0] ?? '', /cobalt-telemetry/);
+    assert.equal(regions(collapsed, 'proposal-diff-change').length, 0, 'rows live inside the fold');
+    // Opening the details reveals the change content and the impact section.
+    const opened = renderPanelOpen(cobaltProposalFixture());
+    assert.match(opened, /变更内容/);
+    assert.match(opened, /影响面/);
+    assert.equal(regions(opened, 'proposal-diff-change').length, 1);
+  });
+
+  it('names the impact as consequences inside the fold — drifted bricks, mocks, broken frozen contracts', () => {
+    const markup = renderPanelOpen(proposalFixture({
+      preview: {
+        diff: {
+          fromRevision: 1,
+          toRevision: 2,
+          changes: [{ kind: 'contract_status_changed', entityId: 'auth-api', fields: ['status'], destructive: true, reason: 'frozen -> breaking' }],
+          destructive: true,
+          breakingContractIds: ['auth-api'],
+        },
+        driftedBrickIds: ['api-gateway', 'auth-core'],
+        invalidatedSiblingMocks: [{ siblingId: 'billing-system', mockPath: 'mocks/billing-system', contractIds: ['billing-api'] }],
+      },
+    }));
+    const impact = regions(markup, 'proposal-impact')[0] ?? '';
+    assert.match(impact, /会被置为 drifted 的砖块/);
+    assert.match(impact, /api-gateway, auth-core/);
+    assert.match(impact, /需要同步更新的 Mock/);
+    assert.match(impact, /billing-system/);
+    assert.match(impact, /会被破坏的已冻结契约/);
+    assert.match(impact, /auth-api/);
+    // The breaking contract is also still named in the always-visible verdict band (g-016).
+    assert.match(regions(markup, 'proposal-diff-breaking-contracts')[0] ?? '', /auth-api/);
+    // While folded, the impact is not painted.
+    const folded = renderPanel(proposalFixture({
+      preview: {
+        diff: { fromRevision: 1, toRevision: 2, changes: [], destructive: false },
+        driftedBrickIds: ['api-gateway'],
+        invalidatedSiblingMocks: [{ siblingId: 'billing-system', mockPath: 'mocks/billing-system', contractIds: ['billing-api'] }],
+      },
+    }));
+    assert.equal(regions(folded, 'proposal-impact').length, 0);
+  });
+
+  it('degrades a proposal with no preview to an explicit impact sentence (old proposals)', () => {
+    const legacy = proposalFixture({ preview: undefined as never });
+    const markup = renderPanelOpen(legacy);
+    assert.match(markup, /没有附带变更清单/);
+    assert.equal(regions(markup, 'proposal-impact').length, 1, 'the impact section still renders its sentence');
+    assert.match(regions(markup, 'proposal-impact-none')[0] ?? '', /没有附带变更清单|无法判断影响面/);
+  });
+
+  it('describeProposalWhy is a pure projection with the documented provenance', () => {
+    assert.equal(describeProposalWhy(cobaltProposalFixture({ note: 'reason' })).source, 'note');
+    assert.equal(describeProposalWhy(cobaltProposalFixture({ note: '   ' })).source, 'derived', 'whitespace note falls through');
+    assert.equal(describeProposalWhy(cobaltProposalFixture({ note: '' })).source, 'derived');
+    const missing = describeProposalWhy(proposalFixture({
+      title: '',
+      note: undefined,
+      preview: { diff: { changes: [] }, driftedBrickIds: [], invalidatedSiblingMocks: [] },
+    }));
+    assert.equal(missing.source, 'missing');
+    assert.equal(missing.text.key, 'proposal.why.missing');
   });
 });
