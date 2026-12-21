@@ -34,7 +34,7 @@
  * @module host/activation
  */
 
-import type { AgentLike, Context } from './types.ts';
+import type { ActivationSignal, AgentLike, Context } from './types.ts';
 
 /** The skill whose load makes a session a bricks-master. */
 export const MASTER_SKILL_NAME = 'dsh-bricks-master';
@@ -58,7 +58,7 @@ export type ActivationReason = 'skill-tool' | 'skill-invocation' | 'restored';
 export class ActivationRegistry {
   private readonly activated = new Map<AgentLike, ActivationReason>();
   private readonly listeners = new Set<
-    (agent: AgentLike, reason: ActivationReason, info: { readonly isNew: boolean }) => void
+    (agent: AgentLike, reason: ActivationReason, info: ActivationSignal) => void
   >();
 
   /**
@@ -67,13 +67,17 @@ export class ActivationRegistry {
    * Listeners hear **every** `activate` attempt, with `isNew` telling them whether it was the
    * transition. Re-triggers/reloads must not be conflated with a first activation.
    */
-  activate(agent: AgentLike | undefined, reason: ActivationReason): boolean {
+  activate(agent: AgentLike | undefined, reason: ActivationReason, signal: { readonly inStep?: boolean } = {}): boolean {
     if (agent === undefined || agent === null) return false;
     const isNew = !this.activated.has(agent);
     if (isNew) this.activated.set(agent, reason);
     for (const listener of [...this.listeners]) {
       try {
-        listener(agent, reason, { isNew });
+        // g-034: `inStep` tells the notice router whether this activation happened inside an
+        // `agent/pre-step` waterfall (the running model may settle on a final answer in that same
+        // step) or after the step's pre-step (a tool result / session observation: the model's next
+        // action is a tool call, so next-step context is read).
+        listener(agent, reason, { isNew, inStep: signal.inStep });
       } catch {
         // A listener failure must not un-activate the session it was told about.
       }
@@ -107,7 +111,7 @@ export class ActivationRegistry {
   }
 
   onActivate(
-    listener: (agent: AgentLike, reason: ActivationReason, info: { readonly isNew: boolean }) => void,
+    listener: (agent: AgentLike, reason: ActivationReason, info: ActivationSignal) => void,
   ): () => void {
     this.listeners.add(listener);
     return () => {
@@ -184,7 +188,10 @@ export function registerActivation(
         const isError = (result as { readonly isError?: unknown } | null | undefined)?.isError === true;
         if (isError) return;
         if (skillNameFromResult(exec.arguments, result) !== MASTER_SKILL_NAME) return;
-        registry.activate(exec.agent, 'skill-tool');
+        // A tool result settles *during* a running step, after its pre-step; the model continues
+        // with another model call. Marked `inStep: false` (g-034) so the notice takes the
+        // next-step-context path without forcing an extra step.
+        registry.activate(exec.agent, 'skill-tool', { inStep: false });
       }) as never),
     );
   } catch (error) {
@@ -206,7 +213,9 @@ export function registerActivation(
         if (source === undefined || source === null) return;
         if (source.kind !== 'skill-invocation') return;
         if (source.name !== MASTER_SKILL_NAME) return;
-        registry.activate(liveAgentOf(ctx, sessionId), 'skill-invocation');
+        // Observed on the session log: the host already committed the `user/message` the gesture
+        // produced, so this fires after the step's pre-step too (g-034).
+        registry.activate(liveAgentOf(ctx, sessionId), 'skill-invocation', { inStep: false });
       }) as never),
     );
   } catch (error) {
@@ -234,7 +243,10 @@ export function registerActivation(
         const agent = payload.agent;
         if (agent !== undefined && !registry.isActivated(agent)) {
           const source = gestureIn(payload.messages ?? []);
-          if (source !== null) registry.activate(agent, source);
+          // Inside the pre-step waterfall: the step's inbox batch is already claimed and its tool
+          // catalogue frozen. The notice can only be read by the next step — and only if the model
+          // continues; g-034 routes this case to `steer` (see `noteActivationTiming`).
+          if (source !== null) registry.activate(agent, source, { inStep: true });
         }
         // Never swallow the step: this listener observes and records, it does not decide.
         return next();

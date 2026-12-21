@@ -436,7 +436,8 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
     // the one-step lag as a gating policy and burn a step hunting for a way to re-inject the tools.
     // `sessionId` is bound here rather than re-derived in the helper: the message id must name the
     // session the notice lands in (g-015).
-    noteActivationTiming(agent, { sessionId, nextSeq: nextMessageSeq }, reason, panel.length, log);
+    // g-034: `info.inStep` selects the delivery channel — see `noteActivationTiming`.
+    noteActivationTiming(agent, { sessionId, nextSeq: nextMessageSeq }, reason, panel.length, info.inStep === true, log);
   });
 
   // -- passive observation (§6.4) + activation -----------------------------
@@ -725,18 +726,64 @@ export function apply(ctx: Context, config?: BricksPluginConfig): BricksPluginHa
  * it by hitting `unknown tool` reasonably concludes the opposite ("tools are gated; find a way to
  * re-inject them") and wastes a step. This notice removes that guess.
  *
- * Delivered through `agent.followup(...)` with a `source.kind` of its own, so it is a normal,
- * model-visible, logged message rather than a hidden mutation of the step. A host without `followup`
- * (or a stand-in Agent) degrades silently: the notice is an aid, never a correctness dependency.
+ * **Delivery (g-034).** The notice is next-step context, not a queued next-turn message.
+ * `agent.followup(...)` is `send(message, 'next-turn', true)`: the host makes it "the sole ordinary
+ * message of its own turn" — when the Master is already running a turn, the notice sits behind that
+ * whole turn and arrives long after the tools it announces. The host's delivery methods
+ * (`dsh-agent-loop/src/agent.ts`):
+ *
+ * - `inject(m)` = `send(m, 'next-step', false)`: claimed by a running driver at the **next pre-step**
+ *   (`Inbox.claim` drains `next-step` on every step boundary), no wake-up. This is the delivery for
+ *   an activation that happens *after* the step's pre-step — a `skill` tool result, or the
+ *   `session/event` observation of the `/dsh-bricks-master` gesture. The model's next action in
+ *   that step is a tool call, so the next pre-step is guaranteed to claim the notice. An idle
+ *   driver leaves it pending until follow-up/steering wakes it (it is not lost).
+ * - `steer(m)` = `send(m, 'next-step', true)`: the same next-step claim, reached with a wake-up.
+ *   When activation happens inside the `agent/pre-step` waterfall itself (the gesture is the step's
+ *   first message, g-013 ①), that step's inbox batch has **already** been claimed, and the model of
+ *   that step may answer with no tool call. The turn loop then checks `inbox.nextStep.length === 0`
+ *   and closes the turn: a plain `inject` would sit unread until some later turn (or be discarded
+ *   by cancellation/disposal), while the narration in this turn would describe tools that never
+ *   arrived. With `steer`, the next-step queue is non-empty, so the loop opens exactly one more step
+ *   (still the same turn; `turn()` only re-enters when `inbox.hasPending`, and the steer's wake-up
+ *   also covers the idle-driver case). The model reads the notice and the tools in that step. That
+ *   is the price of "the model must learn the timing in this turn": one extra step, only on this
+ *   path.
+ * - `followup(m)`: the last resort for a host without `inject`/`steer`; it never loses the notice,
+ *   only delays it.
+ *
+ * Fallback order: `inject` → `steer` → `followup` on the running-turn path, `steer` → `inject` →
+ * `followup` inside the step (a host with only `inject` gets it there too: never lost, possibly
+ * late). The message is the same `{ id, role, content, source }` shape on every channel; its
+ * `source.kind` stays `dsh-bricks-activation-notice` and its id stays session-unique and replayable
+ * (g-015), so a channel switch does not change what the session log contains. A host without any of
+ * the three (a stand-in Agent) degrades silently: the notice is an aid, never a correctness
+ * dependency.
  */
 function noteActivationTiming(
   agent: AgentLike,
   identity: { readonly sessionId: string; readonly nextSeq: () => number },
   reason: ActivationReason,
   toolCount: number,
+  inStep: boolean,
   log: (message: string) => void,
 ): void {
-  if (typeof (agent as { followup?: unknown }).followup !== 'function') return;
+  const surface = agent as AgentLike & {
+    readonly inject?: unknown;
+    readonly steer?: unknown;
+    readonly followup?: unknown;
+  };
+  const canInject = typeof surface.inject === 'function';
+  const canSteer = typeof surface.steer === 'function';
+  const canFollowup = typeof surface.followup === 'function';
+  // Preferred channel order per delivery context; the first available function wins.
+  const order: readonly ('inject' | 'steer' | 'followup')[] = inStep
+    ? ['steer', 'inject', 'followup']
+    : ['inject', 'steer', 'followup'];
+  const channel = order.find(
+    (name) => (name === 'inject' && canInject) || (name === 'steer' && canSteer) || (name === 'followup' && canFollowup),
+  );
+  if (channel === undefined) return;
   const text = [
     `[dsh-bricks] ${MASTER_SKILL_NAME} is loaded (activation: ${reason}). ${toolCount} brick_* tools are now granted to this session.`,
     '',
@@ -753,13 +800,16 @@ function noteActivationTiming(
     'Read `prompts/master-skill.md` for the working loop.',
   ].join('\n');
   try {
-    agent.followup({
-      // Same reason as `notifyMaster`: a follow-up without an `id` is unreadable on replay (g-015).
+    const message = {
+      // Same reason as `notifyMaster`: a message without an `id` is unreadable on replay (g-015).
       id: makeMessageId('dsh-bricks-activation-notice', identity.sessionId, `notice-${identity.nextSeq()}`),
       role: 'user',
       content: [{ type: 'text', text }],
       source: { kind: 'dsh-bricks-activation-notice', name: MASTER_SKILL_NAME, reason },
-    });
+    } as const;
+    if (channel === 'inject') surface.inject!(message);
+    else if (channel === 'steer') surface.steer!(message);
+    else surface.followup!(message);
   } catch (error) {
     log(`dsh-bricks: activation notice could not be delivered (${String(error)})`);
   }

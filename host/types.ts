@@ -97,6 +97,23 @@ export interface AgentLike {
    */
   readonly ctx?: Context | undefined;
   followup(message: UserMessage): void;
+  /**
+   * g-034: queue model-facing context for the **next pre-step without waking the driver**
+   * (`dsh-agent-loop/src/agent.ts`: `inject(input) = send(input, 'next-step', false)`). A running
+   * driver claims it at the next step boundary; an idle driver leaves it pending until some waking
+   * input arrives. Optional: older hosts and the hand-rolled stand-ins only carry `followup`.
+   */
+  inject?(message: UserMessage): void;
+  /**
+   * g-034: steering for the nearest step (`send(input, 'next-step', true)`). Like `inject` it is
+   * claimed at the next step boundary; unlike `inject` it wakes an idle driver, and a wake-up is
+   * what a step that is already closing cannot swallow. The fallback when `inject` is absent, and
+   * the delivery used when the notice is raised inside the `agent/pre-step` waterfall itself (the
+   * step's inbox batch is already claimed there, and the model may settle on a final answer this
+   * step, which would close the turn with the context unread). Optional for the same reason as
+   * `inject`.
+   */
+  steer?(message: UserMessage): void;
 }
 
 /**
@@ -123,6 +140,26 @@ export interface UserMessage {
   readonly id: string;
   readonly content: readonly ContentBlock[];
   readonly source?: unknown;
+}
+
+/**
+ * What the ActivationRegistry listener is told about *who* is activating and *how* (g-034).
+ *
+ * `inStep` is the delivery-context fact the notice routing needs:
+ * - `true`  — activation was triggered from inside an `agent/pre-step` waterfall. The host has
+ *             already claimed this step's inbox batch and captured its tool catalogue; the notice
+ *             can only be read by the **next** step, and if the model settles on a final answer
+ *             this step the turn would close without ever reading pending `inject` context.
+ * - `false` — activation was triggered from a tool result (`tools/result` on `skill`) or an
+ *             observation of the session log (`session/event` on the host-injected skill gesture).
+ *             Both land during a running turn, *after* that step's pre-step; the model's next action
+ *             is a tool call or a continued step, so `next-step` context is read at the next pre-step.
+ * - `undefined` — the caller did not know (a hand-driven `registry.activate`); treated as a
+ *             running-turn activation.
+ */
+export interface ActivationSignal {
+  readonly isNew: boolean;
+  readonly inStep?: boolean | undefined;
 }
 
 /** Setup callback invoked with the *scoped* agent context while the session is built. */

@@ -25,9 +25,10 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { createHarness, blueprintFixture } from './harness.ts';
-import { emitScopedWaterfall } from './mock-host.ts';
+import { MockAgent, emitScopedWaterfall, emitSessionEvent, emitToolResult } from './mock-host.ts';
 import { gestureIn, MASTER_SKILL_NAME } from '../activation.ts';
 import { MASTER_TOOL_NAMES } from '../tools.ts';
+import type { UserMessage } from '../types.ts';
 
 const MASTER = 'session-master';
 /** A session that has never called a tool, so it is still unactivated (the precondition these tests need). */
@@ -35,12 +36,67 @@ const FRESH = 'session-fresh';
 
 /**
  * Ensure the session is backed by a live `MockAgent` (not a non-addressable stand-in), so a
- * `followup` notice is actually recorded — a stand-in silently drops it.
+ * notice delivered through `inject` / `steer` / `followup` is actually recorded — a stand-in
+ * silently drops it.
  */
 async function liveAgent(h: ReturnType<typeof createHarness>, sessionId: string): Promise<void> {
   if (h.agents.get(sessionId as never) !== undefined) return;
-  // Deliberately *not* disposed: `followupsOf` reads a live Agent's recorded messages.
+  // Deliberately *not* disposed: the `*Of` readers read a live Agent's recorded messages.
   await h.agents.create({ sessionId: sessionId as never });
+}
+
+/**
+ * The activation notice as delivered through **any** channel (g-034): `inject` (next-step context),
+ * `steer` (next-step steering) or `followup` (old-host fallback). One notice must appear in exactly
+ * one of them.
+ */
+function noticeChannels(h: ReturnType<typeof createHarness>, sessionId: string): {
+  readonly injected: readonly UserMessage[];
+  readonly steered: readonly UserMessage[];
+  readonly followedUp: readonly UserMessage[];
+  readonly all: readonly UserMessage[];
+} {
+  const isNotice = (message: UserMessage): boolean =>
+    (message.source as { kind?: unknown } | undefined)?.kind === 'dsh-bricks-activation-notice';
+  const injected = h.agents.injectionsOf(sessionId).filter(isNotice);
+  const steered = h.agents.steersOf(sessionId).filter(isNotice);
+  const followedUp = h.agents.followupsOf(sessionId).filter(isNotice);
+  return { injected, steered, followedUp, all: [...injected, ...steered, ...followedUp] };
+}
+
+/** The single activation notice one session received (fails loudly on zero or duplicates). */
+function theNotice(h: ReturnType<typeof createHarness>, sessionId: string): UserMessage {
+  const { all } = noticeChannels(h, sessionId);
+  assert.equal(all.length, 1, `expected exactly one activation notice across inject/steer/followup, got ${all.length}`);
+  return all[0]!;
+}
+
+/** Extract the plain text of one notice. */
+function noticeText(message: UserMessage): string {
+  return (message.content as { type: string; text?: string }[])
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text ?? '')
+    .join('\n');
+}
+
+/** The live `MockAgent` behind a session (with its g-034 instrumentation). */
+function mockAgent(h: ReturnType<typeof createHarness>, sessionId: string): MockAgent {
+  const agent = h.agents.get(sessionId as never);
+  assert.ok(agent instanceof MockAgent, `session ${sessionId} must have a live MockAgent`);
+  return agent;
+}
+
+/** Emit the `skill` tool result that activates a live session while its turn is running. */
+function skillToolResult(h: ReturnType<typeof createHarness>, sessionId: string): void {
+  emitToolResult(
+    {
+      callId: 'skill-load',
+      name: 'skill',
+      arguments: { name: MASTER_SKILL_NAME },
+      agent: mockAgent(h, sessionId),
+    },
+    { name: MASTER_SKILL_NAME, content: '' },
+  );
 }
 
 /** Feed one `agent/pre-step` payload through the registered waterfall, as the host loop does. */
@@ -173,16 +229,8 @@ describe('g-013 ① — the model is told the timing, not left to guess', () => 
       await liveAgent(h, FRESH);
       await step(h, FRESH, [gestureMessage(true)]);
 
-      const followups = h.agents.followupsOf(FRESH);
-      const notice = followups.find((message) => {
-        const source = message.source as { kind?: unknown } | undefined;
-        return source?.kind === 'dsh-bricks-activation-notice';
-      });
-      assert.ok(notice !== undefined, 'a notice must reach the model');
-      const text = (notice.content as { type: string; text?: string }[])
-        .filter((block) => block.type === 'text')
-        .map((block) => block.text ?? '')
-        .join('\n');
+      const notice = theNotice(h, FRESH);
+      const text = noticeText(notice);
 
       // The three facts the model needs, asserted as text it can actually act on.
       assert.match(text, /next step/i);
@@ -204,11 +252,11 @@ describe('g-013 ① — the model is told the timing, not left to guess', () => 
       await liveAgent(h, FRESH);
       await step(h, FRESH, [gestureMessage(true)]);
       await step(h, FRESH, [gestureMessage(true)]);
-      const notices = h.agents.followupsOf(FRESH).filter((message) => {
-        const source = message.source as { kind?: unknown } | undefined;
-        return source?.kind === 'dsh-bricks-activation-notice';
-      });
-      assert.equal(notices.length, 1, 'activation is a transition, so the notice is delivered once');
+      assert.equal(
+        noticeChannels(h, FRESH).all.length,
+        1,
+        'activation is a transition, so the notice is delivered once across every channel',
+      );
     } finally {
       h.dispose();
     }
@@ -254,11 +302,7 @@ describe('g-013 ① — the wasted step: before vs after', () => {
       // but the session is activated and the model is told what that means.
       await liveAgent(h, FRESH);
       await step(h, FRESH, [gestureMessage(true)]);
-      const notice = h.agents.followupsOf(FRESH).find((message) => {
-        const source = message.source as { kind?: unknown } | undefined;
-        return source?.kind === 'dsh-bricks-activation-notice';
-      });
-      assert.ok(notice !== undefined, 'the model knows in step 1 that the tools arrive next step');
+      assert.ok(theNotice(h, FRESH) !== undefined, 'the model knows in step 1 that the tools arrive next step');
 
       // Step 2: tools are declared — no probing, no hunting.
       assert.equal(visibleTools(h, FRESH).length, MASTER_TOOL_NAMES.length);
@@ -270,6 +314,167 @@ describe('g-013 ① — the wasted step: before vs after', () => {
         false,
         'the new sequence contains no wasted `unknown tool` exchange',
       );
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+// ===========================================================================
+// g-034 — the notice is next-step context, not a queued next-turn message
+// ===========================================================================
+
+describe('g-034 — notice delivery: next-step context, not a queued turn', () => {
+  it('a skill result inside a running turn injects the notice (no followup, no new turn)', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
+      await liveAgent(h, FRESH);
+      const agent = mockAgent(h, FRESH);
+      agent.statusValue = 'running';
+
+      const followupsBefore = h.agents.followupsOf(FRESH).length;
+      const turnsBefore = agent.turns;
+      skillToolResult(h, FRESH);
+
+      const channels = noticeChannels(h, FRESH);
+      assert.equal(channels.injected.length, 1, 'the running turn gets the notice as next-step context');
+      assert.equal(channels.steered.length, 0, 'no steering is needed when inject is available');
+      assert.equal(channels.followedUp.length, 0, 'and nothing is queued as a next-turn follow-up');
+      assert.equal(h.agents.followupsOf(FRESH).length, followupsBefore, 'followupsOf does not grow');
+      assert.equal(agent.turns, turnsBefore, 'inject does not start a turn');
+      assert.equal(agent.steeredSteps, 0, 'and it does not force an extra step');
+
+      // The notice still carries g-013's guidance and the replayable identity (g-015).
+      const notice = channels.injected[0]!;
+      const text = noticeText(notice);
+      assert.match(text, /next step/i);
+      assert.match(text, new RegExp(`${MASTER_TOOL_NAMES.length} brick_\\* tools`));
+      assert.match(text, /unknown tool/i);
+      assert.match(text, /do \*\*not\*\* look for a way to re-inject/i);
+      assert.match(text, /brick_get_blueprint/);
+      assert.equal((notice.source as { kind?: unknown }).kind, 'dsh-bricks-activation-notice');
+      assert.ok(notice.id.includes(FRESH), 'the id names the session it lands in');
+      assert.equal(notice.role, 'user');
+      assert.deepEqual(Object.keys(notice).sort(), ['content', 'id', 'role', 'source'], 'messageValue shape');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('the session-event observation of the gesture injects too (it fires after the pre-step)', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
+      await liveAgent(h, FRESH);
+      emitSessionEvent(
+        { id: FRESH },
+        { type: 'user/message', data: { source: { kind: 'skill-invocation', name: MASTER_SKILL_NAME } } },
+      );
+      const channels = noticeChannels(h, FRESH);
+      assert.equal(channels.injected.length, 1, '/dsh-bricks-master gesture → next-step context');
+      assert.equal(channels.followedUp.length, 0);
+      assert.equal(h.agents.followupsOf(FRESH).length, 0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('activation inside the agent/pre-step waterfall steers, so a final answer cannot swallow the notice', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
+      await liveAgent(h, FRESH);
+      const agent = mockAgent(h, FRESH);
+      agent.statusValue = 'running';
+
+      await step(h, FRESH, [gestureMessage(true)]);
+
+      // In-step: the host has already claimed this step's inbox batch. A plain `inject` would sit
+      // in `next-step` and be dropped by the turn loop if the model answers without a tool call
+      // (`if (turnEnds && inbox.nextStep.length === 0) break`), so this path steers.
+      const channels = noticeChannels(h, FRESH);
+      assert.equal(channels.steered.length, 1, 'the in-step gesture steers the model through one more step');
+      assert.equal(channels.injected.length, 0, 'not injected — it would not be read before the turn closes');
+      assert.equal(channels.followedUp.length, 0, 'and never queued as a next-turn follow-up');
+      assert.equal(agent.steeredSteps, 1, 'exactly one extra step is forced');
+      assert.equal(agent.turns, 0, 'steering stays inside the current turn (no turn count increase)');
+      assert.equal(h.agents.followupsOf(FRESH).length, 0, 'followupsOf stays empty');
+      assert.equal((theNotice(h, FRESH).source as { kind?: unknown }).kind, 'dsh-bricks-activation-notice');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('no inject on an old host: a running-turn activation degrades to steer (not lost, not queued)', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
+      await liveAgent(h, FRESH);
+      const agent = mockAgent(h, FRESH);
+      agent.setInjectAvailable(false);
+
+      skillToolResult(h, FRESH);
+
+      const channels = noticeChannels(h, FRESH);
+      assert.equal(channels.steered.length, 1, 'steer is the next-best next-step channel');
+      assert.equal(channels.injected.length, 0);
+      assert.equal(channels.followedUp.length, 0, 'no next-turn queueing while steer exists');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('no inject and no steer: the notice degrades to followup and is not lost', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
+      await liveAgent(h, FRESH);
+      const agent = mockAgent(h, FRESH);
+      agent.setInjectAvailable(false);
+      agent.setSteerAvailable(false);
+
+      skillToolResult(h, FRESH);
+      await step(h, FRESH, [gestureMessage(true)]); // already activated: no second notice
+
+      const channels = noticeChannels(h, FRESH);
+      assert.equal(channels.followedUp.length, 1, 'followup is the last resort, and it delivers');
+      assert.equal(channels.injected.length, 0);
+      assert.equal(channels.steered.length, 0);
+      assert.deepEqual(Object.keys(channels.followedUp[0]!).sort(), ['content', 'id', 'role', 'source']);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('simulated host loop: an injected notice is claimed at the next pre-step of the same turn', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() }, FRESH);
+      await h.call('brick_claim_master', {}, FRESH);
+      await liveAgent(h, FRESH);
+      const agent = mockAgent(h, FRESH);
+      agent.statusValue = 'running';
+
+      // Step N: the skill tool call settles; the notice is queued as next-step context.
+      skillToolResult(h, FRESH);
+      const pending = [...h.agents.injectionsOf(FRESH)];
+      assert.equal(pending.length, 1);
+      assert.equal(h.agents.followupsOf(FRESH).length, 0, 'nothing is waiting for a new turn');
+
+      // Step N+1 pre-step: the loop claims the pending next-step batch (`Inbox.claim` drains
+      // `next-step` at every step boundary) — the notice is in this step's messages, and the
+      // tool catalogue of this step already contains the granted brick_* tools.
+      await step(h, FRESH, [pending[0]!]);
+      assert.match(noticeText(pending[0]!), new RegExp(`${MASTER_TOOL_NAMES.length} brick_\\* tools`));
+      assert.equal(h.registry.namesFor(h.agentOf(FRESH)).length, MASTER_TOOL_NAMES.length, 'tools are declared in that step');
+      assert.equal(h.agents.followupsOf(FRESH).length, 0, 'still no follow-up: the notice rode the step boundary');
+      assert.equal(agent.turns, 0, 'the whole exchange stayed inside the running turn');
     } finally {
       h.dispose();
     }

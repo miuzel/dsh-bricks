@@ -526,6 +526,23 @@ export class MockAgents implements AgentRegistry {
     const live = this.lives.get(id);
     return live instanceof MockAgent ? live.followups : [];
   }
+
+  /**
+   * g-034: every `inject` message queued as next-step context to a live Agent, in order.
+   *
+   * `inject` is `send(message, 'next-step', false)`: it queues context, it does not wake the driver,
+   * and it does not produce a turn. `followups` therefore stays unchanged for an injected notice.
+   */
+  injectionsOf(id: string): readonly UserMessage[] {
+    const live = this.lives.get(id);
+    return live instanceof MockAgent ? live.injections : [];
+  }
+
+  /** g-034: every `steer` message (next-step steering, wakes the driver) for a live Agent. */
+  steersOf(id: string): readonly UserMessage[] {
+    const live = this.lives.get(id);
+    return live instanceof MockAgent ? live.steers : [];
+  }
 }
 
 export class MockAgent implements AgentLike {
@@ -534,6 +551,24 @@ export class MockAgent implements AgentLike {
   /** Agent-scoped context assigned when the Agent is materialized (g-023). */
   ctx?: Context | undefined;
   readonly followups: UserMessage[] = [];
+  /** g-034: `inject` = next-step context (no wake-up, no turn). */
+  readonly injections: UserMessage[] = [];
+  /** g-034: `steer` = next-step steering (wakes the driver). */
+  readonly steers: UserMessage[] = [];
+  /**
+   * g-034: old-host capability switches. Set to `false` to make `inject` / `steer` *absent* on this
+   * Agent instance (the method stays on the prototype unless shadowed), so a test can exercise the
+   * degradation path (`steer` → `followup`, or `followup` alone) against the same Agent shape.
+   * Assign an own `undefined` property for `false`; deleting the shadow restores the method.
+   */
+  setInjectAvailable(available: boolean): void {
+    if (available) delete (this as { inject?: unknown }).inject;
+    else (this as { inject?: unknown }).inject = undefined;
+  }
+  setSteerAvailable(available: boolean): void {
+    if (available) delete (this as { steer?: unknown }).steer;
+    else (this as { steer?: unknown }).steer = undefined;
+  }
   /** The `agentOptions` the Agent was created/resumed with (kept, never flattened). */
   private readonly options: AgentOptions | undefined;
   /**
@@ -591,6 +626,27 @@ export class MockAgent implements AgentLike {
     this.turns += 1;
     this.lastTurnError = null;
   }
+
+  /**
+   * g-034: `inject(message)` = `send(message, 'next-step', false)`. Queues model-facing context for
+   * the next pre-step without waking the driver and without producing a turn: recorded for
+   * assertions, `turns`/`followups` unchanged.
+   */
+  inject(message: UserMessage): void {
+    this.injections.push(message);
+  }
+
+  /**
+   * g-034: `steer(message)` = `send(message, 'next-step', true)`. Steering for the nearest step:
+   * recorded, and counted as a step of the current turn (not a new turn), so `turns` still does not
+   * grow but the delivery is distinguishable from `inject`.
+   */
+  steer(message: UserMessage): void {
+    this.steers.push(message);
+    this.steeredSteps += 1;
+  }
+  /** Number of steps forced by steering (g-034 instrumentation). */
+  steeredSteps = 0;
 }
 
 /** The host's exact `preStep` refusal text, so tests can match the real string. */

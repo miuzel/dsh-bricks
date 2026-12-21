@@ -45,12 +45,18 @@ function gestureStep(): { agent: unknown; messages: unknown[]; turn: number; ste
   };
 }
 
-/** Count the activation notices recorded on one harness' agent. */
+/**
+ * Count the activation notices recorded on one harness' agent, across every delivery channel
+ * (g-034: `inject` / `steer` / `followup`). A harness that dropped the step must see zero on all.
+ */
 function noticesOf(h: ReturnType<typeof createHarness>, sessionId: string): number {
-  return h.agents.followupsOf(sessionId).filter((message) => {
-    const source = message.source as { kind?: unknown } | undefined;
-    return source?.kind === 'dsh-bricks-activation-notice';
-  }).length;
+  const isNotice = (message: { readonly source?: unknown }): boolean =>
+    (message.source as { kind?: unknown } | undefined)?.kind === 'dsh-bricks-activation-notice';
+  return [
+    ...h.agents.followupsOf(sessionId),
+    ...h.agents.injectionsOf(sessionId),
+    ...h.agents.steersOf(sessionId),
+  ].filter(isNotice).length;
 }
 
 describe('g-015 att-006 — harness isolation (the property that makes concurrency safe)', () => {

@@ -41,17 +41,25 @@ import {
   SUPERVISOR_TOOL_SURFACE,
 } from '../tools.ts';
 import { MASTER_SKILL_NAME } from '../activation.ts';
-import type { AgentLike } from '../types.ts';
+import type { AgentLike, UserMessage } from '../types.ts';
 
 const A = 'session-master-a';
 const B = 'session-master-b';
 
-/** How many `dsh-bricks-activation-notice` follow-ups one session has received. */
+/**
+ * How many `dsh-bricks-activation-notice` messages one session has received, across **every** channel
+ * the notice may use (g-034: `inject` for a running turn, `steer` for a step-triggered activation,
+ * `followup` for a host without either). Counting only `followup` would make the "no notice" cases
+ * below vacuous as soon as the notice moves channel.
+ */
 function noticesOf(h: Harness, sessionId: string): number {
-  return h.agents.followupsOf(sessionId).filter((message) => {
-    const source = message.source as { kind?: unknown } | undefined;
-    return source?.kind === 'dsh-bricks-activation-notice';
-  }).length;
+  const isNotice = (message: UserMessage): boolean =>
+    (message.source as { kind?: unknown } | undefined)?.kind === 'dsh-bricks-activation-notice';
+  return [
+    ...h.agents.followupsOf(sessionId),
+    ...h.agents.injectionsOf(sessionId),
+    ...h.agents.steersOf(sessionId),
+  ].filter(isNotice).length;
 }
 
 /** Every brick tool a session can currently resolve (grants + agent-scoped registrations). */
