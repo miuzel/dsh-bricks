@@ -324,7 +324,10 @@ export function defaultConfig(editMode: EditMode = 'proposal-on-breaking'): Bric
   return {
     schema_version: 1,
     edit_mode: editMode,
-    write_guard: { enabled: true, allow_paths: [] },
+    // g-032: the write guard is an optional hard gate. By default the Master is steered by the
+    // prompt-level soft constraint (skill + `brick_dispatch_directive` guidance); a user opts into
+    // the hard gate from the workspace settings UI (`PUT /config`). Existing configs keep their value.
+    write_guard: { enabled: false, allow_paths: [] },
     supervisor: { default_agent_preset: null, auto_init_dsh_graph: false },
     registry: { local_dir: '~/.dsh-bricks/registry' },
     integration: { allow_workspace_link_on_release: false },
@@ -414,7 +417,8 @@ export function parseConfig(text: string, sourceName = 'config.yaml'): BricksCon
     schema_version: 1,
     edit_mode: editMode,
     write_guard: {
-      enabled: enabledRaw === undefined || enabledRaw === null ? true : enabledRaw,
+      // g-032: consistent with `defaultConfig()` — an omitted `write_guard` section means the guard is off.
+      enabled: enabledRaw === undefined || enabledRaw === null ? false : enabledRaw,
       allow_paths: readStringArray(guard['allow_paths'], 'write_guard.allow_paths'),
     },
     supervisor: {

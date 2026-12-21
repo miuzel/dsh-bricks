@@ -401,7 +401,7 @@ publish:
 schema_version: 1
 edit_mode: proposal-on-breaking        # direct | proposal-on-breaking | proposal-always
 write_guard:
-  enabled: true                        # 默认禁止 Master 直接写砖块源码目录（brick.path，如 L0-l0/…/**）
+  enabled: false                       # 可选硬门，默认关闭（默认靠提示词软约束）；开启后禁止 Master 直接写砖块源码目录（brick.path，如 L0-l0/…/**）
   allow_paths: []                      # 额外放行 glob（通常为空）
 supervisor:
   default_agent_preset: null           # 子 Supervisor 的 Agent preset；null = 继承 DSH 注册表默认（见 §6.2）
@@ -504,7 +504,7 @@ stateDiagram-v2
 
 | # | 门禁 | 拦截点 | 强制规则与失败语义 |
 | :--- | :--- | :--- | :--- |
-| **1** | **越界写守卫（防 Master 越界写砖块源码）** | `ctx.tools.guard()`（挂在 Master 会话 `agent.ctx`） | 同步检查文件写类工具（`write` / `edit` 等）及 `bash` 显式目标路径解析（Best-effort 静态路径检测 + 文件工具严格 `realpath` 判定）：<br>• **放行**：项目根交付物（`contracts/`、`mocks/`、`integration/`、`tests/`、`scripts/` 等）以及元数据根 `.dsh-bricks/`（`blueprint.yaml`、`bricks.lock.json`、`.dsh-brick/`）；<br>• **拦截**：所有已 `scaffolded` 及之后状态的砖块源码目录（蓝图声明的 `brick.path`，如 `L0-l0/L0-1-l0-cobalt-core/**`；旧布局的 `bricks/<id>/**` 作为保守回退继续拦截）（除非用户在 UI 显式开启该 Brick 的临时解锁开关）。被拒时写 `guard.write_denied` 事件，并返回明确指引：「请使用 `brick_dispatch_directive` 将变更指令派发给该 Brick 的子工作区 Supervisor」。 |
+| **1** | **越界写守卫（可选硬门，默认关闭；防 Master 越界写砖块源码）** | `ctx.tools.guard()`（挂在 Master 会话 `agent.ctx`） | **默认关闭**（`write_guard.enabled: false`，默认靠提示词与 Skill 软约束）；由用户在蓝图视图的「工作区设置」中开启。开启后同步检查文件写类工具（`write` / `edit` 等）及 `bash` 显式目标路径解析（Best-effort 静态路径检测 + 文件工具严格 `realpath` 判定）：<br>• **放行**：项目根交付物（`contracts/`、`mocks/`、`integration/`、`tests/`、`scripts/` 等）以及元数据根 `.dsh-bricks/`（`blueprint.yaml`、`bricks.lock.json`、`.dsh-brick/`）；仓库外路径（`outside-root`）与设备/伪文件路径（`/dev/null`、`/dev/stdout|stderr|stdin|tty`、`/proc/self/fd/*`、`/proc/<pid>/fd/*`）不属于砖块路径，不归本守卫管（由宿主沙箱负责）；<br>• **拦截**：所有已 `scaffolded` 及之后状态的砖块源码目录（蓝图声明的 `brick.path`，如 `L0-l0/L0-1-l0-cobalt-core/**`；旧布局的 `bricks/<id>/**` 作为保守回退继续拦截）（除非用户在 UI 显式开启该 Brick 的临时解锁开关）。symlink 解析后落入砖块目录（或字面位于砖块目录、真实目标逃出仓库）仍拦截，symlink 指向仓库外则不算砖块写。被拒时写 `guard.write_denied` 事件，并返回明确指引：「请使用 `brick_dispatch_directive` 将变更指令派发给该 Brick 的子工作区 Supervisor」。 |
 | **2** | **自下而上分层与无环守卫（Bottom-Up Layer & Boundary Guard）** | `core/dag.ts`（所有层级/砖块/隔壁建筑/边写入口） | 写入前强制校验：① `layers` 非空且 `level` 严格递增（自下而上 `0 < 1 < 2 ...`）；② `bricks` 与 `siblings` ID 全局互斥唯一，每块 Brick 归属有效 `layer`；③ 内部边（`to ∈ bricks`）严格满足 `layer(from).level > layer(to).level`（禁止自环、禁止同层互依、禁止底层反向依赖上层；允许跨层向下，如 `L3 → L0`）；④ 跨建筑调用边（`to ∈ siblings`）仅允许单向出边（`from ∈ bricks`，严禁 `from ∈ siblings`）；⑤ 指向存在且非 `deprecated` 契约。数学上必然无环，违规时返回精确冲突说明并零副作用拒绝。 |
 | **3** | **契约先于开工（Contract-Before-Dispatch）** | `brick_dispatch_directive` | 检查目标 Brick 作为提供方或消费方关联的所有边（含指向 Sibling 的外部能力调用边）：任一关联契约仍为 `draft` 或 `spec_hash` 漂移时拒绝派发，迫使先对齐并冻结契约（涉及 Sibling 时同时提醒对齐 `mocks/<sibling-id>/`）。 |
 | **4** | **双端并发 CAS 锁** | 所有蓝图写入口（工具 + HTTP） | 必须携带 `base_revision`；若与当前 `blueprint.yaml` 的 `revision` 不一致，零副作用拒绝并返回 `REVISION_CONFLICT` 及 `base_revision → current_revision` 期间的变更摘要，防止 Master 静默覆盖用户在画布上的编辑。 |

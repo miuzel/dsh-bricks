@@ -27,6 +27,10 @@ async function claimMaster(h: Harness): Promise<void> {
 async function initializedHarness(): Promise<Harness> {
   const h = createHarness();
   await h.call('brick_init', { blueprint: blueprintFixture() });
+  // g-032: a new project's config defaults to `write_guard.enabled: false` (prompt-level soft
+  // constraint). These suites assert the optional hard gate, so opt in via the User-Only service
+  // entry (`PUT /config` equivalent). The default-off behaviour is asserted in its own suite below.
+  h.handle.service.updateConfig({ kind: 'user' }, { write_guard: { enabled: true, allow_paths: [] } } as never);
   await claimMaster(h);
   return h;
 }
@@ -170,6 +174,67 @@ describe('hard constraint #1 — Master out-of-bounds write guard', () => {
     try {
       assert.equal(existsSync(join(h.root, '.dsh-bricks/blueprint.yaml')), false);
       assert.equal(guardDecision(h, 'bash', { command: 'mkdir -p bricks/foundation' }), undefined);
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
+describe('hard constraint #1 — write guard default off (g-032)', () => {
+  it('a newly initialized project has write_guard.enabled === false', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() });
+      assert.equal(h.handle.service.readConfig().write_guard.enabled, false);
+      assert.equal(h.handle.service.getSituation().writeGuardEnabled, false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('is inert on a fresh project until the User-Only config enables it', async () => {
+    const h = createHarness();
+    try {
+      await h.call('brick_init', { blueprint: blueprintFixture() });
+      await claimMaster(h);
+      // Default off: even a brick source write is allowed by the guard (the prompt/skill steers).
+      assert.equal(guardDecision(h, 'write', { path: 'bricks/foundation/src/index.ts' }), undefined);
+      assert.equal(guardDecision(h, 'bash', { command: 'echo x > bricks/foundation/x.ts' }), undefined);
+
+      // Opt in through the User-Only config update; the guard takes effect immediately.
+      h.handle.service.updateConfig({ kind: 'user' }, { write_guard: { enabled: true, allow_paths: [] } } as never);
+      const denial = guardDecision(h, 'write', { path: 'bricks/foundation/src/index.ts' });
+      assert.ok(denial !== undefined);
+      assert.match(denial, /WRITE_GUARD_DENIED/);
+      assert.match(denial, /brick_dispatch_directive/);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('with the guard enabled, allows writes outside the repo and to device paths', async () => {
+    const h = await initializedHarness();
+    try {
+      // g-032: the guard's remit is brick source trees; outside-root is the host sandbox's job.
+      for (const path of ['../outside.txt', '/tmp/scratch.txt', '/etc/hosts']) {
+        assert.equal(guardDecision(h, 'write', { path }), undefined, `${path} must be allowed`);
+      }
+      // Device / pseudo-file targets are never violations.
+      for (const command of [
+        'echo hi 2>/dev/null',
+        'echo hi >/dev/null',
+        'echo hi > /dev/null',
+        'echo hi | tee /dev/null',
+        'echo hi >/dev/stdout',
+        'echo hi > /proc/self/fd/1',
+        'node script.mjs >/dev/null 2>&1',
+      ]) {
+        assert.equal(guardDecision(h, 'bash', { command }), undefined, `${command} must be allowed`);
+      }
+      // But a brick source write is still denied.
+      assert.ok(guardDecision(h, 'write', { path: 'bricks/foundation/src/index.ts' }) !== undefined);
+      assert.ok(guardDecision(h, 'bash', { command: 'echo x > bricks/foundation/x.ts' }) !== undefined);
+      assert.ok(guardDecision(h, 'bash', { command: 'echo x 2>/dev/null > bricks/foundation/x.ts' }) !== undefined);
     } finally {
       h.dispose();
     }

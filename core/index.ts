@@ -249,6 +249,7 @@ export {
   globToRegExp,
   guardWrite,
   inspectBashCommandForWriteGuard,
+  isDevicePath,
   readWriteGuardPolicy,
   recordBashGuardDenial,
   recordGuardDenial,

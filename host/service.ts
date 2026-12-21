@@ -526,7 +526,8 @@ export class BricksService {
         structureId: null,
         revision: 0,
         editMode: 'unknown',
-        writeGuardEnabled: true,
+        // g-032: an uninitialized repo has no config file yet; a new project's default is `off`.
+        writeGuardEnabled: false,
         layers: [],
         bricks: [],
         siblings: [],

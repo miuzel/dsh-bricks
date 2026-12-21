@@ -207,7 +207,14 @@ export function createMasterWriteGuard(options: MasterWriteGuardOptions): (execu
       log(`dsh-bricks: write guard inspection failed: ${String(error)}`);
       // Fail closed only if the call *looks* like a brick write; otherwise stay out of the way.
       const targets = writeTargetsFor(execution.name, execution.arguments);
-      const touchesBricks = targets.some((t) => t.includes(`${BRICKS_PATHS.bricks}/`));
+      // A structural hint only: a fixed `bricks/` container and the legacy `bricks/<id>/...` prefix.
+      // Deliberately narrow, because g-032 removed the outside-root denial — a bare
+      // `includes('bricks/')` would fail-close on a non-brick path that merely *contains* it
+      // (e.g. `../bricks/notes.md` or `/tmp/bricks/x`), which the guard must leave alone.
+      const touchesBricks = targets.some((t) => {
+        const normalized = t.replace(/\\/g, '/');
+        return normalized.startsWith(`${BRICKS_PATHS.bricks}/`) || normalized.includes(`/${BRICKS_PATHS.bricks}/`);
+      });
       return touchesBricks
         ? 'WRITE_GUARD_DENIED: the write guard could not verify this path; treating a bricks/ write as denied (fail-closed).'
         : undefined;

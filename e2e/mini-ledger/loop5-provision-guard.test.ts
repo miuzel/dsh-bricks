@@ -31,6 +31,7 @@ import {
   exists,
   git,
   makeMiniLedgerBlueprint,
+  makeTempRoot,
   masterFiles,
   readJson,
   writeTree,
@@ -42,11 +43,22 @@ after(() => cleanupTempRoots());
 const MASTER = 'master-session';
 const SUPERVISOR = 'supervisor-session';
 
+/**
+ * g-032: a new project's config defaults to `write_guard.enabled: false` (the guard is an optional
+ * hard gate). These loop tests assert the guard itself, so they opt in through the User-Only
+ * `PUT /config` route — the same route the workspace settings UI uses.
+ */
+async function enableWriteGuard(host: E2EHost): Promise<void> {
+  const res = await host.http('PUT', '/config', { write_guard: { enabled: true } });
+  assert.equal(res.statusCode, 200, res.body);
+}
+
 async function boot(): Promise<E2EHost> {
   const host = createE2EHost();
   const blueprint = makeMiniLedgerBlueprint();
   writeTree(host.root, masterFiles(blueprint));
   await host.call(MASTER, 'brick_init', { blueprint });
+  await enableWriteGuard(host);
   await host.call(MASTER, 'brick_claim_master');
   return host;
 }
@@ -181,10 +193,18 @@ describe('loop 5 — Master write guard', () => {
       assert.match(viaSymlink!, /WRITE_GUARD_DENIED|symlink/i);
 
       // (c) symlink escaping the repo root entirely
-      symlinkSync('/tmp', join(host.root, 'tmp-link/outside'));
+      const outsideDir = makeTempRoot();
+      symlinkSync(outsideDir, join(host.root, 'tmp-link/outside'));
       const outside = guardCheck(host, MASTER, 'write', { path: 'tmp-link/outside/escape.txt' });
-      assert.ok(outside !== undefined, 'a write escaping the repo root through a symlink was allowed');
-      assert.match(outside!, /outside|escape/i);
+      // g-032: outside-root is no longer a guard violation (the host sandbox owns the repo boundary;
+      // the guard's remit is brick sources only). The same symlink *into* a brick is still denied
+      // above via `tmp-link/inside`; a symlink pointing outside the repo is not a brick write.
+      assert.equal(outside, undefined, 'a symlink to an outside directory is not a brick write');
+      // What stays denied: a symlink that ENTERS a brick source tree from outside it.
+      symlinkSync(join(host.root, 'L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine'), join(outsideDir, 'brick-in'));
+      const viaOutsideLink = guardCheck(host, MASTER, 'write', { path: 'tmp-link/outside/brick-in/evil.mjs' });
+      assert.ok(viaOutsideLink !== undefined, 'a write through a symlink resolving into a brick dir must be denied');
+      assert.match(viaOutsideLink!, /WRITE_GUARD_DENIED/);
 
       // (d) the bash surface is inspected too (best-effort static analysis)
       const bash = guardCheck(host, MASTER, 'bash', { command: 'echo hacked > L1-l1-core-ledger-engine/L1-1-l1-core-ledger-engine-ledger-engine/src/index.mjs' });
@@ -271,6 +291,7 @@ describe('loop 5 — Master write guard', () => {
       const blueprint = makeMiniLedgerBlueprint();
       writeTree(host.root, masterFiles(blueprint));
       await host.call(MASTER, 'brick_init', { blueprint });
+      await enableWriteGuard(host);
       // No claim yet: nothing is guarded.
       assert.equal(guardCheck(host, MASTER, 'write', { path: 'L0-l0-foundation-money/L0-1-l0-foundation-money-money-core/index.mjs', content: 'x' }), undefined);
 
