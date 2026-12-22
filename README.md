@@ -4,6 +4,48 @@
 
 架构总览与完整设计见 [`DESIGN.md`](./DESIGN.md)（本切片对应 §2.2、§3 与 §9.2 中的纯模型与依赖约束部分）。
 
+## 安装
+
+`dsh-bricks` 是一个 DSH 插件（单包双半：host 半边 + client 蓝图视图半边），发布形式是 npm 包
+[`dsh-bricks`](https://www.npmjs.com/package/dsh-bricks)。
+
+在 DSH 宿主内安装到指定 profile（首次安装后插件自动激活）：
+
+```sh
+dsh plugin --profile <profile-name> add dsh-bricks
+```
+
+不使用 npm 时，可从 GitHub Release 下载 `dsh-bricks-0.1.0.tgz` 后本地安装：
+
+```sh
+npm i -g dsh-bricks-0.1.0.tgz          # 或直接以 tarball 安装到 profile 的插件目录
+dsh plugin --profile <profile-name> add /path/to/dsh-bricks-0.1.0.tgz
+```
+
+> 仓库源码开发模式：在仓库根 `npm ci` 安装 devDependencies 后执行 `npm run build`，
+> `dist/` 是发布物（`npm pack` 只从 `dist/` 取产物，见 [`docs/release-handbook.md`](./docs/release-handbook.md)）。
+
+## 版本要求
+
+- **Node.js `>= 22`**（`engines.node`；建议使用 `>= 22.18`，原生支持直接执行 `.ts` 与 `node --test`，
+  已在 Node `v26.13.1` 验证通过）；
+- **DSH**：需要提供 `webServer`、`agent`、`skills`、`subagents` 等宿主服务，且需要
+  `@deepseek-ai/dsh-client-ui-sidebar-right` 客户端模块（`dsh.client.inject`）；
+- **依赖**：零运行时依赖（`dependencies: {}`）；`devDependencies`（`typescript`、`esbuild`、`react`
+  等）只用于构建与类型检查，不随包分发。
+
+## 快速开始
+
+1. 在项目工作区启动会话并加载 `dsh-bricks-master` Skill（`bricks-master` 激活后，`brick_*` 工具按需
+   注册出来）；
+2. `brick_init` 初始化蓝图（在 `<workspace>/.dsh-bricks/` 下建立元数据根，并按层创建砖块目录）；
+3. 用 `brick_set_layers` / `brick_upsert_brick` / `brick_set_edge` / `brick_define_contract` 描述分层与
+   契约，`brick_validate` 校验（分层单向依赖 + Sibling 边界 + 契约版本范围）；
+4. `brick_propose_changes` 生成提案，用户在蓝图视图（`conversation.view` / 右侧栏）或审批路由里批准；
+5. `brick_freeze_contract` → `brick_integrate` 完成确定性集成（`bricks.lock.json`），
+   `brick_pack` / `brick_publish` / `brick_import_brick` 完成跨项目复用；
+6. 蓝图视图内可查看分层画布、隔壁建筑侧翼、Inspector 与提案审批面板。
+
 ## 模块定位与非目标
 
 ### 本切片提供
