@@ -1,0 +1,23 @@
+# dsh-bricks bundle 层：以裸包名插入 profile 树（`dsh plugin add dsh-bricks` 时自动激活）。
+#
+# 单包双半（Phase 3 起两个半边同包交付）：
+#   host 半边：brick_* 工具 + Master 越界写守卫 + systemPrompt 态势注入 + dsh-bricks-master Skill
+#              + 嵌套子工作区编排 + 单一前缀 /api/dsh-bricks REST/SSE（index.js，dist/host.js）。
+#   client 半边：蓝图视图（conversation.view / sidebar.right.pane.tab / 会话顶栏徽章 / 会话行标记）。
+#              package.json 的 `dsh.client` 声明平台与可选客户端依赖；客户端产物为 dist/client.js，
+#              经 exports["./client"] 由 client-modules 编入 __DSH_BOOT__。
+#              浏览器侧 React 由宿主模块表提供（bundle 内保持 external），故客户端**不**打包 React。
+#
+# - `name` 用 npm 包名 `dsh-bricks`（裸包名 → 由 profile 按 <name>/package.json 解析主入口）。
+# - `id` 保留内部插件名 `dsh-bricks-host`，用户层 patch 可按 id 覆盖 config。
+# - `config.root` 相对**操作所属 workspace**（会话 cwd / 请求 workspace）解析，其次回退到
+#   部署级 sandboxPolicy.workspaceRoot；绝不回退到宿主进程 cwd（见 host/index.ts 的 resolveRoot）。
+#   g-026：默认 `.dsh-bricks` 是**元数据根**的名字——项目根就是 workspace 本身，
+#   元数据落在 `<workspace>/.dsh-bricks/`（与 `.dsh-graph/` 对齐），砖块与交付物位于项目根。
+#   旧项目（`<workspace>/.dsh-brick-project/`）按存在性自动识别为项目根并可直接运行 `brick_migrate_layout`。
+#   传一个绝对路径或自定义相对名则该项目目录即为根（root 语义保持）。
+- insert:
+    - id: dsh-bricks-host
+      name: dsh-bricks
+      config:
+        root: .dsh-bricks
