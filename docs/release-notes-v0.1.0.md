@@ -42,7 +42,7 @@ dsh plugin --profile <profile-name> add dsh-bricks
 
 | 包 | 文件 | sha256 | bytes | files |
 | --- | --- | --- | --- | --- |
-| `dsh-bricks` | `dsh-bricks-0.1.0.tgz` | `989b9daba6598232eea289693556e4ae00684bc566eea355be8296ef5b6e8fb1` | 219600 | 13 |
+| `dsh-bricks` | `dsh-bricks-0.1.0.tgz` | `3fba0de3d56732e7dfe0100aa722736a3bc2fc9c6a554b09ee5edbac2d12b598` | 219597 | 13 |
 
   发布后以 `npm view dsh-bricks@0.1.0 dist` 的 `shasum`/`integrity` 与本地包对账（直发 tarball 时字节级
   一致；内容级 `diff -r` 为兜底判据）。

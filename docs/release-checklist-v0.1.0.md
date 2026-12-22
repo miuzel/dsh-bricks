@@ -55,10 +55,12 @@
 
 | 文件 | sha256 | bytes | files |
 | --- | --- | --- | --- |
-| `dsh-bricks-0.1.0.tgz` | `989b9daba6598232eea289693556e4ae00684bc566eea355be8296ef5b6e8fb1` | 219600 | 13 |
+| `dsh-bricks-0.1.0.tgz` | `3fba0de3d56732e7dfe0100aa722736a3bc2fc9c6a554b09ee5edbac2d12b598` | 219597 | 13 |
 
-> `npm pack` 两次复算得到同一 sha256（本地字节可复现）。发布树复跑（§7 步骤 1–4）应得同一 sha256，否则
-> 说明构建树 ≠ tag 树。
+> `npm pack` 复算得到稳定 sha256（本地字节可复现；两次一致）。发布树复跑（§7 步骤 1–4，detached
+> `827550c`）应得同一 sha256，否则说明构建树 ≠ tag 树。
+> 早先 g-037 执行树 pack 得到 `989b9dab…`/219600 B：差异仅来自 `LICENSE` 的文件模式（g-037 树为
+> `600`，`v0.1.0-test` 合并树为 `0644`）；文件内容逐字节一致，模式已统一为 `0644`。
 
 ## 5. 包清单（`npm pack` 13 个文件，`dist/` 11 个文件 + README + LICENSE + package.json）
 
@@ -133,7 +135,7 @@ package.json
   (cd .worktrees/release-v0.1.0 && npm run build && npm run build:check && npm run typecheck && npm run test:everything)
   mkdir -p tmp
   (cd .worktrees/release-v0.1.0 && npm pack --pack-destination "$PWD/tmp")
-  shasum -a 256 tmp/dsh-bricks-0.1.0.tgz                # 期望 989b9dab…
+  shasum -a 256 tmp/dsh-bricks-0.1.0.tgz                # 期望 3fba0de3…
   ```
 
 - [ ] **B12/Release 创建**（正文真源 = `docs/release-notes-v0.1.0.md`，附件 = 发布用 tarball）：
