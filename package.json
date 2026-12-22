@@ -1,8 +1,29 @@
 {
   "name": "dsh-bricks",
   "version": "0.1.0",
-  "private": true,
+  "private": false,
+  "license": "MIT",
   "description": "Layered architecture blueprint engine and DSH host plugin for dsh-bricks (Phase 1 core + Phase 2 host + Phase 3 blueprint view)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/miuzel/dsh-bricks.git"
+  },
+  "homepage": "https://github.com/miuzel/dsh-bricks#readme",
+  "bugs": {
+    "url": "https://github.com/miuzel/dsh-bricks/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "plugin",
+    "bricks",
+    "architecture",
+    "blueprint"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "main": "./dist/host.js",
   "exports": {
@@ -17,6 +38,7 @@
     "dist/host.js",
     "dist/client.js",
     "dist/prompts",
+    "dist/script-templates",
     "dist/cordis.patch.yml"
   ],
   "dsh": {
