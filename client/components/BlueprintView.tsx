@@ -27,6 +27,7 @@ import { InspectorDrawer, type Selection } from './InspectorDrawer.tsx';
 import { IntegrationPanel } from './IntegrationPanel.tsx';
 import { HeaderBadge } from './HeaderBadge.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
+import { AboutVersion } from './AboutVersion.tsx';
 import { badgeCounts, indexBlueprint, type NodeRef } from '../canvas-model.ts';
 import {
   navigateToSupervisor,
@@ -54,6 +55,8 @@ export interface BlueprintViewProps {
   readonly host?: 'conversation' | 'sidebar' | string;
   /** Which contract/brick this session is about, when the host provides it. */
   readonly sessionId?: string | null;
+  /** Test-only: start with the About popover open, without mount-time measurement. */
+  readonly initialAboutOpen?: boolean;
 }
 
 export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
@@ -67,6 +70,8 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
 
   const [tab, setTab] = React.useState<'canvas' | 'integration'>('canvas');
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  // g-038: one boolean for the single About popover, owned here so at most one exists.
+  const [aboutOpen, setAboutOpen] = React.useState(props.initialAboutOpen === true);
   const [selection, setSelection] = React.useState<Selection>(null);
   const [pendingProposalId, setPendingProposalId] = React.useState<string | null>(null);
   const [deciding, setDeciding] = React.useState(false);
@@ -372,6 +377,13 @@ export function BlueprintView(props: BlueprintViewProps): React.ReactElement {
         : null,
       React.createElement('span', { style: { flex: '1 1 auto' } }),
       React.createElement(HeaderBadge, { counts, role: null, t, onOpenView: () => setTab('canvas') }),
+      // g-038: version trigger + About popover, immediately left of the settings button.
+      React.createElement(AboutVersion, {
+        t,
+        open: aboutOpen,
+        onOpenChange: setAboutOpen,
+        ...(props.initialAboutOpen === true ? { initialStatic: true } : {}),
+      }),
       React.createElement(
         Button,
         {
