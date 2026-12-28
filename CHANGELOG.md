@@ -3,6 +3,13 @@
 本文件记录 `dsh-bricks` 的显著变更，格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- 蓝图视图头部新增版本触发器与 About 浮层（g-038）：显示插件版本，点击弹出感谢语、GitHub 仓库、
+  ★ Star 与提 Issue 入口；支持 Esc / 点击外部 / 再次点击关闭，fixed 定位并随视口翻转钳位，文案 zh/en 双语。
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

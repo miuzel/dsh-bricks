@@ -335,6 +335,15 @@ export const zh: Readonly<Record<string, string>> = {
   'header.master.badge': 'BRICKS建造者',
   'header.master.badgeTooltip': '本会话是本项目的 Brick Master',
 
+  // -- about popover (g-038) ----------------------------------------------------
+  'about.triggerLabel': 'v{version}',
+  'about.title': '关于 dsh-bricks v{version}',
+  'about.thanks': '感谢使用 dsh-bricks！如果你觉得它有帮助，欢迎前往 GitHub 点个 Star 或提交 Issue。',
+  'about.repoLabel': 'GitHub 仓库',
+  'about.repoUrl': 'https://github.com/miuzel/dsh-bricks',
+  'about.star': '★ Star',
+  'about.issue': '提 Issue',
+
   'error.revisionConflict': '蓝图已被他处修改（revision 冲突），请刷新后重试',
   'error.staleProposal': '该提案已被处理，请刷新',
   'error.proposalConflict': '该提案与既有变更冲突（会覆盖别处更新的内容），已拒绝落地；请驳回并在最新蓝图上重新提交',
@@ -612,6 +621,15 @@ export const en: Readonly<Record<string, string>> = {
   'header.brick': 'Brick',
   'header.master.badge': 'BRICKS BUILDER',
   'header.master.badgeTooltip': 'This session is the Brick Master for this project',
+
+  // -- about popover (g-038) ----------------------------------------------------
+  'about.triggerLabel': 'v{version}',
+  'about.title': 'About dsh-bricks v{version}',
+  'about.thanks': 'Thanks for using dsh-bricks! If it helps, please give it a Star on GitHub or open an Issue.',
+  'about.repoLabel': 'GitHub repository',
+  'about.repoUrl': 'https://github.com/miuzel/dsh-bricks',
+  'about.star': '★ Star',
+  'about.issue': 'Open Issue',
 
   'error.revisionConflict': 'The blueprint changed elsewhere (revision conflict). Refresh and retry.',
   'error.staleProposal': 'This proposal was already decided. Refresh.',

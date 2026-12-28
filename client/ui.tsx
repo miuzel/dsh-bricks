@@ -30,6 +30,13 @@ export function Button(props: {
   readonly style?: React.CSSProperties | undefined;
   /** Toggle state, for buttons that latch something on/off (e.g. "show every edge"). */
   readonly active?: boolean | undefined;
+  /** Accessibility hooks for popover-style toggles (e.g. the About version trigger, g-038). */
+  readonly popover?: {
+    readonly expanded: boolean;
+    readonly label: string;
+    readonly haspopup: string;
+    readonly controls: string;
+  } | undefined;
 }): React.ReactElement {
   const { tone = 'default' } = props;
   return h(
@@ -40,6 +47,14 @@ export function Button(props: {
       title: props.title,
       disabled: props.disabled === true,
       ...(props.active === undefined ? {} : { 'data-active': props.active ? 'true' : 'false', 'aria-pressed': props.active }),
+      ...(props.popover === undefined
+        ? {}
+        : {
+            'aria-label': props.popover.label,
+            'aria-haspopup': props.popover.haspopup,
+            'aria-expanded': props.popover.expanded ? 'true' : 'false',
+            'aria-controls': props.popover.controls,
+          }),
       onClick: props.disabled === true ? undefined : props.onClick,
       style: {
         font: 'inherit',

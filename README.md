@@ -25,6 +25,10 @@ dsh plugin --profile <profile-name> add /path/to/dsh-bricks-0.1.0.tgz
 > 仓库源码开发模式：在仓库根 `npm ci` 安装 devDependencies 后执行 `npm run build`，
 > `dist/` 是发布物（`npm pack` 只从 `dist/` 取产物，见 [`docs/release-handbook.md`](./docs/release-handbook.md)）。
 
+## License
+
+MIT — see [LICENSE](./LICENSE).
+
 ## 版本要求
 
 - **Node.js `>= 22`**（`engines.node`；建议使用 `>= 22.18`，原生支持直接执行 `.ts` 与 `node --test`，
