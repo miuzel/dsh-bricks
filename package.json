@@ -1,6 +1,6 @@
 {
   "name": "dsh-bricks",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "license": "MIT",
   "description": "Layered architecture blueprint engine and DSH host plugin for dsh-bricks (Phase 1 core + Phase 2 host + Phase 3 blueprint view)",

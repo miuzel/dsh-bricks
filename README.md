@@ -15,11 +15,11 @@
 dsh plugin --profile <profile-name> add dsh-bricks
 ```
 
-不使用 npm 时，可从 GitHub Release 下载 `dsh-bricks-0.1.0.tgz` 后本地安装：
+不使用 npm 时，可从 GitHub Release 下载 `dsh-bricks-0.2.0.tgz` 后本地安装：
 
 ```sh
-npm i -g dsh-bricks-0.1.0.tgz          # 或直接以 tarball 安装到 profile 的插件目录
-dsh plugin --profile <profile-name> add /path/to/dsh-bricks-0.1.0.tgz
+npm i -g dsh-bricks-0.2.0.tgz          # 或直接以 tarball 安装到 profile 的插件目录
+dsh plugin --profile <profile-name> add /path/to/dsh-bricks-0.2.0.tgz
 ```
 
 > 仓库源码开发模式：在仓库根 `npm ci` 安装 devDependencies 后执行 `npm run build`，
